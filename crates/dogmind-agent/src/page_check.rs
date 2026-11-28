@@ -94,9 +94,10 @@ fn view_window(width: u32, height: u32, virtual_screen: bool) -> String {
 }
 
 /// The command line of a run that dumps the page's DOM, as the sandbox's shell is given it: `%TEMP%` is the container's own folder, where the run's profile is.
-/// With `shot`, the same run takes the page's picture into it as well, as the DOM is dumped.
-fn page_line(program: &Path, flags: &str, virtual_screen: bool, wait: u64, profile: &str, address: &str, shot: Option<&Path>) -> String {
-    let window = if virtual_screen { view_window(1280, 800, true) } else { "--window-size=1280,800".to_string() };
+/// With `shot`, the same run takes the page's picture into it as well, as the DOM is dumped. `size`: the screen the page is read on, where there is a
+/// virtual one (the desktop's, or the one view asked for); without one, the desktop window.
+fn page_line(program: &Path, flags: &str, virtual_screen: bool, size: (u32, u32), wait: u64, profile: &str, address: &str, shot: Option<&Path>) -> String {
+    let window = if virtual_screen { view_window(size.0, size.1, true) } else { "--window-size=1280,800".to_string() };
     let shot = shot.map_or(String::new(), |shot| format!(" --screenshot=\"{}\"", shot.display()));
     format!("\"{}\" {flags} {window} --virtual-time-budget={wait} --user-data-dir=\"%TEMP%\\{profile}\"{shot} --dump-dom \"{address}\"", program.display())
 }
@@ -105,6 +106,12 @@ fn page_line(program: &Path, flags: &str, virtual_screen: bool, wait: u64, profi
 fn shot_line(program: &Path, flags: &str, window: &str, wait: u64, profile: &str, shot: &Path, frame: &str) -> String {
     format!("\"{}\" {flags} {window} --virtual-time-budget={wait} --user-data-dir=\"%TEMP%\\{profile}\" --screenshot=\"{}\" \"{frame}\"", program.display(), shot.display())
 }
+
+/// The narrowest view whose page is read at its own size; a phone's is read at the desktop's and pictured in a frame, as a window is no narrower than
+/// about 500 pixels.
+const LEAST_READ_WIDTH: u32 = 600;
+/// The tallest screen a page is read on.
+const MOST_READ_HEIGHT: u32 = 1600;
 
 /// How long a page runs before it is read, unless the model asks for longer, for an animation, and the most it may.
 const WAIT_MS: u64 = 1500;
@@ -1641,12 +1648,15 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
     };
     // (how long the last run that read the page took, for what is said of a picture that took too long)
     let read_took = std::cell::Cell::new(Duration::ZERO);
-    // A check of the desktop alone has its picture taken by the read's own run: the read is of the same page (the copy with its steps or its reading script) on a
+    // A check of one view has its picture taken by the read's own run: the read is of the same page (the copy with its steps or its reading script) on a
     // screen of the view's size, and a run of its own was a start of the browser more, 1 to 2 s on a page of nothing and some 7 s in the owner's records (66
-    // picture runs of such checks, 441 s), most of them one after the read, as steps at a long wait take theirs after it. Where no virtual screen gives the
-    // page that size, the picture is taken as before.
-    let read_shot = (views.len() == 1 && views[0].width == 1280 && views[0].height == 800 && virtual_screen && ours.is_some())
-        .then(|| temp.as_deref().map(|temp| temp.join(shot_of(&next_run())))).flatten();
+    // picture runs of checks of the desktop alone, 441 s), most of them one after the read, as steps at a long wait take theirs after it. A view of another
+    // size is read at that size, as asked, rather than at the desktop's (two such checks, 1872x902 and 1400x680, had both their picture runs stopped at the
+    // limit, and no picture). Not a phone's width, under 600: the read stays at the desktop's, and the view's picture is taken in a frame as before; nor a
+    // screen taller than [`MOST_READ_HEIGHT`]. Where no virtual screen gives the page a size, every picture is taken as before.
+    let read_view = views.first().filter(|view| views.len() == 1 && (LEAST_READ_WIDTH..=2560).contains(&view.width) && view.height <= MOST_READ_HEIGHT && virtual_screen && ours.is_some());
+    let read_size = read_view.map_or((1280, 800), |view| (view.width, view.height));
+    let read_shot = read_view.and_then(|_| temp.as_deref().map(|temp| temp.join(shot_of(&next_run()))));
     // The page read, at `run_wait` of its time: its DOM, what the browser said, whether it was read, how the last run ended (`exit code 0x0`, `timed out`) and as what.
     // `once`: a read that is a chance and no more (steps read again at the longest wait): one run, and one that does not end well is no failure of the GPU's
     // and is not tried again on the CPU. Counted as one, it turned every later check of a run to the CPU, where that page's runs were stopped at their limit.
@@ -1668,7 +1678,7 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
             if let Some(shot) = &read_shot {
                 let _ = std::fs::remove_file(shot);
             }
-            let line = page_line(&program, &browser_flags(), virtual_screen, run_wait, &profile, &address, read_shot.as_deref());
+            let line = page_line(&program, &browser_flags(), virtual_screen, read_size, run_wait, &profile, &address, read_shot.as_deref());
             let done = crate::sandbox::run_browser(&line, &cwd, workspace, limit, cancel)?;
             (dom, err) = (crate::sandbox::decode(&done.stdout), browser_stderr(&done.stderr));
             #[cfg(debug_assertions)]
@@ -1977,7 +1987,7 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
         // (the words that the page the steps left said at their end are not of the page that is shown)
         let seen = copy_name.as_ref().filter(|_| steps.is_none() || steps_left(&err).is_none()).and_then(|_| steps_text(&err));
         let cdn = fetched.map(|fetched| CdnWords { loaded: fetched.loaded, files: fetched.files, refused: fetched.refused });
-        let reading = Reading { not_loaded, steps_lost, read_view_note: read_view_note(&views, virtual_screen), seen, timed_out: how == "timed out", cdn, on_gpu: on_gpu.load(Ordering::Relaxed) };
+        let reading = Reading { not_loaded, steps_lost, read_view_note: if read_view.is_some() { None } else { read_view_note(&views, virtual_screen) }, seen, timed_out: how == "timed out", cdn, on_gpu: on_gpu.load(Ordering::Relaxed) };
         let said = format!("{}{wait_cut}{shortened}{steps_said}", report(&name, browser_name, finished, needs.as_ref(), &console, &dom, &reading));
         if !finished {
             ended(pictures, true);
@@ -3048,6 +3058,39 @@ mod tests {
         assert_eq!(desktop.get_pixel(1260, 20).0, [0xcc, 0x33, 0x33]);
     }
 
+    /// With the real browser, in the real sandbox: one view of its own size, a wide one, is read at that size, and its picture comes from the read's run,
+    /// with steps and without; a phone's width alone is read at the desktop's and pictured in a run of its own, as before.
+    #[test]
+    #[ignore = "starts Edge in the sandbox"]
+    fn one_view_is_read_at_its_size_and_pictured_by_the_read() {
+        let data = crate::in_container::tempdir().unwrap();
+        crate::workspace_grants::use_test_folder(data.path());
+        let (dir, _) = page(&[("index.html", "<!DOCTYPE html><title>w</title><style>body{margin:0}.w{height:40px;background:#cc3333}</style><div class=w id=w></div><button id=b onclick=\"document.getElementById('w').style.background='#3366cc'\">b</button><script>console.log('width ' + innerWidth + 'x' + innerHeight)</script>")]);
+        if !browser().is_some_and(|(program, _)| supports_virtual_screen(&program)) {
+            return;
+        }
+        for steps in [None, Some("await click('#b');")] {
+            let mut arguments = serde_json::json!({"path": "index.html", "views": ["1400x680"]});
+            if let Some(steps) = steps {
+                arguments["steps"] = serde_json::json!(steps);
+            }
+            forget_runs();
+            let said = check_page(&arguments, dir.path(), &AtomicBool::new(false)).unwrap();
+            let runs: Vec<&str> = take_runs().iter().map(|run| run.of).collect();
+            assert_eq!(runs, ["page"], "one run for the read and its picture: {said}");
+            assert!(said.contains("width 1400x680") && !said.contains("read at 1280x800"), "read at the view's size: {said}");
+            let path = said.lines().find(|line| line.starts_with("How it looks at 1400x680 ")).and_then(|line| line.split("`read_file` ").nth(1)).map(PathBuf::from).unwrap_or_else(|| panic!("{said}"));
+            let picture = image::open(path).unwrap().to_rgb8();
+            assert_eq!((picture.width(), picture.height()), (1400, 680));
+            let color = if steps.is_some() { [0x33, 0x66, 0xcc] } else { [0xcc, 0x33, 0x33] };
+            assert_eq!(picture.get_pixel(1380, 20).0, color, "across the whole width, and as the steps left it: {said}");
+        }
+        forget_runs();
+        let phone = check_page(&serde_json::json!({"path": "index.html", "views": ["mobile"]}), dir.path(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(take_runs().iter().map(|run| run.of).collect::<Vec<_>>(), ["page", "picture"], "{phone}");
+        assert!(phone.contains("read at 1280x800"), "{phone}");
+    }
+
     /// With the real browser, in the real sandbox: what a page hides is not in what it shows, with steps and without them. (A style sheet that hides by class is known to the browser, which says
     /// the words in both; the DOM alone does not know it.)
     #[test]
@@ -3535,9 +3578,9 @@ mod tests {
             let profile = profiles.next();
             let line = match mode.as_str() {
                 "shot" => shot_line(&program, &flags, &view_window(1280, 800, false), wait, &profile, &shot, &frame.display().to_string()),
-                "steps" => page_line(&program, &flags, supports_virtual_screen(&program), 2 * wait, &profile, &steps_copy.display().to_string(), None),
-                "read" => page_line(&program, &flags, supports_virtual_screen(&program), wait + READ_MARGIN_MS, &profile, &read_copy.display().to_string(), None),
-                _ => page_line(&program, &flags, supports_virtual_screen(&program), wait, &profile, &index.display().to_string(), None),
+                "steps" => page_line(&program, &flags, supports_virtual_screen(&program), (1280, 800), 2 * wait, &profile, &steps_copy.display().to_string(), None),
+                "read" => page_line(&program, &flags, supports_virtual_screen(&program), (1280, 800), wait + READ_MARGIN_MS, &profile, &read_copy.display().to_string(), None),
+                _ => page_line(&program, &flags, supports_virtual_screen(&program), (1280, 800), wait, &profile, &index.display().to_string(), None),
             };
             let started = std::time::Instant::now();
             // (as the check runs it, when asked to with DOGMIND_PROBE_LIKE_THE_CHECK: with the limit its wait gives, and a run that hung tried once more)
