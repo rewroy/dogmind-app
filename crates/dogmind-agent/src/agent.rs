@@ -1733,6 +1733,8 @@ struct Agent {
     last_req: Option<String>,
     /// How long the person was waited for, in the call that is being run, and why a call was refused when it was.
     approval_wait: Option<Duration>,
+    /// What the person wrote on the card as they said yes (or always): it comes with the call's result ([`Agent::run_call`]).
+    approval_note: Option<String>,
     refusal: Option<&'static str>,
     /// Why a compaction went as it did, for its line.
     compaction_stage: &'static str,
@@ -2023,6 +2025,7 @@ impl Agent {
             running: HashMap::new(),
             last_req: None,
             approval_wait: None,
+            approval_note: None,
             refusal: None,
             compaction_stage: "",
             background,
@@ -4141,6 +4144,21 @@ impl Agent {
     /// A call that has begun, run: the gate first (the rules, the person's approval, plan mode's limits), then the tool, and what follows from its result. A call of the model's own and one a program
     /// makes (`nested`) go through this alike; what is done with the result is for the caller to do: the first puts it in the conversation, the second gives it to the program.
     fn run_call(&mut self, id: &str, name: &str, arguments: &Value, nested: bool) -> Ran {
+        let mut ran = self.run_gated_call(id, name, arguments, nested);
+        // A word the person wrote on the card as they said yes comes with what the call did ("yes, and next time only the lib tests"): it was dropped,
+        // and only a no carried one. (Taken here, it goes with this call alone, a program's own call too.)
+        if let Some(note) = self.approval_note.take() {
+            let said = format!("\n\nnote: the user approved this call and said: {note}");
+            ran.result = match ran.result {
+                Ok(text) => Ok(text + &said),
+                Err(text) => Err(text + &said),
+            };
+        }
+        ran
+    }
+
+    /// [`Agent::run_call`], but for what the person wrote with a yes.
+    fn run_gated_call(&mut self, id: &str, name: &str, arguments: &Value, nested: bool) -> Ran {
         // (`edit` is apply_patch with one edit, and goes through all that apply_patch does: the gate, the marks, the result)
         let as_patch;
         let (name, arguments) = if name == "edit" {
@@ -4931,13 +4949,15 @@ impl Agent {
         // (whichever way it ends, the wait is recorded: what the person was waited for is time of the run that no model or tool had)
         let (decision, permission) = loop {
             match answered.recv_timeout(Duration::from_millis(200)) {
-                Ok((Decision::Approve, _)) => {
+                Ok((Decision::Approve, note)) => {
+                    self.approval_note = note.filter(|note| !note.trim().is_empty());
                     if tool == "web_read" {
                         self.bench.web.note_found(arguments.get("url").and_then(Value::as_str).unwrap_or(""));
                     }
                     break ("approve", Permission::Run);
                 }
-                Ok((Decision::Always, _)) => {
+                Ok((Decision::Always, note)) => {
+                    self.approval_note = note.filter(|note| !note.trim().is_empty());
                     if tool == "web_read" {
                         self.bench.web.note_found(arguments.get("url").and_then(Value::as_str).unwrap_or(""));
                     }
@@ -5011,6 +5031,9 @@ impl Agent {
         self.approval_wait = Some(wait);
         let req = self.last_req.clone();
         let mut line = json!({"tool": tool, "risk": risk_name, "asked": trajectory::stamp(asked_at), "answered": trajectory::now(), "wait_ms": wait.as_millis() as u64, "decision": decision});
+        if let Some(note) = &self.approval_note {
+            line["note_chars"] = json!(note.chars().count());
+        }
         if let Some(program) = &self.program {
             line["parent"] = json!(program.id);
         }
@@ -5501,7 +5524,8 @@ mod tests {
                 Event::Approval(approval) => {
                     log.push(format!("approval:{}:{}", approval.tool, approval.risk.name()));
                     reasons.push(approval.reason.clone());
-                    approval.answer.send((decision, Some("not that".into()))).unwrap();
+                    // (a reason with a no; a yes has none here, as one would come with the result)
+                    approval.answer.send((decision, (decision == Decision::Reject).then(|| "not that".into()))).unwrap();
                 }
                 Event::Failed(message) => log.push(format!("failed:{message}")),
                 Event::TurnEnded { cancelled } => return (log, cancelled, reasons),
@@ -6060,6 +6084,38 @@ note: the helper took")), "{log:?}");
         assert!(last_word["tools"].as_array().is_some_and(|tools| !tools.is_empty()), "offered to the end");
         let past = &bodies[HELPER_STEPS + 2]["messages"];
         assert!(past.as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("There is no more looking"), "{past}");
+    }
+
+    /// What the person writes on the card as they say yes reaches the model with the call's result, and is in the trajectory by its length; a yes
+    /// with nothing written adds nothing.
+    #[test]
+    fn a_word_written_with_a_yes_comes_with_the_calls_result() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (client, bodies) = server(vec![
+            call_answer("create_file", serde_json::json!({"path": "x.txt", "content": "c"})),
+            call_answer("create_file", serde_json::json!({"path": "y.txt", "content": "c"})),
+            text_answer("ok"),
+            // (asked once more, as files were written and nothing checked)
+            text_answer("ok"),
+        ]);
+        let run = run_agent(dir.path(), client, Mode::Default);
+        run.handle.commands.send(Command::Send("write".into())).unwrap();
+        let mut notes = vec![Some("and next time, y.txt too".to_string()), Some("  ".to_string())].into_iter();
+        loop {
+            match run.events.recv_timeout(Duration::from_secs(20)).expect("the turn ended") {
+                Event::Approval(approval) => approval.answer.send((Decision::Approve, notes.next().flatten())).unwrap(),
+                Event::TurnEnded { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(dir.path().join("x.txt").exists() && dir.path().join("y.txt").exists());
+        let bodies = bodies.lock().unwrap();
+        let result_of = |at: usize| bodies[at]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(result_of(1).ends_with("\n\nnote: the user approved this call and said: and next time, y.txt too"), "{}", result_of(1));
+        assert!(!result_of(2).contains("note: the user approved"), "a yes with nothing written adds nothing: {}", result_of(2));
+        let lines = trajectory_of(&run);
+        let approvals = of_kind(&lines, "approval");
+        assert_eq!(approvals.iter().map(|line| line["note_chars"].as_u64()).collect::<Vec<_>>(), [Some(24), None], "{approvals:?}");
     }
 
     #[test]

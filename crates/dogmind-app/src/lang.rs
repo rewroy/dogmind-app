@@ -841,7 +841,7 @@ const JA: &[(&str, &str)] = &[
     ("low", "低"),
     ("medium", "中"),
     ("high", "高"),
-    ("Reason (optional)", "理由 (任意)"),
+    ("Reason or a word with your yes (optional)", "理由や、許可に添える一言 (任意)"),
     ("Find in this conversation", "この会話を検索"),
     ("Search sessions", "セッションを検索"),
     ("Yes (Y)", "承認 (Y)"),
