@@ -608,6 +608,27 @@ pub trait Provider: Send + Sync {
     fn on_this_machine(&self) -> bool {
         false
     }
+    /// Whether the model is a cloud's, which reads each token of a tool's answer fast and cached: with a wide context, it reads more at once
+    /// (`tools::Limits::WIDE`). Not a model a person runs, here or on their network.
+    fn wide_tools(&self) -> bool {
+        false
+    }
+}
+
+/// Whether a server's name is one on the internet: not this machine, not an address of a private network (10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7),
+/// and not a name of one machine or of a home network (no dot, `.local`, `.lan`, `.home`, `.internal`, `.home.arpa`).
+pub fn is_public_host(url: &Url) -> bool {
+    if is_loopback(url) {
+        return false;
+    }
+    let host = url.host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if let Ok(address) = host.parse::<std::net::IpAddr>() {
+        return match address {
+            std::net::IpAddr::V4(v4) => !(v4.is_private() || v4.is_link_local() || v4.is_loopback() || v4.is_unspecified()),
+            std::net::IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80),
+        };
+    }
+    host.contains('.') && ![".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain"].iter().any(|end| host.ends_with(end))
 }
 
 /// Whether an address is of this machine: `localhost`, or a loopback IP.
@@ -747,6 +768,12 @@ impl Provider for Client {
 
     fn on_this_machine(&self) -> bool {
         self.own_engine || is_loopback(&self.base)
+    }
+
+    /// A service on the internet's name, as OpenAI's API is: not this app's engine, not a Straydog anywhere (which says it writes calls as they come), and
+    /// not a machine of the person's network (a loopback or private address, a name of no dots or of a home network's).
+    fn wide_tools(&self) -> bool {
+        !self.own_engine && !self.tool_writing && is_public_host(&self.base)
     }
 
     fn restart(&self, cancel: &AtomicBool) -> Restart {
@@ -1159,6 +1186,19 @@ impl ServerInfo {
 mod tests {
     use super::*;
 
+    /// A server on the internet (a cloud's API) reads more at once; one on this machine or the person's network does not, by name or by address.
+    #[test]
+    fn a_public_host_is_one_on_the_internet() {
+        for (address, public) in [
+            ("https://api.openai.com/v1", true), ("https://openrouter.ai/api/v1", true), ("http://8.8.8.8/v1", true),
+            ("http://localhost:8080/v1", false), ("http://127.0.0.1:8080/v1", false), ("http://192.168.1.20:8080/v1", false), ("http://10.0.0.5/v1", false),
+            ("http://172.20.1.1/v1", false), ("http://[::1]:8080/v1", false), ("http://[fd00::1]/v1", false), ("http://server:8080/v1", false),
+            ("http://server.lan/v1", false), ("http://box.local/v1", false), ("http://nas.home.arpa/v1", false),
+        ] {
+            assert_eq!(is_public_host(&Url::parse(address).unwrap()), public, "{address}");
+        }
+    }
+
     /// Straydog's comment while it reads a prompt is read as how far it has got; other comments, and a malformed one, are nothing.
     /// A server that refuses to be asked for a call is sent the same request without it, its thinking closed still, and not asked so again.
     #[test]
@@ -1275,7 +1315,7 @@ mod tests {
         for here in ["http://127.0.0.1:8080", "http://localhost:8080/v1", "http://[::1]:8080", "http://127.0.0.2:1", "http://LOCALHOST", "http://engine.localhost:9"] {
             assert!(is_loopback(&Url::parse(here).unwrap()), "{here}");
         }
-        for there in ["http://192.168.0.100:8080", "https://api.example.com", "http://localhost.example.com", "http://10.0.0.1"] {
+        for there in ["http://192.168.1.20:8080", "https://api.example.com", "http://localhost.example.com", "http://10.0.0.1"] {
             assert!(!is_loopback(&Url::parse(there).unwrap()), "{there}");
         }
     }

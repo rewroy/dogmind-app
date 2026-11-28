@@ -695,6 +695,10 @@ fn observe(message: &Value, thread: &str, reasoning: &mut String, usage: &mut Op
 }
 
 impl Provider for Codex {
+    fn wide_tools(&self) -> bool {
+        true
+    }
+
     /// The whole conversation is one input: a tool's picture is as good as the person's.
     fn images_in_tool_results(&self) -> bool {
         true

@@ -138,6 +138,8 @@ const MAX_FAILED_CALLS: usize = 12;
 const MAX_CONTINUES: u32 = 8;
 /// Answers with nothing in them that are asked for again before the turn says so.
 const EMPTY_RETRIES: u32 = 2;
+/// The context from which a cloud model reads more at once ([`tools::Limits::WIDE`]): at 128 KiB a read is some 35,000 tokens, a sixth of it.
+const WIDE_TOOLS_WINDOW: u64 = 200_000;
 const CHARS_A_TOKEN: usize = 3;
 /// What a forced compaction leaves after its checkpoint: it is asked for, so a short conversation is worth it too.
 const FORCED_KEEP: usize = 4;
@@ -2060,6 +2062,8 @@ impl Agent {
                     }
                     self.model = model;
                     self.window = window;
+                    // (a cloud model of a wide context reads more at once: tools::Limits)
+                    self.bench.limits = if self.provider.as_ref().is_some_and(|provider| provider.wide_tools()) && window >= WIDE_TOOLS_WINDOW { tools::Limits::WIDE } else { tools::Limits::LOCAL };
                     // (a window that is not the provider's is said, for a run that compacts is read against it; the compaction lines carry the one in use)
                     if window != provided {
                         self.traj.write("connection", None, json!({"what": "window", "ms": 0, "outcome": format!("{window} tokens, from {from} (the provider says {provided})"), "at": trajectory::now()}));
@@ -3892,14 +3896,14 @@ impl Agent {
     fn run_reads(&mut self, calls: &[crate::message::ToolCall]) -> usize {
         // (each parsed as free_read did when it let it through, so what runs is what the gate saw)
         let parsed: Vec<Value> = calls.iter().map(|call| arguments_of(call).unwrap_or_default()).collect();
-        let (workspace, baseline, cancel, secrets) = (self.workspace.clone(), self.bench.baseline.clone(), self.cancel.clone(), self.gate.secrets.clone());
+        let (workspace, baseline, cancel, secrets, limits) = (self.workspace.clone(), self.bench.baseline.clone(), self.cancel.clone(), self.gate.secrets.clone(), self.bench.limits);
         let results: Vec<_> = std::thread::scope(|scope| {
             let running: Vec<_> = calls.iter().zip(&parsed).map(|(call, arguments)| {
                 let (workspace, baseline, cancel, secrets) = (&workspace, &baseline, &cancel, &secrets);
                 self.tool_started(&call.id, &call.function.name, Some(arguments), &call.function.arguments, calls.len());
                 let started = Instant::now();
                 scope.spawn(move || {
-                    let result = std::panic::catch_unwind(|| Workbench::run_read(&call.function.name, arguments, workspace, baseline.as_deref(), secrets, cancel))
+                    let result = std::panic::catch_unwind(|| Workbench::run_read(&call.function.name, arguments, workspace, baseline.as_deref(), secrets, cancel, limits))
                         .unwrap_or_else(|_| (Err("the tool panicked".into()), None));
                     (result, started.elapsed())
                 })
@@ -4526,7 +4530,7 @@ impl Agent {
                 } else if self.gate.check(name, &arguments, &self.workspace) != Verdict::Allow {
                     Err("this needs the user's leave, which only the agent that asked you can ask for: say in your answer that you could not read it".into())
                 } else {
-                    Workbench::run_read(name, &arguments, &self.workspace, baseline.as_deref(), &secrets, &self.cancel).0
+                    Workbench::run_read(name, &arguments, &self.workspace, baseline.as_deref(), &secrets, &self.cancel, self.bench.limits).0
                 };
                 if name == "read_file" && result.is_ok() {
                     if let Some(path) = arguments.get("path").and_then(Value::as_str) {
