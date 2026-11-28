@@ -160,7 +160,7 @@ impl ProviderConfig {
             return Some(t(ADDRESS_HOLDS_A_KEY).into());
         }
         if self.kind == Kind::Server && dogmind_agent::http::Url::parse(self.base_url.trim()).is_err() {
-            return Some(t("An address looks like http://192.168.0.100:8080/v1").into());
+            return Some(t("An address looks like http://192.168.1.20:8080/v1").into());
         }
         if self.kind == Kind::Anthropic && !self.base_url.trim().is_empty() && dogmind_agent::http::Url::parse(self.base_url.trim()).is_err() {
             return Some(t("An address looks like https://api.anthropic.com/v1, or leave it empty.").into());
@@ -873,8 +873,8 @@ mod tests {
         let path = dir.path().join("sub/settings.json");
         assert_eq!(Settings::load(&path), Settings::fresh());
         let mut settings = Settings::default();
-        settings.providers.push(ProviderConfig { name: "homelab".into(), kind: Kind::Server, base_url: "http://192.168.0.100:8080/v1".into(), model: String::new(), api_key: "env:KEY".into() });
-        settings.active = "homelab".into();
+        settings.providers.push(ProviderConfig { name: "server".into(), kind: Kind::Server, base_url: "http://192.168.1.20:8080/v1".into(), model: String::new(), api_key: "env:KEY".into() });
+        settings.active = "server".into();
         settings.vram = Some(5.0);
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), settings);
@@ -1020,22 +1020,22 @@ mod tests {
         let dir = crate::in_container::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let mut settings = Settings::default();
-        settings.providers.push(server("Homelab", "http://host/v1"));
+        settings.providers.push(server("Server", "http://host/v1"));
         settings.providers.last_mut().unwrap().api_key = KEY.into();
         settings.search_key = OTHER.into();
         let done = settings.move_keys_to(&Refusing);
         assert!(!done.moved && done.to_save());
-        assert_eq!(done.not_kept.iter().map(|(owner, _)| owner.as_str()).collect::<Vec<_>>(), ["Homelab", "the web search"], "{done:?}");
+        assert_eq!(done.not_kept.iter().map(|(owner, _)| owner.as_str()).collect::<Vec<_>>(), ["Server", "the web search"], "{done:?}");
         let words = done.words();
         assert_eq!(words.len(), 2);
-        assert!(words[0].contains("Homelab") && words[0].contains("access denied") && words[0].contains("Paste it again"), "{words:?}");
+        assert!(words[0].contains("Server") && words[0].contains("access denied") && words[0].contains("Paste it again"), "{words:?}");
         assert!(words.iter().all(|said| !said.contains(KEY) && !said.contains(OTHER)), "the key is not in what is said");
         settings.save(&path).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(!written.contains(KEY) && !written.contains(OTHER), "{written}");
         // (and one the store takes goes, with the others still said)
         let mut settings = Settings::default();
-        settings.providers.push(server("Homelab", "http://host/v1"));
+        settings.providers.push(server("Server", "http://host/v1"));
         settings.providers.last_mut().unwrap().api_key = KEY.into();
         let store = keys::MemoryKeys::default();
         let done = settings.move_keys_to(&store);
@@ -1057,12 +1057,12 @@ mod tests {
             "https://host.example/v1?v=2&token=abc", "https://host.example/v1?access_token=abc#x", "https://host.example/v1?auth=abc", "https://host.example/v1?x=sk-0123456789abcdefghij",
             "https://host.example/v1?a=1&b=abcdefghijklmnopqrstuvwxyz0123456",
         ] {
-            let problem = server("Homelab", address).problem();
+            let problem = server("Server", address).problem();
             assert!(problem.is_some_and(|words| words.contains("API key field")), "{address}");
             assert!(address_holds_a_key(address), "{address}");
         }
-        for address in ["http://192.168.0.100:8080/v1", "https://host.example/v1?v=2", "https://host.example/v1?api-version=2024-02-01", "https://host.example:8443/v1/", "https://host.example/v1?key=", "http://localhost:8080/v1#key=none"] {
-            assert!(server("Homelab", address).problem().is_none(), "{address}");
+        for address in ["http://192.168.1.20:8080/v1", "https://host.example/v1?v=2", "https://host.example/v1?api-version=2024-02-01", "https://host.example:8443/v1/", "https://host.example/v1?key=", "http://localhost:8080/v1#key=none"] {
+            assert!(server("Server", address).problem().is_none(), "{address}");
             assert!(!address_holds_a_key(address), "{address}");
         }
         // (and Claude's own address, or none, as before)
@@ -1078,7 +1078,7 @@ mod tests {
             let problem = server(name, "http://host/v1").problem();
             assert!(problem.is_some_and(|words| words.contains("API key field") && !words.contains(name)), "{name}");
         }
-        for name in ["Homelab", "This PC", "Claude (work)", "サーバー 1"] {
+        for name in ["Server", "This PC", "Claude (work)", "サーバー 1"] {
             assert!(server(name, "http://host/v1").problem().is_none(), "{name}");
         }
     }
@@ -1091,13 +1091,13 @@ mod tests {
         let path = dir.path().join("settings.json");
         let mut settings = Settings::default();
         settings.providers.push(server(KEY, &format!("https://host.example/v1?key={KEY}")));
-        settings.providers.push(server("Homelab", &format!("https://user:{KEY}@host.example/v1")));
+        settings.providers.push(server("Server", &format!("https://user:{KEY}@host.example/v1")));
         settings.providers.push(server("Ordinary", "https://host.example/v1?v=2"));
         settings.active = KEY.into();
         settings.save(&path).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(!written.contains(KEY) && !written.contains("sk-"), "{written}");
-        assert!(written.contains("https://host.example/v1?v=2") && written.contains("Ordinary") && written.contains("Homelab"), "what is ordinary stays: {written}");
+        assert!(written.contains("https://host.example/v1?v=2") && written.contains("Ordinary") && written.contains("Server"), "what is ordinary stays: {written}");
     }
 
     #[test]
@@ -1169,7 +1169,7 @@ mod tests {
     fn a_server_needs_a_url_it_can_reach() {
         let mut provider = ProviderConfig { name: "p".into(), kind: Kind::Server, base_url: "ftp://x/v1".into(), model: String::new(), api_key: String::new() };
         assert!(provider.problem().is_some());
-        provider.base_url = "http://192.168.0.100:8080/v1".into();
+        provider.base_url = "http://192.168.1.20:8080/v1".into();
         assert!(provider.problem().is_none());
         provider.base_url = "https://x/v1".into();
         assert!(provider.problem().is_none(), "an https server is reachable too");

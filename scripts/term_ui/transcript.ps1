@@ -16,7 +16,7 @@ $asks = @{
 }
 foreach ($display in 'en', 'ja') {
   $theme = if ($display -eq 'en') { 'dark' } else { 'light' }
-  $data = New-Data "$tag-$display" -Display $display -Theme $theme -Extra @{ providers = @(@{ name = 'Homelab'; kind = 'server'; base_url = $env:TERM_UI_SERVER }) }
+  $data = New-Data "$tag-$display" -Display $display -Theme $theme -Extra @{ providers = @(@{ name = 'Server'; kind = 'server'; base_url = $env:TERM_UI_SERVER }) }
   $work = "$S\work\$tag-$display"
   # (a picture of a window, wider than tall, as a screenshot the person sends is)
   New-Picture "$work\window.png"

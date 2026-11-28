@@ -7669,7 +7669,7 @@ impl App {
                 field_cue(self.fields[KEY_FIELD], t("Kept in Windows Credential Manager"));
                 match self.kind {
                     Kind::Server => {
-                        field_cue(self.fields[1], "http://192.168.0.100:8080/v1");
+                        field_cue(self.fields[1], "http://192.168.1.20:8080/v1");
                         field_cue(self.fields[2], t("The first it offers"));
                     }
                     Kind::Anthropic => {

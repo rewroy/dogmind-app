@@ -380,7 +380,7 @@ const JA: &[(&str, &str)] = &[
     ("Another computer or an online service", "別のコンピューターやオンラインサービス"),
     ("ChatGPT plan (Codex)", "ChatGPT のプラン (Codex)"),
     ("Claude (API key)", "Claude (API キー)"),
-    ("An address looks like http://192.168.0.100:8080/v1", "アドレスは http://192.168.0.100:8080/v1 のような形です"),
+    ("An address looks like http://192.168.1.20:8080/v1", "アドレスは http://192.168.1.20:8080/v1 のような形です"),
     ("An address looks like https://api.anthropic.com/v1, or leave it empty.", "アドレスは https://api.anthropic.com/v1 のような形です。空欄でもかまいません。"),
     ("Claude needs an API key: paste it here.", "Claude には API キーが必要です。ここに貼り付けてください。"),
     ("The key could not be removed from Windows Credential Manager, so it is still kept there: {0}", "キーを Windows の資格情報マネージャーから削除できませんでした。まだそこに保存されています: {0}"),
