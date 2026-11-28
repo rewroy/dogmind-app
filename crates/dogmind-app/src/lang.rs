@@ -895,7 +895,7 @@ const JA: &[(&str, &str)] = &[
     ("cached —", "キャッシュ —"),
     ("about {0} tokens", "約 {0} token"),
     ("{0} tokens", "{0} token"),
-    ("{0} tok/s", "{0} token/秒"),
+    ("{0} tok/s", "{0} tok/s"),
     ("repeats {0} ({1})", "{0} のやり直し ({1})"),
     ("its steps are in {0}", "ステップは {0} にあります"),
     ("Helper", "サブエージェント"),
