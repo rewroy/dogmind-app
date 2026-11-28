@@ -116,36 +116,39 @@ pub(crate) const WEB_RULES: &str = "## Web Content
 #[cfg(windows)]
 pub(crate) const NO_DRIVE_ROOT: &str = "In the sandbox, `dir`, `del` and `erase` work only in their plain forms, and `vol`, `tree`, `attrib`, `xcopy`, `robocopy` and `where /r` answer \"Access is denied\" or an odd error even inside the workspace, because they read the drive's root. List with `list_files` or `find_files`. Delete with a plain `del a.txt` or `rmdir /s /q folder`, and copy with `copy`.";
 
+/// An entry as a listing names it: a folder with `/`, a big file with its size; and whether it is a folder of the workspace's own (not a link or
+/// another reparse point, which may lead out of it). None for `.git`.
+fn entry_name(entry: &std::fs::DirEntry) -> Option<(String, bool)> {
+    let name = entry.file_name().to_string_lossy().to_string();
+    if name == ".git" {
+        return None;
+    }
+    let metadata = entry.metadata().ok();
+    // Directory enumeration on Windows already supplies the attributes. Follow links
+    // and other reparse points by path so that a dangling target is not shown as a folder.
+    let plain = metadata.as_ref().filter(|data| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            data.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT == 0
+        }
+        #[cfg(not(windows))]
+        {
+            !data.is_symlink()
+        }
+    });
+    if plain.map_or_else(|| entry.path().is_dir(), |data| data.is_dir()) {
+        Some((format!("{name}/"), plain.is_some()))
+    } else {
+        let big = metadata.map(|data| data.len()).filter(|size| *size >= 100 * 1024).map_or(String::new(), |size| format!(" ({:.1} MB)", size as f64 / (1024.0 * 1024.0)));
+        Some((format!("{name}{big}"), false))
+    }
+}
+
 /// What is in the workspace at its top: a model that is not told looks, and one that finds nothing looks elsewhere.
 fn folder_contents(entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>) -> String {
     const SHOWN: usize = 40;
-    let mut names = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == ".git" {
-            continue;
-        }
-        let metadata = entry.metadata().ok();
-        // Directory enumeration on Windows already supplies the attributes. Follow links
-        // and other reparse points by path so that a dangling target is not shown as a folder.
-        let plain = metadata.as_ref().filter(|data| {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                data.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT == 0
-            }
-            #[cfg(not(windows))]
-            {
-                !data.is_symlink()
-            }
-        });
-        if plain.map_or_else(|| entry.path().is_dir(), |data| data.is_dir()) {
-            names.push(format!("{name}/"));
-        } else {
-            let big = metadata.map(|data| data.len()).filter(|size| *size >= 100 * 1024).map_or(String::new(), |size| format!(" ({:.1} MB)", size as f64 / (1024.0 * 1024.0)));
-            names.push(format!("{name}{big}"));
-        }
-    }
+    let mut names: Vec<String> = entries.flatten().filter_map(|entry| entry_name(&entry)).map(|(name, _)| name).collect();
     names.sort();
     if names.is_empty() {
         return "The workspace is empty: this is a new project, and it starts here.".to_string();
@@ -198,21 +201,67 @@ fn environment() -> String {
     )
 }
 
+/// Folders whose contents a first look does not need: what a build or an installer makes, and an editor's own.
+const NOT_LOOKED_INTO: [&str; 9] = ["node_modules", "target", "__pycache__", "venv", "bin", "obj", "build", "out", "packages"];
+
+/// One level down: what each of the workspace's own top folders holds, a few names each and some sixty in all, so that a first look need not ask for it
+/// (in the owner's records, six of the eight rounds that sessions began with listing alone listed a top folder). Not a folder that is a link, nor a
+/// hidden one, nor what a build makes ([`NOT_LOOKED_INTO`], or a folder that says it is a cache with a `CACHEDIR.TAG`). None where there is no such folder.
+fn one_level_down(root: &Path) -> Option<String> {
+    const EACH: usize = 8;
+    const MOST: usize = 60;
+    let mut folders: Vec<String> = std::fs::read_dir(root).ok()?.flatten().filter_map(|entry| entry_name(&entry)).filter(|(_, own)| *own).map(|(name, _)| name)
+        .filter(|name| !name.starts_with('.') && !NOT_LOOKED_INTO.iter().any(|skipped| name.trim_end_matches('/').eq_ignore_ascii_case(skipped))).collect();
+    folders.sort();
+    let (mut parts, mut used, mut left) = (Vec::new(), 0, 0);
+    for folder in &folders {
+        if used >= MOST {
+            left += 1;
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(root.join(folder.trim_end_matches('/'))) else { continue };
+        let mut names: Vec<String> = entries.flatten().filter_map(|entry| entry_name(&entry)).map(|(name, _)| name).collect();
+        // (a cache says so of itself: a build's target of another name)
+        if names.iter().any(|name| name == "CACHEDIR.TAG") {
+            continue;
+        }
+        if names.is_empty() {
+            parts.push(format!("{folder}: empty"));
+            continue;
+        }
+        names.sort();
+        let shown = names.len().min(EACH).min(MOST - used);
+        used += shown;
+        let more = if names.len() > shown { format!(", and {} more", names.len() - shown) } else { String::new() };
+        parts.push(format!("{folder}: {}{more}", names[..shown].join(", ")));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let rest = if left > 0 { format!(" ({left} folders more not shown)") } else { String::new() };
+    Some(format!("One level down: {}.{rest}", parts.join("; ")))
+}
+
 /// What the first message of a session carries: what is in the workspace, and where its git stands.
 pub fn workspace_state(cwd: &Path) -> String {
+    #[cfg(windows)]
+    let refused = {
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        crate::sandbox::refusal(cwd, home.as_deref())
+    };
+    #[cfg(not(windows))]
+    let refused: Option<String> = None;
+    // (not in a whole user folder or drive: what is one level down there is the person's own files, not a project's)
+    let down = if refused.is_none() { one_level_down(cwd).map_or(String::new(), |down| format!("\n- {down}")) } else { String::new() };
     let details = match std::fs::read_dir(cwd).map(folder_contents) {
-        Ok(contents) => format!("{contents}\n- {}", workspace_git_state(cwd)),
+        Ok(contents) => format!("{contents}{down}\n- {}", workspace_git_state(cwd)),
         Err(error) => format!("The workspace could not be listed: {error}"),
     };
     let state = format!("## The Workspace\n- Root, which relative paths start at: `{}`\n- {details}", cwd.display());
-    #[cfg(windows)]
-    {
-        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
-        if let Some(reason) = crate::sandbox::refusal(cwd, home.as_deref()) {
-            return format!("{state}\n- {reason}");
-        }
+    match refused {
+        Some(reason) => format!("{state}\n- {reason}"),
+        None => state,
     }
-    state
 }
 
 fn workspace_git_state(cwd: &Path) -> String {
@@ -1138,6 +1187,37 @@ mod tests {
         assert!(state.contains("a.txt, src/.") && !state.contains("The workspace is empty") && !state.contains(".git/"), "{state}");
         std::fs::write(folder.path().join("big.log"), vec![b'x'; 300 * 1024]).unwrap();
         assert!(workspace_state(folder.path()).contains("a.txt, big.log (0.3 MB), src/."), "a big file says how big");
+    }
+
+    /// The first message says what each top folder holds, a few names each, and leaves out hidden folders, what a build makes and a link's folder.
+    #[test]
+    fn the_first_message_says_what_is_one_level_down() {
+        let folder = crate::in_container::tempdir().unwrap();
+        let root = folder.path();
+        for made in ["dist/DogmindApp", "Materials/Lingle", "node_modules/left-pad", ".github/workflows", "empty"] {
+            std::fs::create_dir_all(root.join(made)).unwrap();
+        }
+        std::fs::write(root.join("Materials/a.png"), "x").unwrap();
+        std::fs::create_dir(root.join("target-profile")).unwrap();
+        std::fs::write(root.join("target-profile/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55").unwrap();
+        std::fs::create_dir(root.join("logs")).unwrap();
+        for at in 0..12 {
+            std::fs::write(root.join(format!("logs/{at:02}.log")), "x").unwrap();
+        }
+        let state = workspace_state(root);
+        let down = state.lines().find(|line| line.starts_with("- One level down: ")).unwrap_or_else(|| panic!("{state}"));
+        assert_eq!(down, "- One level down: Materials/: Lingle/, a.png; dist/: DogmindApp/; empty/: empty; logs/: 00.log, 01.log, 02.log, 03.log, 04.log, 05.log, 06.log, 07.log, and 4 more.");
+        let many = crate::in_container::tempdir().unwrap();
+        for at in 0..9 {
+            for file in 0..9 {
+                std::fs::create_dir_all(many.path().join(format!("f{at}"))).unwrap();
+                std::fs::write(many.path().join(format!("f{at}/{file}.txt")), "").unwrap();
+            }
+        }
+        let down = one_level_down(many.path()).unwrap();
+        assert_eq!(down.matches(".txt").count(), 60, "sixty names in all: {down}");
+        assert!(down.ends_with("(1 folders more not shown)") && down.contains("f7/: 0.txt, 1.txt, 2.txt, 3.txt, and 5 more"), "{down}");
+        assert_eq!(one_level_down(crate::in_container::tempdir().unwrap().path()), None, "no folder, no line");
     }
 
     #[cfg(any(unix, windows))]
