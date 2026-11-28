@@ -67,7 +67,7 @@ pub fn engine_on_this_machine(here: bool) {
 /// Whether a page draws with WebGL, from its HTML and the scripts of its own it loads: a context of it named, or a library that draws with it (three.js by its
 /// file or its import name, Babylon.js, PixiJS, A-Frame, regl).
 fn draws_webgl(texts: &[String]) -> bool {
-    let pattern = Regex::new(r#"(?i)webgl|three(\.module)?(\.min)?\.js|from\s*["']three["']|["']three["']\s*:|babylon|pixi(\.min)?\.js|aframe(\.min)?\.js|\bregl\b"#).expect("the pattern is valid");
+    let pattern = { static WEBGL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); WEBGL.get_or_init(|| Regex::new(r#"(?i)webgl|three(\.module)?(\.min)?\.js|from\s*["']three["']|["']three["']\s*:|babylon|pixi(\.min)?\.js|aframe(\.min)?\.js|\bregl\b"#).expect("the pattern is valid")) };
     texts.iter().any(|text| pattern.is_match(text))
 }
 const FLAGS: &str = "--headless=new --no-sandbox --no-first-run --disable-background-networking --disable-sync --disable-component-update --disable-features=msWindowsTaskManager,DisableLoadExtensionCommandLineSwitch --enable-logging=stderr --log-level=0 --allow-file-access-from-files";
@@ -463,8 +463,10 @@ fn utf8_declared(html: &str) -> String {
     if content_type.is_match(html) {
         return content_type.replace(html, "${1}charset=utf-8").into_owned();
     }
-    let place = |pattern: &str| Regex::new(pattern).ok().and_then(|pattern| pattern.find(html).map(|found| found.end()));
-    let at = place(r"(?i)<head(?:\s[^>]*)?>").or_else(|| place(r"(?i)<html(?:\s[^>]*)?>")).or_else(|| place(r"(?i)^\s*<!doctype[^>]*>")).unwrap_or(0);
+    // (where it goes: after the head's tag, else the html's, else the doctype; each pattern built once)
+    static PLACES: std::sync::OnceLock<[Regex; 3]> = std::sync::OnceLock::new();
+    let places = PLACES.get_or_init(|| [r"(?i)<head(?:\s[^>]*)?>", r"(?i)<html(?:\s[^>]*)?>", r"(?i)^\s*<!doctype[^>]*>"].map(|pattern| Regex::new(pattern).expect("the pattern is valid")));
+    let at = places.iter().find_map(|pattern| pattern.find(html).map(|found| found.end())).unwrap_or(0);
     format!("{}<meta charset=\"utf-8\">{}", &html[..at], &html[at..])
 }
 
@@ -870,7 +872,18 @@ struct Needs {
 }
 
 fn attribute(tag: &str, name: &str) -> Option<String> {
-    let pattern = Regex::new(&format!(r#"(?i)\b{name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)).expect("the pattern is valid");
+    // (the four names asked for, each built once; another is built as it is asked for)
+    static NAMES: std::sync::OnceLock<[(&str, Regex); 4]> = std::sync::OnceLock::new();
+    let shape = |name: &str| Regex::new(&format!(r#"(?i)\b{name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)).expect("the pattern is valid");
+    let names = NAMES.get_or_init(|| ["type", "rel", "href", "src"].map(|name| (name, shape(name))));
+    let built;
+    let pattern = match names.iter().find(|(known, _)| *known == name) {
+        Some((_, pattern)) => pattern,
+        None => {
+            built = shape(name);
+            &built
+        }
+    };
     let found = pattern.captures(tag)?;
     Some(found.get(1).or(found.get(2)).or(found.get(3))?.as_str().to_string())
 }
@@ -920,7 +933,7 @@ fn follow(file: &Path, map: &[(String, String)], imports: &mut ModuleImports, ro
 }
 
 fn imports_of(text: &str, folder: &Path, map: &[(String, String)], imports: &mut ModuleImports, root: &Path, scan: ModuleScan) {
-    let pattern = Regex::new(r#"(?m)(?:^|[\s;])(?:import|export)\s[^'"\n;]*?from\s*['"]([^'"]+)['"]|(?:^|[\s;])import\s*['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]"#).expect("the pattern is valid");
+    let pattern = { static IMPORTS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); IMPORTS.get_or_init(|| Regex::new(r#"(?m)(?:^|[\s;])(?:import|export)\s[^'"\n;]*?from\s*['"]([^'"]+)['"]|(?:^|[\s;])import\s*['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]"#).expect("the pattern is valid")) };
     for found in pattern.captures_iter(text) {
         let Some(name) = found.get(1).or(found.get(2)).or(found.get(3)) else { continue };
         // Map targets are relative to the page that declares the map; other imports are relative to the importing module.
@@ -946,7 +959,7 @@ fn inspect_page(page: &Path, scan: ModuleScan) -> Needs {
     let mut needs = Needs::default();
     let Ok((text, _)) = page_text(page) else { return needs };
     let root = page.parent().unwrap_or(Path::new("."));
-    let scripts = Regex::new(r"(?is)<script\b([^>]*)>(.*?)</script\s*>").expect("the pattern is valid");
+    let scripts = { static SCRIPTS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); SCRIPTS.get_or_init(|| Regex::new(r"(?is)<script\b([^>]*)>(.*?)</script\s*>").expect("the pattern is valid")) };
     let mut map = Vec::new();
     for found in scripts.captures_iter(&text) {
         if attribute(&found[1], "type").is_some_and(|kind| kind.eq_ignore_ascii_case("importmap")) {
@@ -957,7 +970,7 @@ fn inspect_page(page: &Path, scan: ModuleScan) -> Needs {
             }
         }
     }
-    let links = Regex::new(r"(?is)<link\b[^>]*>").expect("the pattern is valid");
+    let links = { static LINKS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); LINKS.get_or_init(|| Regex::new(r"(?is)<link\b[^>]*>").expect("the pattern is valid")) };
     for link in links.find_iter(&text) {
         if attribute(link.as_str(), "rel").is_some_and(|rel| rel.eq_ignore_ascii_case("stylesheet")) {
             match attribute(link.as_str(), "href") {
@@ -1061,8 +1074,8 @@ const NO_SOUND_YET: &str = "The AudioContext was not allowed to start";
 const SOUND_NOTE: &str = "(The AudioContext line is the browser's rule that sound waits for a person's tap, click or key. Those of steps are not a person's to the browser, so it comes whatever the page does: a page that creates or resumes its AudioContext in a handler of a person's input plays in a real browser.)\n";
 
 fn console_lines(err: &str, folder_url: &str) -> Vec<String> {
-    let start = Regex::new(r#"INFO:CONSOLE:\d+\] "(.*)"#).expect("the pattern is valid");
-    let end = Regex::new(r#"^(.*)", source: (.*) \((\d+)\)\s*$"#).expect("the pattern is valid");
+    let start = { static CONSOLE_START: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); CONSOLE_START.get_or_init(|| Regex::new(r#"INFO:CONSOLE:\d+\] "(.*)"#).expect("the pattern is valid")) };
+    let end = { static CONSOLE_END: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); CONSOLE_END.get_or_init(|| Regex::new(r#"^(.*)", source: (.*) \((\d+)\)\s*$"#).expect("the pattern is valid")) };
     let (mut lines, mut open): (Vec<String>, Option<String>) = (Vec::new(), None);
     let finish = |text: &str, source: &str, line: &str, lines: &mut Vec<String>| {
         if source.starts_with("chrome-extension:") || source.starts_with("chrome:") || source.starts_with("edge:") {
@@ -1307,7 +1320,7 @@ fn left_words(left: &Left, base_url: &str, copy: &str, page_name: &str) -> Strin
 
 /// The title and the words a person would read, from the page as its scripts left it.
 fn shown(dom: &str) -> (String, String) {
-    let title = Regex::new(r"(?is)<title[^>]*>(.*?)</title\s*>").expect("the pattern is valid").captures(dom).map_or(String::new(), |found| found[1].trim().to_string());
+    let title = { static TITLE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); TITLE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title\s*>").expect("the pattern is valid")) }.captures(dom).map_or(String::new(), |found| found[1].trim().to_string());
     (title, visible_text(dom))
 }
 
@@ -1326,7 +1339,7 @@ enum EndOfRun {
 
 /// The browser's own reason for a page it could not load, as its log says it: a net error, or a file error.
 fn load_failure(log: &str) -> Option<String> {
-    let found = Regex::new(r"(?:net::)?ERR_[A-Z0-9_]{4,}").expect("the pattern is valid").find(log)?;
+    let found = { static LOAD_FAILURE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); LOAD_FAILURE.get_or_init(|| Regex::new(r"(?:net::)?ERR_[A-Z0-9_]{4,}").expect("the pattern is valid")) }.find(log)?;
     Some(found.as_str().to_string())
 }
 
