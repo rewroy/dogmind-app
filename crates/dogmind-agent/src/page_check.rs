@@ -94,9 +94,11 @@ fn view_window(width: u32, height: u32, virtual_screen: bool) -> String {
 }
 
 /// The command line of a run that dumps the page's DOM, as the sandbox's shell is given it: `%TEMP%` is the container's own folder, where the run's profile is.
-fn page_line(program: &Path, flags: &str, virtual_screen: bool, wait: u64, profile: &str, address: &str) -> String {
+/// With `shot`, the same run takes the page's picture into it as well, as the DOM is dumped.
+fn page_line(program: &Path, flags: &str, virtual_screen: bool, wait: u64, profile: &str, address: &str, shot: Option<&Path>) -> String {
     let window = if virtual_screen { view_window(1280, 800, true) } else { "--window-size=1280,800".to_string() };
-    format!("\"{}\" {flags} {window} --virtual-time-budget={wait} --user-data-dir=\"%TEMP%\\{profile}\" --dump-dom \"{address}\"", program.display())
+    let shot = shot.map_or(String::new(), |shot| format!(" --screenshot=\"{}\"", shot.display()));
+    format!("\"{}\" {flags} {window} --virtual-time-budget={wait} --user-data-dir=\"%TEMP%\\{profile}\"{shot} --dump-dom \"{address}\"", program.display())
 }
 
 /// The command line of a run that takes a picture of `frame` (a path) into `shot`, in a window of `window`.
@@ -1639,6 +1641,12 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
     };
     // (how long the last run that read the page took, for what is said of a picture that took too long)
     let read_took = std::cell::Cell::new(Duration::ZERO);
+    // A check of the desktop alone has its picture taken by the read's own run: the read is of the same page (the copy with its steps or its reading script) on a
+    // screen of the view's size, and a run of its own was a start of the browser more, 1 to 2 s on a page of nothing and some 7 s in the owner's records (66
+    // picture runs of such checks, 441 s), most of them one after the read, as steps at a long wait take theirs after it. Where no virtual screen gives the
+    // page that size, the picture is taken as before.
+    let read_shot = (views.len() == 1 && views[0].width == 1280 && views[0].height == 800 && virtual_screen && ours.is_some())
+        .then(|| temp.as_deref().map(|temp| temp.join(shot_of(&next_run())))).flatten();
     // The page read, at `run_wait` of its time: its DOM, what the browser said, whether it was read, how the last run ended (`exit code 0x0`, `timed out`) and as what.
     // `once`: a read that is a chance and no more (steps read again at the longest wait): one run, and one that does not end well is no failure of the GPU's
     // and is not tried again on the CPU. Counted as one, it turned every later check of a run to the CPU, where that page's runs were stopped at their limit.
@@ -1657,7 +1665,10 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
             let started = std::time::Instant::now();
             let profile = profiles.next();
             let gpu_run = on_gpu.load(Ordering::Relaxed);
-            let line = page_line(&program, &browser_flags(), virtual_screen, run_wait, &profile, &address);
+            if let Some(shot) = &read_shot {
+                let _ = std::fs::remove_file(shot);
+            }
+            let line = page_line(&program, &browser_flags(), virtual_screen, run_wait, &profile, &address, read_shot.as_deref());
             let done = crate::sandbox::run_browser(&line, &cwd, workspace, limit, cancel)?;
             (dom, err) = (crate::sandbox::decode(&done.stdout), browser_stderr(&done.stderr));
             #[cfg(debug_assertions)]
@@ -1777,6 +1788,20 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
         taken
     };
     let take = &take;
+    // The picture the read's run took (`read_shot`), as a view's own run would have given it; none where that run took none, and the view's own run takes it.
+    let picture_of_read = |err: &str| -> Option<Taken> {
+        let (shot, ours, view) = (read_shot.as_ref()?, ours.as_deref()?, views.first()?);
+        let whole = written_by_the_sandbox(shot).ok().and_then(|bytes| crate::images::decode_picture(&bytes).ok());
+        let _ = std::fs::remove_file(shot);
+        let whole = whole?;
+        let tag = view.label.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        let picture = ours.join(format!("dogmind-page-{taken_at}-{tag}.png"));
+        crate::temp_writes::place_for(ours, &picture).ok()?;
+        whole.crop_imm(0, 0, view.width, view.height).save_with_format(&picture, image::ImageFormat::Png).ok()?;
+        let said_there = page_console(err, &base_url, page.as_deref().zip(copy_name.as_deref()));
+        Some(Taken { picture: Some(picture), hangs: 0, limit: Duration::ZERO, said_there, stopped: false, runs: Vec::new() })
+    };
+    let picture_of_read = &picture_of_read;
     std::thread::scope(|scope| -> Result<String, String> {
         // The pictures need nothing of the read but its wait: they are taken with it, each view in a run of its own, [`AT_ONCE`] runs at a time. A picture
         // taken at a wait the read then leaves is taken again.
@@ -1785,6 +1810,13 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
                 return Vec::new();
             }
             views.iter().map(|view| scope.spawn(move || take(view, wait))).collect()
+        };
+        // (after a read: its own picture where it took one, and otherwise each view's run)
+        let start_after = |wait: u64, err: Option<&str>| -> Vec<std::thread::ScopedJoinHandle<'_, Taken>> {
+            match err.and_then(picture_of_read) {
+                Some(taken) => vec![scope.spawn(move || taken)],
+                None => start(wait),
+            }
         };
         // (what was being taken, ended and waited for; the turn stopped meanwhile ends it too)
         let ended = |handles: Vec<std::thread::ScopedJoinHandle<'_, Taken>>, end_now: bool| -> Vec<Taken> {
@@ -1807,14 +1839,14 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
         let read_with_pictures = |wait: u64, once: bool| {
             // A single GPU-rendered view can take its picture alongside the read even for long steps.
             // Check again on a retry, since the first run may have switched to the CPU.
-            let beside = !long_steps || (views.len() == 1 && on_gpu.load(Ordering::Relaxed));
+            let beside = read_shot.is_none() && (!long_steps || (views.len() == 1 && on_gpu.load(Ordering::Relaxed)));
             read_ms.store(u64::MAX, Ordering::Relaxed);
             let reading = slots.take(&never);
             let pictures = if beside { start(wait) } else { Vec::new() };
             let read = read_at(run_wait_of(wait), once);
             read_ms.store(read_took.get().as_millis() as u64, Ordering::Relaxed);
             let kept = reading.filter(|_| !beside || read_took.get() > SLOW_READ);
-            let pictures = if beside { pictures } else { start(wait) };
+            let pictures = if beside { pictures } else { start_after(wait, read.as_ref().ok().filter(|read| read.2).map(|read| read.1.as_str())) };
             (read, pictures, kept)
         };
         let (read, mut pictures, mut kept) = read_with_pictures(wait, false);
@@ -1882,7 +1914,7 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
                 _ => stopped_again = true,
             }
             stop.store(false, Ordering::Relaxed);
-            pictures = start(wait);
+            pictures = if stopped_again { start(wait) } else { start_after(wait, Some(err.as_str())) };
         }
         let mut console = console_lines(&err, &base_url);
         let (mut steps_said, mut steps_lost) = (String::new(), None);
@@ -3503,9 +3535,9 @@ mod tests {
             let profile = profiles.next();
             let line = match mode.as_str() {
                 "shot" => shot_line(&program, &flags, &view_window(1280, 800, false), wait, &profile, &shot, &frame.display().to_string()),
-                "steps" => page_line(&program, &flags, supports_virtual_screen(&program), 2 * wait, &profile, &steps_copy.display().to_string()),
-                "read" => page_line(&program, &flags, supports_virtual_screen(&program), wait + READ_MARGIN_MS, &profile, &read_copy.display().to_string()),
-                _ => page_line(&program, &flags, supports_virtual_screen(&program), wait, &profile, &index.display().to_string()),
+                "steps" => page_line(&program, &flags, supports_virtual_screen(&program), 2 * wait, &profile, &steps_copy.display().to_string(), None),
+                "read" => page_line(&program, &flags, supports_virtual_screen(&program), wait + READ_MARGIN_MS, &profile, &read_copy.display().to_string(), None),
+                _ => page_line(&program, &flags, supports_virtual_screen(&program), wait, &profile, &index.display().to_string(), None),
             };
             let started = std::time::Instant::now();
             // (as the check runs it, when asked to with DOGMIND_PROBE_LIKE_THE_CHECK: with the limit its wait gives, and a run that hung tried once more)
