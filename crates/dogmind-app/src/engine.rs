@@ -610,29 +610,41 @@ pub fn vision_arguments(installed: &crate::vision::Installed, config: &Path) -> 
     args
 }
 
+/// What this Straydog prints for `args` (its help), asked once for each program, by its path, time and size: each start of the engine asked it again, 120 to
+/// 320 ms each (1.5 s the first time, its cuBLAS loading). None where it cannot be run.
+fn help_of(straydog: &Path, args: &[&str]) -> Option<String> {
+    type Kept = Vec<(PathBuf, Vec<String>, std::time::SystemTime, u64, String)>;
+    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
+    let found = std::fs::metadata(straydog).ok()?;
+    let (modified, size) = (found.modified().ok()?, found.len());
+    let asked: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, _, _, _, said)) = kept.iter().find(|(at, with, when, length, _)| at == straydog && *with == asked && *when == modified && *length == size) {
+        return Some(said.clone());
+    }
+    let mut command = Command::new(straydog);
+    command.args(args).stdin(Stdio::null());
+    hidden(&mut command);
+    let said = String::from_utf8_lossy(&command.output().ok()?.stdout).into_owned();
+    kept.retain(|(at, with, _, _, _)| !(at == straydog && *with == asked));
+    kept.push((straydog.to_path_buf(), asked, modified, size, said.clone()));
+    Some(said)
+}
+
 /// Whether this Straydog's setup takes `--force`: a bundle it finds too big for this PC, set up because the person chose it.
 pub fn setup_can_force(straydog: &Path) -> bool {
-    let mut command = Command::new(straydog);
-    command.args(["setup", "--help"]).stdin(Stdio::null());
-    hidden(&mut command);
-    command.output().is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("--force"))
+    help_of(straydog, &["setup", "--help"]).is_some_and(|help| help.contains("--force"))
 }
 
 /// Whether this Straydog's setup takes `option`, by the words of its help: `--mtp` is newer than the `straydog.exe` of 0.1.6, and an option setup does not know is refused.
 pub fn setup_takes(straydog: &Path, option: &str) -> bool {
-    let mut command = Command::new(straydog);
-    command.args(["setup", "--help"]).stdin(Stdio::null());
-    hidden(&mut command);
-    command.output().is_ok_and(|output| help_has(&String::from_utf8_lossy(&output.stdout), option))
+    help_of(straydog, &["setup", "--help"]).is_some_and(|help| help_has(&help, option))
 }
 
 /// Whether this Straydog's server takes `option`, by the words of its help: `--keep-conversation` is newer than the `straydog.exe` of 0.1.7, and an option the server does not
 /// know ends it before it starts.
 pub fn server_takes(straydog: &Path, option: &str) -> bool {
-    let mut command = Command::new(straydog);
-    command.arg("--help").stdin(Stdio::null());
-    hidden(&mut command);
-    command.output().is_ok_and(|output| help_has(&String::from_utf8_lossy(&output.stdout), option))
+    help_of(straydog, &["--help"]).is_some_and(|help| help_has(&help, option))
 }
 
 /// Whether a help text lists `option` as an option of its own, at the start of a line (after a short form, if it has one): `--no-mtp` is not `--mtp`, and a sentence that names it is not its line.
