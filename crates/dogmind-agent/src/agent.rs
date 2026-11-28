@@ -433,6 +433,9 @@ pub enum Event {
     SessionUsage(trajectory::SessionUsage),
     /// Cache reuse for the latest completed model request, if usage was reported.
     RequestCache(Option<u64>),
+    /// What the server said of the time of the latest request of the conversation (Straydog's `timings`), if it said anything: the app tells from it why
+    /// a request was slow. None as a session opens.
+    RequestTimings(Option<Value>),
     Todos(Vec<Value>),
     /// Files of the workspace put before the person: the call, and the files from the workspace's root. The model's own `present`; or, `interim`, the app's,
     /// for a page this turn made that a check has just found running with no error, while the model goes on with it.
@@ -2477,6 +2480,7 @@ impl Agent {
                 self.emit(Event::SessionStarted { path: path.to_path_buf(), workspace: self.workspace.clone(), transcript: self.messages.clone() });
                 self.emit(Event::SessionUsage(self.traj.usage));
                 self.emit(Event::RequestCache(self.traj.usage.last_cache_percent));
+                self.emit(Event::RequestTimings(None));
                 // (lines of an encrypted conversation that did not open are left out of what is shown and sent, and that is said, not hidden)
                 if !damaged.is_empty() {
                     self.emit(Event::Notice(crate::session::damage_words(&damaged)));
@@ -3486,6 +3490,7 @@ impl Agent {
                 self.report_usage(Some(usage.clone()));
             }
             self.emit(Event::RequestCache(self.traj.usage.last_cache_percent));
+            self.emit(Event::RequestTimings(completion.timings.clone()));
             let has_calls = !completion.tool_calls.is_empty();
             if completion.finish.is_empty() && !has_calls && completion.content.is_empty() {
                 return Ended::Failed(llm::UNFINISHED.into());

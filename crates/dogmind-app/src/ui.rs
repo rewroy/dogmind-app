@@ -2714,6 +2714,8 @@ struct App {
     window_tokens: u64,
     /// Latest measured cache reuse for each conversation during this app run.
     session_cache_percent: HashMap<PathBuf, u64>,
+    /// Why each session's last request was slow, where it was ([`why_slow`]): said on the status line until a request that was not.
+    session_slow: HashMap<PathBuf, String>,
     rate: Option<f64>,
     catalog: Vec<CatalogEntry>,
     /// This PC, as Straydog sees it, for who is choosing a model.
@@ -3039,6 +3041,59 @@ fn mcp_path_text(typed: &str) -> &str {
 fn mcp_working_directory(typed: &str) -> Option<PathBuf> {
     let folder = mcp_path_text(typed);
     (!folder.is_empty()).then(|| PathBuf::from(folder))
+}
+
+/// What a read under this takes is not said: a few seconds is a request's ordinary wait.
+const SLOW_READ_SECONDS: f64 = 5.0;
+
+/// Why a request was slow, from what Straydog said of it: how long it read the prompt, and why that was long, when it was. The engine had lost the
+/// conversation and read it from its start (`resumed_from` root), or it read much that was new; and meanwhile it read the model's weights from the
+/// drive (a partially resident model). In the owner's records 12 requests read the conversation again from its start (216 s in all, 93 s the longest)
+/// and 42 read over 1 GB of weights from the drive (366 s), and the window said nothing of either. None when the read took less than
+/// [`SLOW_READ_SECONDS`], or the server said nothing of it.
+fn why_slow(timings: &serde_json::Value) -> Option<String> {
+    let number = |key: &str| timings.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+    let (tokens, seconds, drive) = (number("prefill_tokens"), number("prefill_seconds"), number("prefill_drive_bytes"));
+    if seconds < SLOW_READ_SECONDS || tokens < 1.0 {
+        return None;
+    }
+    // (short, and the time first, for the status line has the room of a few words: 122K tokens, 73 s, 5.4 s)
+    let tokens = if tokens >= 10_000.0 { format!("{}K", (tokens / 1000.0).round()) } else { grouped(tokens as u64) };
+    let brief = |value: f64| if value >= 10.0 { format!("{value:.0}") } else { format!("{value:.1}") };
+    let again = timings.get("resumed_from").and_then(serde_json::Value::as_str) == Some("root");
+    let gib = drive / (1u64 << 30) as f64;
+    let from_drive = if gib >= 1.0 { tf(", {0} GB from the drive", &[&brief(gib)]) } else { String::new() };
+    Some(if again {
+        tf("Read again from the start: {1} s ({0} tokens{2})", &[&tokens, &brief(seconds), &from_drive])
+    } else {
+        tf("Last read took {1} s ({0} tokens{2})", &[&tokens, &brief(seconds), &from_drive])
+    })
+}
+
+/// A count with its thousands set apart: 121,988.
+fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// A session's reason for its last request's wait, or none for one that was not slow.
+fn remember_slow(known: &mut HashMap<PathBuf, String>, session: Option<&std::path::Path>, timings: Option<&serde_json::Value>) {
+    let Some(path) = session else { return };
+    match timings.and_then(why_slow) {
+        Some(words) => {
+            known.insert(path.to_owned(), words);
+        }
+        None => {
+            known.remove(path);
+        }
+    }
 }
 
 fn remember_request_cache(known: &mut HashMap<PathBuf, u64>, session: Option<&std::path::Path>, percent: Option<u64>) {
@@ -9247,6 +9302,11 @@ impl App {
             let tall = area.bottom - area.top;
             icon::draw(device, "info", rect(x, area.top, s(ds::size::ICON), tall), s(ds::size::ICON_SMALL), theme::warn());
             draw_text(device, t("Web content is here: network commands ask"), RECT { left: x + s(ds::size::RIGHT_INDENT), right: notice_right.max(x), ..area }, self.fonts.small, theme::warn(), ONE_LINE);
+        } else if let Some(words) = self.current_session.as_ref().and_then(|path| self.session_slow.get(path)) {
+            // (why the last request took long, where the engine said: the person otherwise sees a wait and no reason for it)
+            let tall = area.bottom - area.top;
+            icon::draw(device, "info", rect(x, area.top, s(ds::size::ICON), tall), s(ds::size::ICON_SMALL), theme::muted());
+            draw_text(device, words, RECT { left: x + s(ds::size::RIGHT_INDENT), right: notice_right.max(x), ..area }, self.fonts.small, theme::muted(), ONE_LINE);
         }
     }
 
@@ -13921,6 +13981,7 @@ impl App {
             }
             Event::SessionUsage(totals) => parked.totals = totals,
             Event::RequestCache(percent) => remember_request_cache(&mut self.session_cache_percent, parked.path.as_deref(), percent),
+            Event::RequestTimings(timings) => remember_slow(&mut self.session_slow, parked.path.as_deref(), timings.as_ref()),
             Event::Interjected(text) => {
                 if let Some(place) = parked.interjected.iter().position(|known| *known == text) {
                     parked.interjected.remove(place);
@@ -14440,6 +14501,10 @@ impl App {
             Event::SessionUsage(totals) => self.totals = totals,
             Event::RequestCache(percent) => {
                 remember_request_cache(&mut self.session_cache_percent, self.current_session.as_deref(), percent);
+                InvalidateRect(self.window, &self.status_area, 0);
+            }
+            Event::RequestTimings(timings) => {
+                remember_slow(&mut self.session_slow, self.current_session.as_deref(), timings.as_ref());
                 InvalidateRect(self.window, &self.status_area, 0);
             }
             Event::WebSeen(on) => {
@@ -15592,6 +15657,7 @@ impl App {
                     self.set_panel(Panel::Chat);
                     if !restored {
                         self.session_cache_percent.remove(&path);
+                        self.session_slow.remove(&path);
                     }
                     if !retry && self.current_session.as_ref() == Some(&path) {
                         self.start_session(self.workspace.clone());
@@ -19157,6 +19223,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             used: 0,
             window_tokens: 0,
             session_cache_percent: HashMap::new(),
+            session_slow: HashMap::new(),
             rate: None,
             catalog: Vec::new(),
             machine_line: String::new(),
@@ -19328,6 +19395,34 @@ fn tray_speaks(word: TrayWord, shown: bool, in_front: bool) -> bool {
 fn app_line(kind: Option<Kind>, model: &str) -> String {
     let to = kind.map_or("no provider".to_string(), |kind| format!("{kind:?}"));
     format!("{}; {to}{}", crate::crash::version_line(), if model.is_empty() { String::new() } else { format!(" {model}") })
+}
+
+#[cfg(test)]
+mod why_slow_tests {
+    use serde_json::json;
+
+    /// The status line's reason for a slow request: the conversation read again from its start, or much read, with the weights the drive gave
+    /// meanwhile; nothing for an ordinary wait, or from a server that says nothing of it.
+    #[test]
+    fn a_slow_request_says_why_and_an_ordinary_one_says_nothing() {
+        crate::lang::set("en");
+        let again = json!({"resumed_from": "root", "prefill_tokens": 121988, "prefill_seconds": 73.2, "prefill_drive_bytes": 109_212_000_000u64});
+        assert_eq!(super::why_slow(&again).as_deref(), Some("Read again from the start: 73 s (122K tokens, 102 GB from the drive)"));
+        let much = json!({"resumed_from": "live", "prefill_tokens": 43738, "prefill_seconds": 28.4, "prefill_drive_bytes": 0});
+        assert_eq!(super::why_slow(&much).as_deref(), Some("Last read took 28 s (44K tokens)"));
+        let first = json!({"resumed_from": "none", "prefill_tokens": 4517, "prefill_seconds": 6.62, "prefill_drive_bytes": 2_684_354_560u64});
+        assert_eq!(super::why_slow(&first).as_deref(), Some("Last read took 6.6 s (4,517 tokens, 2.5 GB from the drive)"));
+        let ordinary = json!({"resumed_from": "live", "prefill_tokens": 382, "prefill_seconds": 1.86, "prefill_drive_bytes": 1_843_191_808u64});
+        assert_eq!(super::why_slow(&ordinary), None);
+        assert_eq!(super::why_slow(&json!({})), None, "a server that says nothing of it");
+        let mut known = std::collections::HashMap::new();
+        let session = std::path::Path::new("s.jsonl");
+        super::remember_slow(&mut known, Some(session), Some(&much));
+        assert!(known.contains_key(session));
+        super::remember_slow(&mut known, Some(session), Some(&ordinary));
+        assert!(known.is_empty(), "an ordinary request takes the reason away");
+        assert_eq!((super::grouped(0), super::grouped(999), super::grouped(1000), super::grouped(1234567)), ("0".into(), "999".into(), "1,000".into(), "1,234,567".into()));
+    }
 }
 
 #[cfg(test)]
