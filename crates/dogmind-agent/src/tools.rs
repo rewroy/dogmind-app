@@ -150,11 +150,17 @@ pub(crate) fn redeclare_run_code(schemas: &mut Value) {
     list[at] = crate::code_mode::schema(&others);
 }
 
+/// An old_string of this many lines is a span start_line and end_line could have named.
+const LONG_SPAN_LINES: usize = 8;
+
+/// Said once a session after a long span written whole: the tool's description alone did not change how a real model (DeepSeek-V4.1) wrote one.
+const RANGES_TOLD: &str = "note: next time, a span of many lines that read_file showed can be named by start_line and end_line as it numbered them, with only its first and last lines in old_string: the rest need not be written.";
+
 pub fn schemas() -> Value {
     let function = |name: &str, description: &str, properties: Value, required: &[&str]| json!({"type": "function", "function": {"name": name, "description": description, "parameters": {"type": "object", "properties": properties, "required": required}}});
     json!([
-        function("apply_patch", "Replace exact text in existing files. Set path inside each edit to the file containing its old_string. All edits land together or none do. Read the target if you need its exact text. old_string must match once (or `count` times), without line numbers.", json!({
-            "edits": {"type": "array", "items": {"type": "object", "properties": {"path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}, "count": {"type": "integer", "minimum": 1}}, "required": ["path", "old_string", "new_string"]}}
+        function("apply_patch", "Replace exact text in existing files. Set path inside each edit to the file containing its old_string. All edits land together or none do. Read the target if you need its exact text. old_string must match once (or `count` times), without line numbers. To replace many lines read_file showed, give start_line and end_line as it numbered them, and old_string only the first and last of them.", json!({
+            "edits": {"type": "array", "items": {"type": "object", "properties": {"path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}, "count": {"type": "integer", "minimum": 1}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}}, "required": ["path", "old_string", "new_string"]}}
         }), &["edits"]),
         function("create_file", CREATE_FILE_IN_PARTS, json!({
             "path": {"type": "string"},
@@ -725,6 +731,8 @@ pub struct Workbench {
     pub background: Arc<crate::background::Background>,
     /// A file whose `create_file` the app cut off to get it on disk: the next write to it goes on from there, whether or not the model says append.
     cut_file: Option<PathBuf>,
+    /// The model has been told, once, that a long span it wrote whole could be named by its lines ([`RANGES_TOLD`]).
+    ranges_told: bool,
     /// What has been read of each file and what it was then, while that is still in the conversation.
     reads: HashMap<PathBuf, (String, HashSet<[u8; 32]>)>,
     /// How many of each file's lines, from its first, the conversation has been shown as it is now: a file written whole over one
@@ -987,7 +995,18 @@ impl Workbench {
 
     fn run_tool(&mut self, tool: &str, arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<String, String> {
         match tool {
-            "apply_patch" => self.apply_patch(arguments, workspace).map(|said| with_script_errors(said, &patched_paths(arguments), workspace, false)),
+            "apply_patch" => {
+                let long_whole = self.long_span_written_whole(arguments, workspace);
+                self.apply_patch(arguments, workspace).map(|said| with_script_errors(said, &patched_paths(arguments), workspace, false)).map(|said| {
+                    // (a model writes old_string whole as it always has: told once, after the first long one that a read's numbers would have named)
+                    if long_whole && !self.ranges_told {
+                        self.ranges_told = true;
+                        format!("{said}\n{RANGES_TOLD}")
+                    } else {
+                        said
+                    }
+                })
+            }
             "create_file" => {
                 let path = arguments.get("path").and_then(Value::as_str).unwrap_or("").to_string();
                 self.create_file(arguments, workspace).map(|said| with_script_errors(said, &[path], workspace, true))
@@ -1371,6 +1390,99 @@ impl Workbench {
 
     /// Every edit is validated against the text before anything is written; then the files change together, or, when a
     /// write fails, those already written go back.
+    /// Whether an edit writes whole an old_string of [`LONG_SPAN_LINES`] lines or more, in a file as a read showed it, where start_line and end_line would
+    /// have done with two of those lines.
+    fn long_span_written_whole(&self, arguments: &Value, workspace: &Path) -> bool {
+        let edits = arguments.get("edits").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        edits.iter().any(|edit| {
+            let long = edit.get("start_line").is_none() && edit.get("old_string").and_then(Value::as_str).is_some_and(|old| old.lines().count() >= LONG_SPAN_LINES);
+            let path = edit.get("path").and_then(Value::as_str).map(|given| resolve(workspace, given));
+            long && path.is_some_and(|path| {
+                let now = std::fs::read(&path).ok().map(|bytes| sha16(&bytes));
+                self.reads.iter().any(|(known, (version, _))| same_patch_path(known, &path) && Some(version) == now.as_ref())
+            })
+        })
+    }
+
+    /// An edit that names its span by the lines read_file numbered (`start_line`, `end_line`), as one that gives the span's text: the model writes only
+    /// its first and last lines in old_string, where a long span was written whole before (in the owner's records 47 edits of four lines or more,
+    /// 59% of all old_string written). Only where the file is as the read that showed those numbers found it, so that a number means what the model
+    /// saw (after an edit of its own it reads again); its first and last lines must be the span's own, and have words in them, as a line of `}` or
+    /// none is everywhere and a span one off would match too; and the span must be in the file once. Any other edit is as it was.
+    fn edit_by_lines(&self, number: usize, edit: &Value, workspace: &Path, expected: &[&str]) -> Result<Value, String> {
+        let (start, end) = (edit.get("start_line"), edit.get("end_line"));
+        if start.is_none() && end.is_none() {
+            return Ok(edit.clone());
+        }
+        let which = number + 1;
+        let line_number = |value: Option<&Value>| value.and_then(Value::as_u64).filter(|number| *number >= 1).map(|number| number as usize);
+        let start = line_number(start).ok_or_else(|| format!("edit {which}: start_line is a line's number as read_file showed it, 1 or more: nothing was changed"))?;
+        let end = match end {
+            None => start,
+            Some(_) => line_number(end).ok_or_else(|| format!("edit {which}: end_line is a line's number as read_file showed it, 1 or more: nothing was changed"))?,
+        };
+        if end < start {
+            return Err(format!("edit {which}: end_line {end} comes before start_line {start}: nothing was changed"));
+        }
+        if edit.get("count").is_some() {
+            return Err(format!("edit {which}: a span given by its lines is changed once, so it takes no count: nothing was changed"));
+        }
+        let given = edit.get("path").and_then(Value::as_str).or(if expected.len() == 1 { expected.first().copied() } else { None })
+            .ok_or_else(|| format!("edit {which}: path is required"))?;
+        let path = resolve(workspace, given);
+        let bytes = std::fs::metadata(&path).ok().filter(|data| data.len() <= MOST_READ_WHOLE).and_then(|_| std::fs::read(&path).ok())
+            .ok_or_else(|| format!("edit {which}: {given} could not be read to find its lines: nothing was changed"))?;
+        let read = self.reads.iter().find(|(known, _)| same_patch_path(known, &path)).map(|(_, (version, _))| version.as_str());
+        if read != Some(sha16(&bytes).as_str()) {
+            let why = if read.is_none() { "read_file has not shown its lines in this conversation" } else { "it has changed since read_file showed its lines (an edit moves them)" };
+            return Err(format!("edit {which}: {given}: {why}. Read those lines again, or give old_string whole without start_line: nothing was changed"));
+        }
+        let Some((whole, encoding)) = text_of_file(&bytes) else {
+            return Err(format!("{given} is binary: nothing was changed"));
+        };
+        let body = if encoding == "utf-8" { whole.strip_prefix('\u{feff}').unwrap_or(&whole) } else { &whole };
+        // (each line's place, its terminator left out: as str::lines, a trailing newline ends the last line)
+        let mut spans = Vec::new();
+        let mut at = 0;
+        while at < body.len() {
+            let stop = body[at..].find('\n').map_or(body.len(), |found| at + found);
+            let content = if stop > at && body.as_bytes()[stop - 1] == b'\r' { stop - 1 } else { stop };
+            spans.push((at, content));
+            at = stop + 1;
+        }
+        if end > spans.len() {
+            return Err(format!("edit {which}: {given} has {} lines, so there is no line {end}: nothing was changed", spans.len()));
+        }
+        let line = |number: usize| &body[spans[number - 1].0..spans[number - 1].1];
+        let old = text_arg(edit, "old_string").map_err(|error| format!("edit {which}: {error}"))?;
+        let said: Vec<&str> = old.lines().map(|said| said.trim_end_matches('\r')).collect();
+        let (first, last) = (said.first().copied().unwrap_or(""), said.last().copied().unwrap_or(""));
+        let same = |said: &str, number: usize| said.trim_end() == line(number).trim_end();
+        if !same(first, start) || !same(last, end) {
+            return Err(format!(
+                "edit {which}: old_string must hold line {start} first and line {end} last, as they are now; {given} has `{}` at {start} and `{}` at {end}. Read those lines again: nothing was changed",
+                line(start).trim_end(), line(end).trim_end()
+            ));
+        }
+        for number in [start, end] {
+            if !line(number).chars().any(char::is_alphanumeric) {
+                return Err(format!("edit {which}: line {number} of {given} has no words in it (`{}`), and such a line is in many places: start and end the span on lines with words, or give old_string whole: nothing was changed", line(number).trim_end()));
+            }
+        }
+        let span = &body[spans[start - 1].0..spans[end - 1].1];
+        let times = body.matches(span).count();
+        if times != 1 {
+            return Err(format!("edit {which}: lines {start} to {end} of {given} are there {times} times: give old_string whole with a line around them: nothing was changed"));
+        }
+        let mut whole_edit = edit.clone();
+        if let Some(fields) = whole_edit.as_object_mut() {
+            fields.remove("start_line");
+            fields.remove("end_line");
+            fields.insert("old_string".into(), json!(span));
+        }
+        Ok(whole_edit)
+    }
+
     fn apply_patch(&mut self, arguments: &Value, workspace: &Path) -> Result<String, String> {
         // (a list written as a string of JSON is the list: a model sent its edits so twice in one conversation, and each was refused and sent again)
         let supplied = arguments.get("edits").ok_or("edits is required: a list of {path, old_string, new_string}")?;
@@ -1386,6 +1498,9 @@ impl Workbench {
             return Err("edits is empty: provide at least one edit".into());
         }
         let expected: Vec<&str> = arguments.get("expected_files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        // (a span given by its lines is its own text from here on, each by the file as it is before any edit lands, as the lines were numbered then)
+        let by_lines: Vec<Value> = edits.iter().enumerate().map(|(number, edit)| self.edit_by_lines(number, edit, workspace, &expected)).collect::<Result<_, _>>()?;
+        let edits = &by_lines;
         let mut files: Vec<PatchFile> = Vec::new();
         for (number, edit) in edits.iter().enumerate() {
             let given = edit.get("path").and_then(Value::as_str).or(if expected.len() == 1 { expected.first().copied() } else { None })
@@ -5100,6 +5215,42 @@ mod tests {
 
     fn bench() -> (tempfile::TempDir, Workbench, AtomicBool) {
         (crate::in_container::tempdir().unwrap(), Workbench::default(), AtomicBool::new(false))
+    }
+
+    /// A span named by the lines read_file numbered is changed with only its first and last lines written; a span of a file not read, changed since,
+    /// or whose ends are not as given or are lines of no words, is refused with nothing changed.
+    #[test]
+    fn a_span_given_by_its_lines_is_changed_as_read_and_refused_otherwise() {
+        let (dir, mut bench, cancel) = bench();
+        let lines: Vec<String> = (1..=12).map(|at| if at == 6 { "}".to_string() } else { format!("line {at} of the file") }).collect();
+        std::fs::write(dir.path().join("a.rs"), lines.join("\r\n") + "\r\n").unwrap();
+        let patch = |start: u64, end: u64, old: &str| json!({"edits": [{"path": "a.rs", "start_line": start, "end_line": end, "old_string": old, "new_string": "new 3\nnew 4"}]});
+        let refused = |bench: &mut Workbench, args: &Value| bench.run("apply_patch", args, dir.path(), &cancel).unwrap_err();
+        assert!(refused(&mut bench, &patch(3, 5, "line 3 of the file\nline 5 of the file")).contains("read_file has not shown its lines"));
+        bench.run("read_file", &json!({"path": "a.rs"}), dir.path(), &cancel).unwrap();
+        assert!(refused(&mut bench, &patch(3, 5, "line 2 of the file\nline 5 of the file")).contains("has `line 3 of the file` at 3"), "a first line one off");
+        assert!(refused(&mut bench, &patch(4, 6, "line 4 of the file\n}")).contains("line 6 of a.rs has no words in it"));
+        assert!(refused(&mut bench, &patch(11, 13, "line 11 of the file\nline 13 of the file")).contains("has 12 lines"));
+        bench.run("apply_patch", &patch(3, 5, "line 3 of the file\nline 5 of the file"), dir.path(), &cancel).unwrap();
+        let now = std::fs::read_to_string(dir.path().join("a.rs")).unwrap();
+        assert_eq!(now.lines().take(6).collect::<Vec<_>>(), ["line 1 of the file", "line 2 of the file", "new 3", "new 4", "}", "line 7 of the file"], "{now:?}");
+        assert!(now.contains("new 3\r\nnew 4\r\n}"), "the file's own line endings: {now:?}");
+        // (its own edit moved the lines: the numbers it read are not the file's now)
+        assert!(refused(&mut bench, &patch(6, 7, "line 7 of the file\nline 8 of the file")).contains("it has changed since read_file showed its lines"));
+        bench.run("read_file", &json!({"path": "a.rs"}), dir.path(), &cancel).unwrap();
+        bench.run("apply_patch", &patch(6, 6, "line 7 of the file"), dir.path(), &cancel).unwrap();
+        assert!(std::fs::read_to_string(dir.path().join("a.rs")).unwrap().contains("}\r\nnew 3\r\nnew 4\r\nline 8 of the file"));
+        // A long span written whole, in a file as read: told once that its lines would have named it.
+        bench.run("read_file", &json!({"path": "a.rs"}), dir.path(), &cancel).unwrap();
+        let now = std::fs::read_to_string(dir.path().join("a.rs")).unwrap();
+        let whole = now.lines().skip(2).take(8).collect::<Vec<_>>().join("\n");
+        let said = bench.run("apply_patch", &json!({"edits": [{"path": "a.rs", "old_string": whole, "new_string": "short"}]}), dir.path(), &cancel).unwrap();
+        assert!(said.ends_with(RANGES_TOLD), "{said}");
+        std::fs::write(dir.path().join("b.rs"), (1..=20).map(|at| format!("b {at}")).collect::<Vec<_>>().join("\n")).unwrap();
+        bench.run("read_file", &json!({"path": "b.rs"}), dir.path(), &cancel).unwrap();
+        let again = (1..=8).map(|at| format!("b {at}")).collect::<Vec<_>>().join("\n");
+        let said = bench.run("apply_patch", &json!({"edits": [{"path": "b.rs", "old_string": again, "new_string": "b"}]}), dir.path(), &cancel).unwrap();
+        assert!(!said.contains(RANGES_TOLD), "once a session: {said}");
     }
 
     #[test]

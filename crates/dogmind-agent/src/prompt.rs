@@ -1111,7 +1111,9 @@ mod tests {
         // (then set_goal, goal_status and finish_goal, some 1,180 characters, about 300 tokens once a session: without them a request of many steps ended at the
         // model's first stop, a failing test reported as the end of a turn three turns in a row)
         // (then the lines of the prompt that were about one tool, moved into that tool's description, some 600 characters: the prompt is smaller by as much)
-        assert!(tools.len() < 9_950, "the tools have grown to {} characters", tools.len());
+        // (then apply_patch's span by its lines, some 180 characters, under 50 tokens once a session: in the owner's records a long span written whole
+        // in old_string was 59% of all of it, some 7,300 tokens of writing)
+        assert!(tools.len() < 10_150, "the tools have grown to {} characters", tools.len());
         assert!(app_facts("2026-11-02 20:01:18 +09:00", Some("Japanese"), &[]).len() < 200, "what rides on every message");
     }
 
