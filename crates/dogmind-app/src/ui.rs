@@ -220,6 +220,7 @@ const ID_SEND: isize = 10;
 const ID_APPROVE: isize = 11;
 const ID_ALWAYS: isize = 12;
 const ID_REJECT: isize = 13;
+const ID_SESSION_ALLOW: isize = 25;
 const ID_NEW_SESSION: isize = 14;
 const ID_SETTINGS: isize = 15;
 const ID_MODEL_CHIP: isize = 16;
@@ -2495,6 +2496,8 @@ struct App {
     note: HWND,
     approve: HWND,
     always: HWND,
+    /// An MCP server's card: its tools for the rest of the session.
+    session_allow: HWND,
     reject: HWND,
     feedback: HWND,
     activity_area: RECT,
@@ -6924,6 +6927,7 @@ impl App {
         for window in [self.note, self.approve, self.always, self.reject, self.feedback] {
             show(window, band && !(window == self.always && without_always(self.pending.as_ref())));
         }
+        show(self.session_allow, band && self.pending.as_ref().is_some_and(|pending| pending.session_server.is_some()));
         show(self.transcript, conversation && self.has_messages);
         if !(conversation && self.has_messages) {
             self.hide_card_field();
@@ -7165,12 +7169,19 @@ impl App {
                 }
                 let row = top + s(ds::size::MENU_ROW) + head_room + note_height + line;
                 let button = s(96);
-                // (with no "always", reject moves into its place)
-                let slots = if without_always(self.pending.as_ref()) { 2 } else { 3 };
+                // (with no "always", reject moves into its place; an MCP server's card has its session's button after "always", as wide as its words)
+                let always_slot = usize::from(!without_always(self.pending.as_ref()));
+                let session = self.pending.as_ref().is_some_and(|pending| pending.session_server.is_some());
+                let session_width = if session { text_width(self.fonts.body, &get_text(self.session_allow)) + 2 * s(ds::space::L) } else { 0 };
                 place(self.approve, left + s(ds::space::L), row, button, s(ds::size::CONTROL));
                 place(self.always, left + s(ds::space::L) + button + s(ds::space::S), row, button, s(ds::size::CONTROL));
-                place(self.reject, left + s(ds::space::L) + (slots - 1) * (button + s(ds::space::S)), row, button, s(ds::size::CONTROL));
-                let after = left + s(ds::space::L) + slots * (button + s(ds::space::S));
+                let mut x = left + s(ds::space::L) + (1 + always_slot as i32) * (button + s(ds::space::S));
+                if session {
+                    place(self.session_allow, x, row, session_width, s(ds::size::CONTROL));
+                    x += session_width + s(ds::space::S);
+                }
+                place(self.reject, x, row, button, s(ds::size::CONTROL));
+                let after = x + button + s(ds::space::S);
                 shapes.push(Shape::Round { area: rect(after, row, left + column - s(ds::space::L) - after, s(ds::size::CONTROL)), radius: s(ds::radius::CONTROL), fill: Some(theme::raised()), border: None });
                 place(self.feedback, after + s(ds::space::M), row + s(ds::size::FIELD_INSET), left + column - s(ds::space::L) - after - 2 * s(ds::space::M), s(ds::size::FIELD_TEXT));
                 bottom = top - s(ds::space::S);
@@ -14455,6 +14466,9 @@ impl App {
                 SendMessageW(self.note, EM_SCROLLCARET, 0, 0);
                 SendMessageW(self.note, WM_VSCROLL, SB_TOP as WPARAM, 0);
                 EnableWindow(self.always, i32::from(approval.always_allowed));
+                if let Some(server) = &approval.session_server {
+                    self.tip(self.session_allow, &tf("Allows every tool of {0}, with no card, until this session ends. Nothing is saved.", &[server]));
+                }
                 self.attention_note(t("Dogmind is waiting for you"), &tf("It asks to use {0}.", &[&t(tool_name(&approval.tool))]));
                 self.pending = Some(approval);
                 InvalidateRect(self.side, std::ptr::null(), 0);
@@ -15792,6 +15806,7 @@ impl App {
             (self.settings_button, "settings|Settings"),
             (self.approve, "Yes (Y)"),
             (self.always, "Always (A)"),
+            (self.session_allow, "For this session (S)"),
             (self.reject, "No (N)"),
             (self.composer_cue, "Message Dogmind"),
         ] {
@@ -17454,6 +17469,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 ID_FIND_CLOSE => app.close_find(),
                 ID_APPROVE => app.answer_approval(Decision::Approve),
                 ID_ALWAYS => app.answer_approval(Decision::Always),
+                ID_SESSION_ALLOW => app.answer_approval(Decision::ServerForSession),
                 ID_REJECT => app.answer_approval(Decision::Reject),
                 ID_NEW_SESSION => app.new_session(),
                 ID_TERM_NEW | ID_TERM_START | ID_TERM_AGAIN => {
@@ -18185,6 +18201,11 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
                 }
             }
             0x4E => app.answer_approval(Decision::Reject), // N
+            0x53 => {
+                if app.pending.as_ref().is_some_and(|pending| pending.session_server.is_some()) {
+                    app.answer_approval(Decision::ServerForSession);
+                }
+            }
             _ => return false,
         }
         return true;
@@ -19082,6 +19103,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             note: rich_edit_of("RICHEDIT50W", window, ES_READONLY as u32 | WS_VSCROLL, theme::surface(), ds::points::CODE),
             approve: make_button(window, ID_APPROVE, t("Yes (Y)"), ButtonKind::Primary, theme::surface()),
             always: make_button(window, ID_ALWAYS, t("Always (A)"), ButtonKind::Secondary, theme::surface()),
+            session_allow: make_button(window, ID_SESSION_ALLOW, t("For this session (S)"), ButtonKind::Secondary, theme::surface()),
             reject: make_button(window, ID_REJECT, t("No (N)"), ButtonKind::Secondary, theme::surface()),
             feedback: control(window, "EDIT", "", edit_style, 0, 0),
             activity_area: rect(0, 0, 0, 0),

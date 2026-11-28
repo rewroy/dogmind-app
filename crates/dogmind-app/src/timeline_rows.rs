@@ -1310,6 +1310,7 @@ fn decision_words(decision: &str) -> String {
     match decision {
         "approve" => t("approved").to_string(),
         "always" => t("approved for good").to_string(),
+        "session" => t("allowed for the session").to_string(),
         "reject" => t("declined").to_string(),
         "stopped" => t("stopped").to_string(),
         "closed" => t("the window closed").to_string(),

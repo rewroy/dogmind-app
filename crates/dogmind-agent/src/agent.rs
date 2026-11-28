@@ -242,6 +242,8 @@ pub enum Decision {
     /// server returned is why it asks, trust in that server (`AlwaysScope::Servers`).
     Always,
     Reject,
+    /// Every tool of this call's MCP server (`Approval::session_server`), with no card, until the session ends: nothing is saved, and the server is not trusted.
+    ServerForSession,
 }
 
 pub struct Approval {
@@ -260,6 +262,8 @@ pub struct Approval {
     pub no_always: Option<String>,
     /// The call is one a program makes (`run_code`) in the middle of its run: what the program says it does.
     pub program: Option<String>,
+    /// An MCP server's tool: the server, which [`Decision::ServerForSession`] allows until the session ends.
+    pub session_server: Option<String>,
     pub answer: Sender<(Decision, Option<String>)>,
 }
 
@@ -1700,6 +1704,8 @@ struct Agent {
     /// Files put back while the conversation stayed: the model still thinks them as it left them.
     rewound: Vec<PathBuf>,
     always: HashSet<String>,
+    /// MCP servers the person allowed for this session ([`Decision::ServerForSession`]): their tools run with no card until it ends.
+    session_servers: HashSet<String>,
     /// What "always" has been said to, for this session.
     always_files: Vec<PathBuf>,
     always_folders: Vec<PathBuf>,
@@ -2004,6 +2010,7 @@ impl Agent {
             marks: None,
             rewound: Vec::new(),
             always: HashSet::new(),
+            session_servers: HashSet::new(),
             always_files: Vec::new(),
             always_folders: Vec::new(),
             always_networks: Vec::new(),
@@ -2413,6 +2420,7 @@ impl Agent {
         self.always_files.clear();
         self.always_folders.clear();
         self.always_networks.clear();
+        self.session_servers.clear();
         self.used = 0;
         self.counted = 0;
         self.web_rules_due = false;
@@ -2479,6 +2487,7 @@ impl Agent {
                 self.always_files.clear();
                 self.always_folders.clear();
                 self.always_networks.clear();
+                self.session_servers.clear();
                 self.use_estimate();
                 self.emit(Event::SessionStarted { path: path.to_path_buf(), workspace: self.workspace.clone(), transcript: self.messages.clone() });
                 self.emit(Event::SessionUsage(self.traj.usage));
@@ -4895,6 +4904,12 @@ impl Agent {
         if matches!(by_parts, Some(ByParts::Allowed)) {
             return Permission::Run;
         }
+        // A server the person allowed for this session: its tools run with no card until the session ends, what it returned included. (A game editor's
+        // server asked nine times in two minutes, each answered yes, as "always" there is trust in the server from then on.)
+        let server = tool.starts_with("mcp__").then(|| self.mcp.as_ref().and_then(|hub| hub.server_of(tool))).flatten().filter(|_| risk < Risk::High);
+        if server.as_ref().is_some_and(|server| self.session_servers.contains(server)) {
+            return Permission::Run;
+        }
         let key = always_key(tool, arguments);
         let free = risk < Risk::High && reason.is_none();
         let scope = self.gate.always_scope(tool, arguments, &place);
@@ -4944,6 +4959,7 @@ impl Agent {
             scope: scope.clone(),
             no_always,
             program: self.program.as_ref().map(|program| program.description.clone()),
+            session_server: server.clone(),
             answer,
         }));
         // (whichever way it ends, the wait is recorded: what the person was waited for is time of the run that no model or tool had)
@@ -5015,6 +5031,12 @@ impl Agent {
                         }
                     }
                     break ("always", Permission::Run);
+                }
+                Ok((Decision::ServerForSession, note)) => {
+                    self.approval_note = note.filter(|note| !note.trim().is_empty());
+                    let Some(server) = server.clone() else { break ("approve", Permission::Run) };
+                    self.session_servers.insert(server);
+                    break ("session", Permission::Run);
                 }
                 Ok((Decision::Reject, feedback)) => {
                     break ("reject", Permission::Refused(match feedback {
@@ -7103,6 +7125,53 @@ note: the helper took")), "{log:?}");
         assert!(hub.trust().contains(&("srv".to_string(), true)));
         assert!(std::fs::read_to_string(&listed).unwrap().contains("\"trusted\": true"), "in the person's file, where Settings shows it");
         assert_eq!(marks, [true, false], "the mark came with its answer and went with the trust");
+    }
+
+    /// A server's card may allow the server for this session: its later calls run with no card, nothing is trusted or saved, and a new session asks again.
+    #[test]
+    fn a_server_allowed_for_the_session_runs_with_no_card_until_the_session_ends() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let tools = [serde_json::json!({"name": "t", "description": "d", "inputSchema": {"type": "object"}}), serde_json::json!({"name": "u", "description": "d", "inputSchema": {"type": "object"}})];
+        let answer = |id: u32| serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": "an answer"}]}});
+        let hub = mcp::Hub::scripted("srv", &tools, &[answer(1), answer(2), answer(3), answer(4), answer(5)], false);
+        let listed = dir.path().join("mcp.json");
+        std::fs::write(&listed, r#"{"mcpServers": {"srv": {"url": "http://127.0.0.1:9/mcp"}}}"#).unwrap();
+        hub.listed_in(&listed);
+        let (client, _) = server(vec![
+            call_answer("mcp__srv__t", serde_json::json!({"n": 1})),
+            call_answer("mcp__srv__t", serde_json::json!({"n": 2})),
+            call_answer("mcp__srv__u", serde_json::json!({"n": 3})),
+            text_answer("done"),
+            call_answer("mcp__srv__t", serde_json::json!({"n": 4})),
+            call_answer("mcp__srv__t", serde_json::json!({"n": 5})),
+            text_answer("done again"),
+        ]);
+        let (sender, events) = channel();
+        let sessions = crate::in_container::tempdir().unwrap();
+        let handle = start(Config { workspace: dir.path().to_path_buf(), sessions: sessions.path().to_path_buf(), rules: sessions.path().join("permissions.json"), mode: Mode::Auto, effort: None, web: WebSettings::default(), language: "auto".into(), japanese_system: false, instructions: None, home: None, skills_off: Vec::new(), skills_on: Vec::new(), memory: None, mcp: Some(hub.clone()), policy: Default::default(), code_mode: false }, sender, Box::new(|| {}));
+        handle.commands.send(Command::Provider(Arc::new(client), "model".into(), 100_000)).unwrap();
+        let run = Run { handle, events, _sessions: sessions };
+        let turn = |run: &Run| {
+            let mut asked = Vec::new();
+            loop {
+                match run.events.recv_timeout(Duration::from_secs(20)).expect("the turn ended") {
+                    Event::Approval(approval) => {
+                        asked.push(approval.session_server.clone());
+                        approval.answer.send((Decision::ServerForSession, None)).unwrap();
+                    }
+                    Event::TurnEnded { .. } => return asked,
+                    _ => {}
+                }
+            }
+        };
+        run.handle.commands.send(Command::Send("go".into())).unwrap();
+        assert_eq!(turn(&run), [Some("srv".to_string())], "the first ran in auto, the second asked, and the third, another tool of it, did not");
+        assert!(!hub.trust().contains(&("srv".to_string(), true)) && !std::fs::read_to_string(&listed).unwrap().contains("trusted"), "nothing is trusted or saved");
+        let lines = trajectory_of(&run);
+        assert_eq!(of_kind(&lines, "approval").iter().map(|line| line["decision"].as_str().unwrap_or("")).collect::<Vec<_>>(), ["session"]);
+        run.handle.commands.send(Command::NewSession(dir.path().to_path_buf())).unwrap();
+        run.handle.commands.send(Command::Send("again".into())).unwrap();
+        assert_eq!(turn(&run), [Some("srv".to_string())], "a new session asks again");
     }
 
     /// "Always" to a server's tool is to the tool: its arguments differ from one call to the next.
