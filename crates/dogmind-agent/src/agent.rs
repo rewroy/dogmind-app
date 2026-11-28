@@ -3283,10 +3283,12 @@ impl Agent {
             if drafting && stopped_by_the_app && matches!(result, Err(LlmError::Cancelled)) {
                 // (what it had come to when it was stopped, and what the stop cost: the tokens that are thrown away)
                 let run = watch.as_ref().map_or(0, DraftWatch::stats);
-                // The requests after the stop have their thinking closed, where the server can, until one writes a file: it has decided already, and what it was told is to
-                // write. Left open, it thought again for 16,000 to 36,000 characters (97 to 256 s) in each of three stops, before writing what it had, with no better result
-                // than the two closed ones, which wrote at once (27 and 95 s). Closed for one request alone, a look at the folder first (4 s) used it up, and the request
-                // after it thought for 410 s (66,369 characters) before it wrote. Once a file is written, the next request thinks as before.
+                // The request after the stop has its thinking closed, where the server can: it has decided already, and what it was told is to write. Left open, it
+                // thought again for 16,000 to 36,000 characters (97 to 256 s) in each of three stops, before writing what it had, with no better result than the two
+                // closed ones, which wrote at once (27 and 95 s). The one request alone: the reasoning it stopped stays in the conversation (below), and the request after
+                // it thinks as before (`thinking_closed` goes back after the answer). (Closed on until a file was written, while the reasoning was thrown away, a model
+                // went from patch to patch for 22 to 30 requests with no answer; in the 19 stops since, the first request after had no reasoning and the second had
+                // some in 18.)
                 let plain = provider.close_thinking_once();
                 thinking_closed = plain;
                 // (and the first request after it answers with a call: the note says to write)
