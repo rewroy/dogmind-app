@@ -1483,6 +1483,29 @@ impl Workbench {
         Ok(whole_edit)
     }
 
+    /// The file an edit with no path is for, where it can be told: of the files read in this session, the one, and only one, that has its old_string as
+    /// many times as the edit says (once, or `count`), as it is now. Its path, and its name as it is said back. None where the edit has a path,
+    /// expected_files names its one file, or no file or more than one would do: the edit is refused for its missing path, as before.
+    fn path_by_reads(&self, edit: &Value, workspace: &Path, expected: &[&str]) -> Option<(String, String)> {
+        if edit.get("path").and_then(Value::as_str).is_some() || expected.len() == 1 {
+            return None;
+        }
+        let old = edit.get("old_string").and_then(Value::as_str).filter(|old| !old.is_empty())?;
+        let times = edit.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+        let mut holding = self.reads.keys().filter(|path| {
+            std::fs::metadata(path).is_ok_and(|data| data.len() <= MOST_READ_WHOLE) && std::fs::read(path).ok().and_then(|bytes| text_of_file(&bytes)).is_some_and(|(text, _)| {
+                let exact = text.matches(old).count();
+                exact == times || (exact == 0 && patch_has_crlf_variant(old, &text) && text.matches(&old.replace('\n', "\r\n")).count() == times)
+            })
+        });
+        let found = holding.next()?;
+        if holding.next().is_some() {
+            return None;
+        }
+        let said = found.strip_prefix(workspace).unwrap_or(found).display().to_string();
+        Some((found.display().to_string(), said))
+    }
+
     fn apply_patch(&mut self, arguments: &Value, workspace: &Path) -> Result<String, String> {
         // (a list written as a string of JSON is the list: a model sent its edits so twice in one conversation, and each was refused and sent again)
         let supplied = arguments.get("edits").ok_or("edits is required: a list of {path, old_string, new_string}")?;
@@ -1498,8 +1521,19 @@ impl Workbench {
             return Err("edits is empty: provide at least one edit".into());
         }
         let expected: Vec<&str> = arguments.get("expected_files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        // (an edit with no path, where one file read in this session has its old_string, is that file's, and the result says so)
+        let mut found_paths = Vec::new();
+        let placed: Vec<Value> = edits.iter().enumerate().map(|(number, edit)| match self.path_by_reads(edit, workspace, &expected) {
+            Some((path, given)) => {
+                found_paths.push(format!("edit {} had no path: it was applied to {given}, the one file read in this session that has its old_string", number + 1));
+                let mut placed = edit.clone();
+                placed["path"] = json!(path);
+                placed
+            }
+            None => edit.clone(),
+        }).collect();
         // (a span given by its lines is its own text from here on, each by the file as it is before any edit lands, as the lines were numbered then)
-        let by_lines: Vec<Value> = edits.iter().enumerate().map(|(number, edit)| self.edit_by_lines(number, edit, workspace, &expected)).collect::<Result<_, _>>()?;
+        let by_lines: Vec<Value> = placed.iter().enumerate().map(|(number, edit)| self.edit_by_lines(number, edit, workspace, &expected)).collect::<Result<_, _>>()?;
         let edits = &by_lines;
         let mut files: Vec<PatchFile> = Vec::new();
         for (number, edit) in edits.iter().enumerate() {
@@ -1616,6 +1650,9 @@ impl Workbench {
             self.saw(path.clone(), sha16(&bytes));
         }
         let mut said = spill("edits", &report, limits().output);
+        for found in &found_paths {
+            said.push_str(&format!("{found}\n"));
+        }
         if self.in_japanese {
             for edit in edits {
                 said.push_str(&not_japanese_note(edit.get("new_string").and_then(Value::as_str).unwrap_or("")));
@@ -5215,6 +5252,27 @@ mod tests {
 
     fn bench() -> (tempfile::TempDir, Workbench, AtomicBool) {
         (crate::in_container::tempdir().unwrap(), Workbench::default(), AtomicBool::new(false))
+    }
+
+    /// An edit with no path is applied to the one file read in this session that has its old_string, and the result says so; with none, or with two, it is
+    /// refused for its path as before.
+    #[test]
+    fn an_edit_with_no_path_goes_to_the_one_read_file_that_has_its_text() {
+        let (dir, mut bench, cancel) = bench();
+        std::fs::write(dir.path().join("a.js"), "let a = 1;\nlet shared = 0;\n").unwrap();
+        std::fs::write(dir.path().join("b.js"), "let b = 2;\nlet shared = 0;\n").unwrap();
+        std::fs::write(dir.path().join("c.js"), "let c = 3;\n").unwrap();
+        let patch = |old: &str| json!({"edits": [{"old_string": old, "new_string": "let z = 9;"}]});
+        assert!(bench.run("apply_patch", &patch("let a = 1;"), dir.path(), &cancel).unwrap_err().contains("path is required"), "no file read yet");
+        for name in ["a.js", "b.js"] {
+            bench.run("read_file", &json!({"path": name}), dir.path(), &cancel).unwrap();
+        }
+        let said = bench.run("apply_patch", &patch("let a = 1;"), dir.path(), &cancel).unwrap();
+        assert!(said.contains("edit 1 had no path: it was applied to a.js, the one file read in this session that has its old_string"), "{said}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.js")).unwrap(), "let z = 9;\nlet shared = 0;\n");
+        assert!(bench.run("apply_patch", &patch("let shared = 0;"), dir.path(), &cancel).unwrap_err().contains("path is required"), "two read files have it");
+        assert!(bench.run("apply_patch", &patch("let c = 3;"), dir.path(), &cancel).unwrap_err().contains("path is required"), "the one that has it was not read");
+        assert_eq!(std::fs::read_to_string(dir.path().join("c.js")).unwrap(), "let c = 3;\n");
     }
 
     /// A span named by the lines read_file numbered is changed with only its first and last lines written; a span of a file not read, changed since,

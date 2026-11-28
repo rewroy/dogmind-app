@@ -1247,6 +1247,21 @@ fn picture_of_line(line: &str) -> Option<String> {
     line.strip_prefix("How it looks at").and_then(|line| line.split("`read_file` ").nth(1)).map(|path| path.trim().to_string()).filter(|path| !path.is_empty())
 }
 
+/// A check's lines of its pictures, for a model that cannot be shown one: each picture is said to be the user's, where it is, and not to be read. Told to
+/// read it, a model that could not went on asking for it (six reads of two pictures in one conversation, each refused).
+fn pictures_for_the_person(said: &str) -> String {
+    let mut out = String::with_capacity(said.len());
+    for line in said.split_inclusive('\n') {
+        match (picture_of_line(line), line.split_once("`read_file` ")) {
+            (Some(path), Some((head, _))) => {
+                out.push_str(&format!("{head}a picture for the user, at {path}. This model cannot be shown pictures: do not read it, and judge the page by its words above.\n"));
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
 /// What a check_page result says when its pictures go with it.
 const PICTURES_SHOWN: &str = "These pictures are shown under this call, as read_file would show them, and the user sees them there too: there is no need to read them.";
 
@@ -4317,7 +4332,10 @@ impl Agent {
     /// later. Made in this turn, each goes at the smaller size of a model's own picture. A model or server that cannot be shown one is left with the lines alone.
     fn with_check_pictures(&mut self, result: Result<String, String>, mut images: Vec<ImageRef>) -> (Result<String, String>, Vec<ImageRef>) {
         let Ok(said) = result else { return (result, images) };
-        let Some(session) = self.session.as_ref().map(|session| session.path.clone()).filter(|_| self.sees_pictures()) else { return (Ok(said), images) };
+        if !self.sees_pictures() {
+            return (Ok(pictures_for_the_person(&said)), images);
+        }
+        let Some(session) = self.session.as_ref().map(|session| session.path.clone()) else { return (Ok(said), images) };
         let limit = self.image_limit();
         let limit = ImageLimit { side: limit.side.min(OWN_PICTURE_SIDE), ..limit };
         let before = images.len();
@@ -11736,7 +11754,8 @@ Body").unwrap();
         for provider in [Scripted { tool_pictures: false, ..Scripted::default() }, Scripted { tool_pictures: true, reads: Some(false), ..Scripted::default() }] {
             agent.provider = Some(Arc::new(provider));
             let (kept, images) = agent.with_check_pictures(Ok(said.clone()), Vec::new());
-            assert_eq!((kept.unwrap(), images.len()), (said.clone(), 0), "a model that cannot be shown one");
+            // (it is told the picture is the user's, and not to read it)
+            assert_eq!((kept.unwrap(), images.len()), (pictures_for_the_person(&said), 0), "a model that cannot be shown one");
         }
         assert!(agent.with_check_pictures(Err("no such page".into()), Vec::new()).0.is_err());
     }
@@ -12079,6 +12098,17 @@ Body").unwrap();
         until_end(&run, Decision::Reject);
         assert_eq!(models(&main_bodies), ["model", "model", "model", "model", "model"]);
         assert_eq!(own_bodies.lock().unwrap().len(), 2);
+    }
+
+    /// A model that cannot be shown pictures is told a check's pictures are the user's, where they are, and not to read them; the other lines are as they were.
+    #[test]
+    fn a_checks_pictures_are_the_users_where_the_model_cannot_see_them() {
+        let said = "Shows: title \"T\"\nHow it looks at desktop (1280x800): `read_file` C:\\x\\dogmind-page-1-desktop.png\nHow it looks at mobile (390x844), WebGL drawn too (on the CPU): `read_file` C:\\x\\dogmind-page-1-mobile.png\nConsole: none\n";
+        let told = pictures_for_the_person(said);
+        assert!(!told.contains("read_file"), "{told}");
+        assert!(told.contains("How it looks at desktop (1280x800): a picture for the user, at C:\\x\\dogmind-page-1-desktop.png. This model cannot be shown pictures"), "{told}");
+        assert!(told.contains("How it looks at mobile (390x844), WebGL drawn too (on the CPU): a picture for the user, at C:\\x\\dogmind-page-1-mobile.png."), "{told}");
+        assert!(told.starts_with("Shows: title \"T\"\n") && told.ends_with("Console: none\n"), "{told}");
     }
 
     #[test]
