@@ -236,6 +236,8 @@ pub const WORKSPACES_KEPT: usize = 30;
 pub struct Settings {
     pub providers: Vec<ProviderConfig>,
     pub active: String,
+    /// The connection the explore tool's helper reads with, by its name ([`Settings::helper_provider`]). Empty: the conversation's own model.
+    pub helper: String,
     pub workspace: Option<PathBuf>,
     /// Folders a session was started in, the latest first.
     pub workspaces: Vec<PathBuf>,
@@ -351,6 +353,7 @@ impl Default for Settings {
                 ProviderConfig { name: "Claude".into(), kind: Kind::Anthropic, base_url: String::new(), model: String::new(), api_key: "env:ANTHROPIC_API_KEY".into() },
             ],
             active: "This PC".into(),
+            helper: String::new(),
             workspace: None,
             workspaces: Vec::new(),
             mode: "default".into(),
@@ -557,6 +560,19 @@ impl Settings {
     pub fn active_provider(&self) -> Option<&ProviderConfig> {
         self.providers.iter().find(|provider| provider.name == self.active).or_else(|| self.providers.first())
     }
+
+    /// The connection explore's helper reads with, where it is another than the one in use and is there: None is the conversation's own model.
+    /// The PC's own engine is never one, as it is the conversation's or would be started beside it.
+    pub fn helper_provider(&self) -> Option<&ProviderConfig> {
+        let active = self.active_provider().map(|provider| provider.name.as_str());
+        self.providers.iter().find(|provider| !self.helper.is_empty() && provider.name == self.helper && Some(provider.name.as_str()) != active && provider.kind != Kind::Embedded)
+    }
+
+    /// The connections a helper may read with, by their names: any but the one in use and the PC's own engine.
+    pub fn helper_choices(&self) -> Vec<String> {
+        let active = self.active_provider().map(|provider| provider.name.clone());
+        self.providers.iter().filter(|provider| provider.kind != Kind::Embedded && Some(&provider.name) != active.as_ref()).map(|provider| provider.name.clone()).collect()
+    }
 }
 
 /// What came of moving the keys an older version left in the file.
@@ -676,6 +692,26 @@ pub fn what_remove_leaves(data: &Path, keep: Option<&Path>) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// A helper's own connection is one that is there, other than the one in use, and not the PC's engine; any other choice is the conversation's model.
+    #[test]
+    fn the_helpers_own_connection_is_another_one_that_is_there() {
+        let mut settings = Settings::default();
+        assert_eq!((settings.active.as_str(), settings.helper_provider()), ("This PC", None), "none is chosen at first");
+        assert_eq!(settings.helper_choices(), ["Codex", "Claude"], "the PC's engine is not offered");
+        settings.helper = "Claude".into();
+        assert_eq!(settings.helper_provider().map(|provider| provider.kind), Some(Kind::Anthropic));
+        settings.active = "Claude".into();
+        assert_eq!(settings.helper_provider(), None, "the one in use is the conversation's own");
+        assert_eq!(settings.helper_choices(), ["Codex"]);
+        settings.active = "This PC".into();
+        settings.helper = "This PC".into();
+        assert_eq!(settings.helper_provider(), None, "the PC's engine is the conversation's");
+        settings.helper = "Gone".into();
+        assert_eq!(settings.helper_provider(), None, "one taken away is none");
+        let read: Settings = serde_json::from_str(r#"{"active": "This PC"}"#).unwrap();
+        assert_eq!(read.helper, "", "settings written before it have none");
+    }
+
     /// A folder chosen that is a junction opens as the folder it leads to; one that is not, as it is.
     #[test]
     fn a_folder_chosen_that_is_a_junction_opens_as_where_it_leads() {

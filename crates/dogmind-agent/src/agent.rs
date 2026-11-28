@@ -155,6 +155,21 @@ struct Checkpoint {
 
 /// The window an agent works with, and where it comes from: the provider's, or, in a debug build and when `DOGMIND_TEST_WINDOW` (tokens) is set, the smaller of that and the provider's. It is how
 /// a real job is made to compact when the server's window is far larger than any test job; a release build ignores it, as it does `DOGMIND_TEST_KEYS`.
+/// What a tool reads and shows at once for a model: a cloud's of a wide context more ([`tools::Limits::WIDE`]), any other as before.
+fn limits_for(provider: &dyn Provider, window: u64) -> tools::Limits {
+    if provider.wide_tools() && window >= WIDE_TOOLS_WINDOW { tools::Limits::WIDE } else { tools::Limits::LOCAL }
+}
+
+/// The model a helper reads with: the conversation's, or the one of its own the app named.
+struct HelperModel {
+    provider: Arc<dyn Provider>,
+    model: String,
+    window: u64,
+    limits: tools::Limits,
+    /// Whether it is another than the conversation's.
+    own: bool,
+}
+
 fn window_in_use(provided: u64) -> (u64, &'static str) {
     let asked = if cfg!(debug_assertions) { std::env::var("DOGMIND_TEST_WINDOW").ok().and_then(|text| text.trim().parse::<u64>().ok()) } else { None };
     window_with(provided, asked)
@@ -210,6 +225,9 @@ pub enum Command {
     WarmPrefix,
     /// The provider to use from now on, its model and its context (0: not known yet).
     Provider(Arc<dyn Provider>, String, u64),
+    /// The model the explore tool's helper reads with from now on, as [`Command::Provider`] says one; None: the conversation's own. The conversation stays
+    /// on its own model either way: only what the helper reads and says goes to this one.
+    HelperProvider(Option<(Arc<dyn Provider>, String, u64)>),
     /// How this agent waits for a server that restarts or stays away, from now on (a test shortens them for its own agent alone).
     Waits(Waits),
     /// How a connection to the provider went, for the trajectory: `at` is when it ended (a time as the trajectory writes them), `what` is `connect` or `loading_wait`.
@@ -1598,6 +1616,8 @@ fn still_unchecked(mut unchecked: bool, calls: &[crate::message::ToolCall]) -> b
 
 struct Agent {
     provider: Option<Arc<dyn Provider>>,
+    /// The explore helper's own model, where the app named one ([`Command::HelperProvider`]): its provider, model and context.
+    helper_provider: Option<(Arc<dyn Provider>, String, u64)>,
     /// Whether the server has answered in this conversation: one that did, and then refuses or answers nothing, is waited for as one being restarted.
     server_answered: bool,
     /// This turn waited out its time for such a server, which did not come back: if the turn fails for it, the session waits for the server on its own.
@@ -1947,6 +1967,7 @@ impl Agent {
             web_untold: false,
             web_told: false,
             provider: None,
+            helper_provider: None,
             server_answered: false,
             quiet_gave_up: false,
             waits: Waits::default(),
@@ -2063,13 +2084,14 @@ impl Agent {
                     self.model = model;
                     self.window = window;
                     // (a cloud model of a wide context reads more at once: tools::Limits)
-                    self.bench.limits = if self.provider.as_ref().is_some_and(|provider| provider.wide_tools()) && window >= WIDE_TOOLS_WINDOW { tools::Limits::WIDE } else { tools::Limits::LOCAL };
+                    self.bench.limits = self.provider.as_deref().map_or(tools::Limits::LOCAL, |provider| limits_for(provider, window));
                     // (a window that is not the provider's is said, for a run that compacts is read against it; the compaction lines carry the one in use)
                     if window != provided {
                         self.traj.write("connection", None, json!({"what": "window", "ms": 0, "outcome": format!("{window} tokens, from {from} (the provider says {provided})"), "at": trajectory::now()}));
                     }
                     self.report_usage(None);
                 }
+                Command::HelperProvider(helper) => self.helper_provider = helper,
                 Command::Connection { at, what, ms, outcome } => {
                     let mut line = json!({"what": what, "ms": ms, "outcome": outcome});
                     line["at"] = json!(at);
@@ -4375,6 +4397,16 @@ impl Agent {
     fn explore(&mut self, id: &str, arguments: &Value) -> Result<String, String> {
         let Some(provider) = self.provider.clone() else { return Err(llm::NOT_READY.into()) };
         let task = arguments.get("task").and_then(Value::as_str).map(str::trim).filter(|task| !task.is_empty()).ok_or_else(|| "task is empty: say what to look into".to_string())?;
+        // A model of its own, where the person chose one: on the same engine as the conversation, the helper's requests (another system prompt, another
+        // conversation) take the place of the conversation's in the engine's cache, and the conversation's next request reads it all again (in the owner's
+        // records, 11,389 tokens and 5.4 s where the one before took 1.7 s).
+        let helper = match &self.helper_provider {
+            Some((own, model, window)) => {
+                let window = if *window > 0 { *window } else { self.window };
+                HelperModel { provider: own.clone(), model: model.clone(), window, limits: limits_for(own.as_ref(), window), own: true }
+            }
+            None => HelperModel { provider, model: self.model.clone(), window: self.window, limits: self.bench.limits, own: false },
+        };
         let schemas = tools::helper_schemas();
         let mut messages = vec![Message::text("system", prompt::helper_prompt(&self.workspace)), Message::text("user", task)];
         // (a Stop pressed on the card of an earlier helper, after that had ended, is for none that begins now)
@@ -4387,7 +4419,10 @@ impl Agent {
             self.keep_helper(&mut run, message);
         }
         self.emit(Event::HelperStarted { id: id.to_string(), task: tools::summary("explore", arguments), most: HELPER_STEPS as u32, file: run.name.clone() });
-        let result = self.helper_steps(&provider, id, &schemas, &mut messages, &mut run);
+        if helper.own {
+            self.intervened("helper_model", json!({"model": helper.model, "window": helper.window}));
+        }
+        let result = self.helper_steps(&helper, id, &schemas, &mut messages, &mut run);
         let how = match (&result, run.stopped) {
             (_, true) => HelperEnd::Stopped,
             (Ok(_), false) => HelperEnd::Answered,
@@ -4456,10 +4491,11 @@ impl Agent {
     }
 
     /// The helper's requests, each answered by tool calls it makes or by its answer.
-    fn helper_steps(&mut self, provider: &Arc<dyn Provider>, id: &str, schemas: &Value, messages: &mut Vec<Message>, run: &mut HelperRun) -> Result<String, String> {
+    fn helper_steps(&mut self, helper: &HelperModel, id: &str, schemas: &Value, messages: &mut Vec<Message>, run: &mut HelperRun) -> Result<String, String> {
         let (baseline, secrets) = (self.bench.baseline.clone(), self.gate.secrets.clone());
+        let provider = &helper.provider;
         // (half of the window for what it reads: the rest for its thinking and its answer)
-        let room = (self.window as usize).saturating_mul(CHARS_A_TOKEN) / 2;
+        let room = (helper.window as usize).saturating_mul(CHARS_A_TOKEN) / 2;
         let mut told_enough = false;
         let began = Instant::now();
         let (person, stops) = (self.cancel.clone(), self.helper_stop.clone());
@@ -4483,7 +4519,7 @@ impl Agent {
             let final_word = step == HELPER_STEPS + HELPER_PAST_ENOUGH;
             let req_id = self.traj.request_id();
             // (it reads and says what it found: a low effort, whatever the agent's, as its thinking is the agent's wait)
-            let request = Request { model: &self.model, messages, tools: (!final_word).then_some(schemas), effort: self.effort.as_deref().map(|_| HELPER_EFFORT), images: None, japanese_letters: false, request_id: Some(&req_id) };
+            let request = Request { model: &helper.model, messages, tools: (!final_word).then_some(schemas), effort: self.effort.as_deref().map(|_| HELPER_EFFORT), images: None, japanese_letters: false, request_id: Some(&req_id) };
             let mut clock = Clock::start();
             // (the person's Stop on the turn ends it, and so does the one on this helper alone: the stream has a flag of its own that either sets)
             let halt = AtomicBool::new(false);
@@ -4530,7 +4566,7 @@ impl Agent {
                 } else if self.gate.check(name, &arguments, &self.workspace) != Verdict::Allow {
                     Err("this needs the user's leave, which only the agent that asked you can ask for: say in your answer that you could not read it".into())
                 } else {
-                    Workbench::run_read(name, &arguments, &self.workspace, baseline.as_deref(), &secrets, &self.cancel, self.bench.limits).0
+                    Workbench::run_read(name, &arguments, &self.workspace, baseline.as_deref(), &secrets, &self.cancel, helper.limits).0
                 };
                 if name == "read_file" && result.is_ok() {
                     if let Some(path) = arguments.get("path").and_then(Value::as_str) {
@@ -11880,6 +11916,39 @@ Body").unwrap();
             }
         });
         (Client::new(&format!("http://127.0.0.1:{port}/v1"), None).unwrap(), names)
+    }
+
+    /// With a model of its own for the helper, explore's requests go to it, by its name, and the conversation's stay with the conversation's model; taken back
+    /// (None), the helper reads with the conversation's again.
+    #[test]
+    fn an_explore_reads_with_the_helpers_own_model_and_the_conversation_stays_on_its_own() {
+        let dir = crate::in_container::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "the needle is here\n").unwrap();
+        let (main, main_bodies) = server(vec![
+            call_answer("explore", serde_json::json!({"task": "Where is the needle?"})),
+            text_answer("found it"),
+            call_answer("explore", serde_json::json!({"task": "Where is the needle now?"})),
+            text_answer("The needle is still at a.txt:1."),
+            text_answer("found it again"),
+        ]);
+        let (own, own_bodies) = server(vec![call_answer("search_files", serde_json::json!({"pattern": "needle"})), text_answer("The needle is at a.txt:1.")]);
+        let run = run_agent(dir.path(), main, Mode::Default);
+        run.handle.commands.send(Command::HelperProvider(Some((Arc::new(own), "small".into(), 32_000)))).unwrap();
+        run.handle.commands.send(Command::Send("find the needle".into())).unwrap();
+        until_end(&run, Decision::Reject);
+        let models = |bodies: &Arc<Mutex<Vec<Value>>>| bodies.lock().unwrap().iter().map(|body| body["model"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+        assert_eq!(models(&own_bodies), ["small", "small"], "the helper's two requests went to its own model");
+        assert_eq!(models(&main_bodies), ["model", "model"], "the conversation's two stayed on its own");
+        let lines = trajectory_of(&run);
+        assert_eq!(of_kind(&lines, "intervention").iter().filter(|line| line["kind"] == "helper_model").map(|line| line["model"].clone()).collect::<Vec<_>>(), [serde_json::json!("small")], "{lines:?}");
+        let last = main_bodies.lock().unwrap().last().cloned().unwrap();
+        assert!(last.to_string().contains("The needle is at a.txt:1."), "the helper's report reached the conversation: {last}");
+        // Taken back: the next explore is the conversation model's own.
+        run.handle.commands.send(Command::HelperProvider(None)).unwrap();
+        run.handle.commands.send(Command::Send("and now?".into())).unwrap();
+        until_end(&run, Decision::Reject);
+        assert_eq!(models(&main_bodies), ["model", "model", "model", "model", "model"]);
+        assert_eq!(own_bodies.lock().unwrap().len(), 2);
     }
 
     #[test]

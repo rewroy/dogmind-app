@@ -304,6 +304,7 @@ const ID_TEXT_SIZE: isize = 9630; // ..+ TEXT_SIZES
 const ID_SKILL_TOGGLE: isize = 10000; // ..+ as many skills as there are
 const ID_MEMORY_REMOVE: isize = 10400; // ..+ as many notes as there are
 const ID_MODE_SELECT: isize = 9614;
+const ID_HELPER_SELECT: isize = 9627;
 const ID_KEY_REPLACE: isize = 9615;
 const ID_KEY_REMOVE: isize = 9616;
 const ID_ADVANCED: isize = 9617;
@@ -489,6 +490,9 @@ const M_DELETE_SESSION: usize = 152;
 const M_NEW_THERE: usize = 153;
 const M_PIN_SESSION: usize = 154;
 const M_PROVIDER: usize = 200; // and on
+/// The explore helper's model: the conversation's (at the base), then each connection [`Settings::helper_choices`] offers.
+const M_HELPER: usize = 9400; // ..+ HELPER_CHOICES
+const HELPER_CHOICES: usize = 64;
 const M_MODEL_CHOICE: usize = 9500; // and on
 
 /// What `/` offers, in this order.
@@ -826,6 +830,9 @@ enum Note {
     EngineStarted(u64, Engine),
     Connected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool> },
     ConnectFailed(u64, String),
+    /// The explore helper's own connection is made ([`App::connect_helper`]), or why not.
+    HelperConnected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, ms: u64 },
+    HelperFailed { generation: u64, name: String, error: String, ms: u64 },
     Catalog(Result<Catalog, String>),
     /// The report is written, or why not.
     Report(Result<PathBuf, String>),
@@ -2233,6 +2240,8 @@ struct App {
     help_section: usize,
     theme_segments: [HWND; 3],
     mode_select: HWND,
+    /// The explore helper's model, on the Models and connections page.
+    helper_select: HWND,
     key_replace: HWND,
     key_remove: HWND,
     advanced_button: HWND,
@@ -2378,6 +2387,12 @@ struct App {
     waiting_times: Vec<(RECT, WaitRow)>,
     /// What a session opened beside a working one will connect with.
     provider: Option<(Arc<dyn Provider>, String, u64)>,
+    /// The explore helper's own model, where the settings name one and it is connected; what it was made from; the number of the last connection asked
+    /// for (an older one's result is dropped); and what the page says of it (and whether that is a problem).
+    helper: Option<(Arc<dyn Provider>, String, u64)>,
+    helper_for: Option<ProviderConfig>,
+    helper_generation: u64,
+    helper_said: (String, bool),
     /// What sessions said after they stopped being on screen, until they are opened.
     held_notices: HashMap<PathBuf, Vec<(String, Style)>>,
     /// Chats out of sight whose last turn failed, until they are opened.
@@ -7465,7 +7480,7 @@ impl App {
         all.push(self.vision_delete);
         all.extend(self.read_folder_remove.iter().copied());
         all.extend([self.read_folder_add, self.read_folder_stop]);
-        all.extend([self.toggle_thinking, self.toggle_safe, self.toggle_web, self.toggle_code_mode, self.toggle_compact, self.toggle_updates, self.toggle_straydog_updates, self.toggle_remember, self.toggle_keep, self.toggle_language, self.mode_select, self.key_replace, self.key_remove, self.advanced_button, self.variable_toggle, self.mcp_import, self.setup_again, self.remove_all]);
+        all.extend([self.toggle_thinking, self.toggle_safe, self.toggle_web, self.toggle_code_mode, self.toggle_compact, self.toggle_updates, self.toggle_straydog_updates, self.toggle_remember, self.toggle_keep, self.toggle_language, self.mode_select, self.helper_select, self.key_replace, self.key_remove, self.advanced_button, self.variable_toggle, self.mcp_import, self.setup_again, self.remove_all]);
         all
     }
 
@@ -7798,6 +7813,11 @@ impl App {
                     form.buttons(0, &[self.buttons[0], self.buttons[1], self.buttons[3]]);
                 }
                 form.note(&log, log_color);
+                form.section(t("Looking across files"));
+                form.select(t("Model for explore"), self.helper_select);
+                let (said, problem) = self.helper_said.clone();
+                let words = if said.is_empty() { t(HELPER_WORDS).to_string() } else { said };
+                form.note(&words, if problem { theme::bad() } else { theme::muted() });
             }
             Panel::Models => {
                 let about = self.about_this_pc();
@@ -10289,6 +10309,7 @@ impl App {
         }
         let mode = self.current_mode();
         set_text(self.mode_select, t(MODES.iter().find(|(known, _)| *known == mode).map_or("", |(_, name)| name)));
+        set_text(self.helper_select, self.settings.helper_provider().map_or(t("The model in use"), |provider| provider.name.as_str()));
         set_text(self.toggle_language, match self.settings.language.as_str() {
             "ja" => t("Japanese, always"),
             "en" => t("English, always"),
@@ -11810,6 +11831,9 @@ impl App {
         if let Some((provider, model, window)) = &self.provider {
             let _ = handle.commands.send(Command::Provider(provider.clone(), model.clone(), *window));
         }
+        if self.helper.is_some() {
+            let _ = handle.commands.send(Command::HelperProvider(self.helper.clone()));
+        }
         (handle, events)
     }
 
@@ -13268,6 +13292,9 @@ impl App {
                 if self.settings.active == self.settings.providers[at].name {
                     self.settings.active = provider.name.clone();
                 }
+                if self.settings.helper == self.settings.providers[at].name {
+                    self.settings.helper = provider.name.clone();
+                }
                 self.settings.providers[at] = provider;
             }
             None => {
@@ -13277,6 +13304,8 @@ impl App {
         }
         self.save();
         self.fill_providers();
+        // (the helper's own connection may be the one changed)
+        self.connect_helper();
         match left_behind {
             Some(words) => self.problem_in_panel(&words),
             None => self.say_in_panel(t("Saved.")),
@@ -13290,6 +13319,41 @@ impl App {
         if starts_the_engine(self.engine_waits, self.setup_holds_off_the_engine(), self.engine_failed_at.map(|at| at.elapsed())) {
             self.connect();
         }
+    }
+
+    /// Connects the model explore's helper reads with, where the settings name another connection than the one in use, and hands it to every agent; with
+    /// none, or until it is connected, or if it cannot be, the helper reads with the conversation's model. One that is connected already, from the same
+    /// settings, is kept.
+    unsafe fn connect_helper(&mut self) {
+        let wanted = self.settings.helper_provider().cloned();
+        if wanted.is_some() && wanted == self.helper_for && self.helper.is_some() {
+            return;
+        }
+        self.helper_generation += 1;
+        self.set_helper(None);
+        self.helper_for = wanted.clone();
+        self.helper_said = (String::new(), false);
+        let Some(provider) = wanted else { return };
+        self.helper_said = (tf("Connecting {0}.", &[&provider.name]), false);
+        let (poster, generation) = (self.poster.clone(), self.helper_generation);
+        std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            let result = helper_client(&provider);
+            let ms = began.elapsed().as_millis() as u64;
+            poster.send(match result {
+                Ok((client, model, window)) => Note::HelperConnected { generation, provider: client, model, window, ms },
+                Err(error) => Note::HelperFailed { generation, name: provider.name.clone(), error, ms },
+            });
+        });
+    }
+
+    /// The helper's model for every agent, the ones on screen and the ones parked, and for those still to come.
+    fn set_helper(&mut self, helper: Option<(Arc<dyn Provider>, String, u64)>) {
+        for parked in &self.parked {
+            let _ = parked.agent.commands.send(Command::HelperProvider(helper.clone()));
+        }
+        let _ = self.agent.commands.send(Command::HelperProvider(helper.clone()));
+        self.helper = helper;
     }
 
     /// Starts using the active provider: stops what the last one needed and connects on another thread.
@@ -13331,14 +13395,7 @@ impl App {
         match provider.kind {
             Kind::Anthropic => {
                 std::thread::spawn(move || {
-                    let result = (|| {
-                        let key = provider.key()?.ok_or(t("Claude needs an API key"))?;
-                        let url = if provider.base_url.is_empty() { anthropic::DEFAULT_URL } else { &provider.base_url };
-                        let client = Anthropic::new(url, key)?;
-                        let model = if provider.model.is_empty() { anthropic::DEFAULT_MODEL.to_string() } else { provider.model.clone() };
-                        let window = client.context_of(&model)?;
-                        Ok::<_, String>((client, model, window))
-                    })();
+                    let result = anthropic_client(&provider);
                     poster.send(match result {
                         Ok((client, model, window)) => Note::Connected { generation, model, window, straydog: false, vision: None, provider: Arc::new(client) },
                         Err(error) => Note::ConnectFailed(generation, error),
@@ -13419,20 +13476,13 @@ impl App {
             Kind::Server => {
                 std::thread::spawn(move || {
                     let result = (|| {
-                        let mut client = Client::new(&provider.base_url, provider.key()?)?;
+                        let client = Client::new(&provider.base_url, provider.key()?)?;
                         // A server that has no /health still answers its models.
                         if let Ok(Health::Loading(_)) = client.health() {
                             let mut say = |text: String| poster.send(Note::Status(generation, text));
                             engine::wait_ready(&client, &current, &mut say)?;
                         }
-                        let info = client.describe()?;
-                        client.replay_reasoning = info.straydog;
-                        client.suppresses_letters = info.suppresses_letters;
-                        client.tool_writing = info.tool_writing;
-                        client.image_digests = info.image_digests;
-                        client.app_role = info.app_role();
-                        client.vision = info.vision;
-                        Ok::<_, String>((client, info))
+                        described(client)
                     })();
                     poster.send(match result {
                         Ok((client, info)) => Note::Connected { generation, model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
@@ -14657,6 +14707,8 @@ impl App {
                 }
                 self.provider = Some((provider.clone(), model.clone(), window));
                 let _ = self.agent.commands.send(Command::Provider(provider, model, window));
+                // (which connection is the helper's own depends on the one in use)
+                self.connect_helper();
                 self.update_status();
                 self.send_effort();
                 if !self.attachments.is_empty() || self.queued.iter().any(|item| !item.images.is_empty()) {
@@ -14732,7 +14784,23 @@ impl App {
                 self.engine = Some(started);
             }
             // Dropped, it stops: the person moved on while it started.
-            Note::EngineStarted(..) | Note::Status(..) | Note::Models(..) | Note::Connected { .. } | Note::ConnectFailed(..) => {}
+            Note::HelperConnected { generation, provider, model, window, ms } if generation == self.helper_generation => {
+                let outcome = format!("ok: {model}, {window} tokens");
+                self.helper_said = (tf("Explore reads with {0}.", &[&model]), false);
+                self.set_helper(Some((provider, model, window)));
+                let _ = self.agent.commands.send(Command::Connection { at: dogmind_agent::trajectory::now(), what: "helper".into(), ms, outcome });
+                if self.panel == Panel::Providers {
+                    self.layout();
+                }
+            }
+            Note::HelperFailed { generation, name, error, ms } if generation == self.helper_generation => {
+                self.helper_said = (tf("{0} could not be reached, and explore reads with the model in use: {1}", &[&name, &error]), true);
+                let _ = self.agent.commands.send(Command::Connection { at: dogmind_agent::trajectory::now(), what: "helper".into(), ms, outcome: format!("failed: {error}") });
+                if self.panel == Panel::Providers {
+                    self.layout();
+                }
+            }
+            Note::EngineStarted(..) | Note::Status(..) | Note::Models(..) | Note::Connected { .. } | Note::ConnectFailed(..) | Note::HelperConnected { .. } | Note::HelperFailed { .. } => {}
             Note::Attached { path, result } => self.file_attached(path, result),
             Note::Thumb { path, room, decoded } => self.thumb_came(path, room, decoded),
             Note::Sessions(mut sessions) => {
@@ -15397,6 +15465,9 @@ impl App {
             (Panel::Providers, 3) => {
                 if let Some(at) = self.selected_provider.filter(|&at| at < self.settings.providers.len() && self.settings.providers.len() > 1) {
                     let gone = self.settings.providers.remove(at);
+                    if gone.name == self.settings.helper {
+                        self.settings.helper.clear();
+                    }
                     let left_behind = settings::remove_key(crate::keys::store(), &gone.api_key);
                     let was_active = gone.name == self.settings.active;
                     if was_active {
@@ -15409,6 +15480,7 @@ impl App {
                     if was_active {
                         self.connect();
                     }
+                    self.connect_helper();
                     // (the connection is gone either way: what could not go with it is told, where a person looks)
                     if let Some(words) = left_behind {
                         if self.panel == Panel::Chat { self.say(&words) } else { self.problem_in_panel(&words) }
@@ -15795,6 +15867,14 @@ impl App {
                 set_text(self.kind_chip, t(self.kind.label()));
                 let shown = ProviderConfig { name: get_text(self.fields[0]), kind: self.kind, base_url: String::new(), model: String::new(), api_key: String::new() };
                 self.show_provider_fields(&shown);
+            }
+            _ if (M_HELPER..M_HELPER + HELPER_CHOICES).contains(&id) => {
+                let offered = self.settings.helper_choices();
+                self.settings.helper = if id == M_HELPER { String::new() } else { offered.get(id - M_HELPER - 1).cloned().unwrap_or_default() };
+                self.save();
+                self.connect_helper();
+                self.update_toggles();
+                self.layout();
             }
             _ if id >= M_PROVIDER && id - M_PROVIDER < self.settings.providers.len() => {
                 self.settings.active = self.settings.providers[id - M_PROVIDER].name.clone();
@@ -17399,6 +17479,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     app.on_menu(M_THEME + (id - ID_THEME_SEGMENT) as usize);
                     app.update_toggles();
                 }
+                ID_HELPER_SELECT => {
+                    let offered = app.settings.helper_choices();
+                    let chosen = app.settings.helper_provider().and_then(|provider| offered.iter().position(|name| *name == provider.name)).map_or(0, |at| at + 1);
+                    let names: Vec<&str> = std::iter::once("The model in use").chain(offered.iter().map(String::as_str)).take(HELPER_CHOICES).collect();
+                    app.choices(app.helper_select, M_HELPER, &names, chosen);
+                    app.update_toggles();
+                }
                 ID_MODE_SELECT => {
                     let mode = app.current_mode();
                     let chosen = MODES.iter().position(|(known, _)| *known == mode).unwrap_or(0);
@@ -18733,6 +18820,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             help_section: 0,
             theme_segments: std::array::from_fn(|at| make_button(pane, ID_THEME_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
             mode_select: make_button(pane, ID_MODE_SELECT, "", ButtonKind::Select, theme::background()),
+            helper_select: make_button(pane, ID_HELPER_SELECT, "", ButtonKind::Select, theme::background()),
             key_replace: make_button(pane, ID_KEY_REPLACE, "", ButtonKind::Secondary, theme::background()),
             key_remove: make_button(pane, ID_KEY_REMOVE, "", ButtonKind::Secondary, theme::background()),
             advanced_button: make_button(pane, ID_ADVANCED, "", ButtonKind::Ghost, theme::background()),
@@ -18845,6 +18933,10 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             waiting_hits: Vec::new(),
             waiting_times: Vec::new(),
             provider: None,
+            helper: None,
+            helper_for: None,
+            helper_generation: 0,
+            helper_said: (String::new(), false),
             held_notices: HashMap::new(),
             failed_sessions: HashSet::new(),
             turn_failed: false,
@@ -19311,6 +19403,54 @@ mod read_folder_words_tests {
         assert!(work.words().contains("12"));
         work.stopping = true;
         assert!(work.words().contains("undoing"));
+    }
+}
+
+/// What the page says of the explore helper's model while nothing is to be said of its connection.
+const HELPER_WORDS: &str = "The explore tool's helper reads files and reports what it found. Another model here leaves the conversation's model and its cache alone; a cloud model is sent what the helper reads.";
+
+/// A Claude connection's client, its model and that model's context.
+fn anthropic_client(provider: &ProviderConfig) -> Result<(Anthropic, String, u64), String> {
+    let key = provider.key()?.ok_or(t("Claude needs an API key"))?;
+    let url = if provider.base_url.is_empty() { anthropic::DEFAULT_URL } else { &provider.base_url };
+    let client = Anthropic::new(url, key)?;
+    let model = if provider.model.is_empty() { anthropic::DEFAULT_MODEL.to_string() } else { provider.model.clone() };
+    let window = client.context_of(&model)?;
+    Ok((client, model, window))
+}
+
+/// A server's client, with what the server says of itself set on it, and that.
+fn described(mut client: Client) -> Result<(Client, llm::ServerInfo), String> {
+    let info = client.describe()?;
+    client.replay_reasoning = info.straydog;
+    client.suppresses_letters = info.suppresses_letters;
+    client.tool_writing = info.tool_writing;
+    client.image_digests = info.image_digests;
+    client.app_role = info.app_role();
+    client.vision = info.vision;
+    Ok((client, info))
+}
+
+/// The explore helper's own connection: its provider, model and context. A server is not waited for while it loads; it is used once it answers.
+fn helper_client(provider: &ProviderConfig) -> Result<(Arc<dyn Provider>, String, u64), String> {
+    match provider.kind {
+        Kind::Anthropic => anthropic_client(provider).map(|(client, model, window)| (Arc::new(client) as Arc<dyn Provider>, model, window)),
+        Kind::Server => {
+            let (client, info) = described(Client::new(&provider.base_url, provider.key()?)?)?;
+            let model = if provider.model.is_empty() { info.model } else { provider.model.clone() };
+            Ok((Arc::new(client), model, info.context))
+        }
+        Kind::Codex => {
+            crate::machine::refresh_path();
+            let client = Codex::default();
+            let model = if provider.model.is_empty() {
+                client.models().map_err(|error| error.to_string())?.into_iter().next().ok_or_else(|| t("this plan offers no models").to_string())?
+            } else {
+                provider.model.clone()
+            };
+            Ok((Arc::new(client), model, codex::context_fallback()))
+        }
+        Kind::Embedded => Err(t("the PC's own engine is the conversation's").to_string()),
     }
 }
 
