@@ -1126,7 +1126,35 @@ fn session_paths(folder: &Path) -> Vec<PathBuf> {
 
 /// The sessions in a folder, the newest first. An encrypted one whose key is not here is listed too, saying so: it is not left out of the list as if it were gone.
 pub fn list(folder: &Path) -> Vec<Summary> {
-    session_paths(folder).into_iter().filter_map(|path| {
+    // What each file came to when it was last read, by its time and size: the sidebar asks at every switch of a conversation, and a file that has not
+    // changed says what it said (a conversation's file only grows; a name given is a line more). One that could not be opened is not kept: its key may
+    // be unlocked since.
+    static READ: Mutex<Vec<(PathBuf, std::time::SystemTime, u64, Option<Summary>)>> = Mutex::new(Vec::new());
+    let paths = session_paths(folder);
+    let stamp = |path: &Path| fs::metadata(path).ok().and_then(|found| Some((found.modified().ok()?, found.len())));
+    let kept: Vec<(PathBuf, std::time::SystemTime, u64, Option<Summary>)> = READ.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    let mut now = Vec::new();
+    let listed = paths.into_iter().filter_map(|path| {
+        let stamped = stamp(&path);
+        if let Some((modified, size)) = stamped {
+            if let Some((_, _, _, summary)) = kept.iter().find(|(at, when, length, _)| *at == path && *when == modified && *length == size) {
+                now.push((path, modified, size, summary.clone()));
+                return summary.clone();
+            }
+        }
+        let summary = summary_of(path.clone());
+        if let (Some((modified, size)), false) = (stamped, summary.as_ref().is_some_and(|summary| summary.unreadable.is_some())) {
+            now.push((path, modified, size, summary.clone()));
+        }
+        summary
+    }).collect();
+    *READ.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = now;
+    listed
+}
+
+/// What the list says of one conversation's file, read whole: None for one with no message.
+fn summary_of(path: PathBuf) -> Option<Summary> {
+    {
         let (mut workspace, mut created, mut title, mut messages, mut named) = (PathBuf::new(), String::new(), String::new(), 0, None);
         let entries = match entries_of(&path) {
             Ok(entries) => entries,
@@ -1162,7 +1190,7 @@ pub fn list(folder: &Path) -> Vec<Summary> {
             }
         }
         (messages > 0).then_some(Summary { path, title: named.unwrap_or(title), workspace, created, messages, unreadable: None })
-    }).collect()
+    }
 }
 
 #[cfg(test)]
@@ -1647,6 +1675,27 @@ mod tests {
         let summary = list(dir.path()).remove(0);
         assert_eq!((summary.title.as_str(), summary.messages), ("renamed", 2));
         assert_eq!(search(dir.path(), "answer")[0].title, summary.title);
+    }
+
+    /// The list reads again only a file that changed since it last did: one unchanged says what it said, one written to (a message, a name) says what
+    /// it says now, and one taken away is gone.
+    #[test]
+    fn the_list_reads_again_only_what_changed() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let mut first = Session::create(dir.path(), Path::new("C:/w"), "now", "20261129-1").unwrap();
+        first.append(&Message::text("user", "the first")).unwrap();
+        let mut second = Session::create(dir.path(), Path::new("C:/w"), "now", "20261129-2").unwrap();
+        second.append(&Message::text("user", "the second")).unwrap();
+        let counts = || list(dir.path()).iter().map(|summary| (summary.title.clone(), summary.messages)).collect::<Vec<_>>();
+        assert_eq!(counts(), [("the second".to_string(), 1), ("the first".to_string(), 1)]);
+        assert_eq!(counts(), [("the second".to_string(), 1), ("the first".to_string(), 1)], "the same, unchanged");
+        first.append(&Message::text("assistant", "an answer")).unwrap();
+        rename(&first.path, "named").unwrap();
+        assert_eq!(counts(), [("the second".to_string(), 1), ("named".to_string(), 2)]);
+        let gone = second.path.clone();
+        drop(second);
+        std::fs::remove_file(gone).unwrap();
+        assert_eq!(counts(), [("named".to_string(), 2)]);
     }
 
     #[test]
