@@ -1934,29 +1934,50 @@ impl Hub {
     }
 
     /// The desktop client's current view. Keep launch arguments, headers and server error messages out of the prompt.
+    /// A server with tools has its own entry; those with none now (failed, disconnected, starting, or connected with no tools) are named together in one sentence, as
+    /// a server listed like the others, "failed to start" or "tools: 0", was a server the model went to call.
     pub(crate) fn connection_facts(&self) -> String {
         let left_out: BTreeMap<String, (usize, usize)> = {
             let slots = self.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             slots.iter().filter_map(|slot| Some((slot.name.clone(), slot.running.as_ref()?.left_out))).filter(|(_, (tools, _))| *tools > 0).collect()
         };
         let notes = self.notes();
-        let states: Vec<String> = self.states().into_iter().map(|(name, state)| {
-            let state = match state {
-                State::Up(count) => match left_out.get(&name) {
-                    Some((tools, names)) => format!("connected, tools: {count} ({tools} more are not offered: the server gives {names} of its tool names to more than one tool, and refuses a call by such a name)"),
-                    None => format!("connected, tools: {count}"),
-                },
-                State::Starting => "starting".into(),
-                State::Disconnected => "disconnected".into(),
-                State::Failed(_) => "failed to start".into(),
-            };
+        let (mut with_tools, mut without) = (Vec::new(), Vec::new());
+        for (name, state) in self.states() {
             // (the app's own words of what it did to the connection)
-            match notes.get(&name) {
-                Some(note) => format!("{name}: {state} ({note})"),
-                None => format!("{name}: {state}"),
+            let note = notes.get(&name);
+            match state {
+                State::Up(count) if count > 0 => {
+                    let state = match left_out.get(&name) {
+                        Some((tools, names)) => format!("connected, tools: {count} ({tools} more are not offered: the server gives {names} of its tool names to more than one tool, and refuses a call by such a name)"),
+                        None => format!("connected, tools: {count}"),
+                    };
+                    with_tools.push(match note {
+                        Some(note) => format!("{name}: {state} ({note})"),
+                        None => format!("{name}: {state}"),
+                    });
+                }
+                state => {
+                    let why = match state {
+                        State::Up(_) => "connected, no tools",
+                        State::Starting => "starting",
+                        State::Disconnected => "disconnected",
+                        State::Failed(_) => "failed to start",
+                    };
+                    without.push(match note {
+                        Some(note) => format!("{name} ({why}; {note})"),
+                        None => format!("{name} ({why})"),
+                    });
+                }
             }
-        }).collect();
-        let mut status = states.join("; ");
+        }
+        let mut status = with_tools.join("; ");
+        if !without.is_empty() {
+            if !status.is_empty() {
+                status.push_str(". ");
+            }
+            status.push_str(&format!("No tools now from {}", without.join(", ")));
+        }
         if self.unreadable().is_some() {
             if !status.is_empty() {
                 status.push_str(". ");
@@ -2939,8 +2960,25 @@ enabled = false
         assert_eq!(hub.schemas().len(), 1);
         drop(peer);
         waited("the idle connection to close", || hub.status() == ["srv: disconnected"]);
-        assert!(hub.connection_facts().contains("srv: disconnected"));
+        assert!(hub.connection_facts().contains("No tools now from srv (disconnected)"), "{}", hub.connection_facts());
         assert!(hub.schemas().is_empty());
+    }
+
+    /// A server with tools has its own entry in what the model is told; those with none now are named together in one sentence, each with why.
+    #[test]
+    fn the_servers_with_no_tools_now_are_named_together() {
+        let hub = Hub::default();
+        // (connections kept open while the facts are read: their peers are held)
+        let (files_peer, files_heard) = channel();
+        let (unity_peer, unity_heard) = channel();
+        hub.add_running("files", &[tool("t")], Box::new(std::io::sink()), BufReader::new(Heard { from: files_heard, pending: Vec::new() }), false);
+        hub.add_running("unity", &[], Box::new(std::io::sink()), BufReader::new(Heard { from: unity_heard, pending: Vec::new() }), false);
+        hub.slots.lock().unwrap().push(Slot { name: "node_repl".into(), part: "node_repl".into(), failed: Some("exit code 1".into()), ..Slot::default() });
+        hub.slots.lock().unwrap().push(Slot { name: "later".into(), part: "later".into(), ..Slot::default() });
+        let facts = hub.connection_facts();
+        assert!(facts.contains("files: connected, tools: 1. No tools now from unity (connected, no tools), node_repl (failed to start), later (starting). "), "{facts}");
+        assert!(!facts.contains("exit code"), "a server's own error stays out of the prompt: {facts}");
+        drop((files_peer, unity_peer));
     }
 
     /// A server that says in a call that its tools changed is asked for them as the call ends: the new one is offered, and one it no longer lists is said to be gone.
