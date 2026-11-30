@@ -10213,10 +10213,9 @@ impl App {
                     DeleteObject(brush);
                     let words = line.text();
                     if !words.is_empty() {
-                        let mut across = SIZE { cx: 0, cy: 0 };
-                        let units: Vec<u16> = words.encode_utf16().collect();
-                        GetTextExtentPoint32W(device, units.as_ptr(), units.len() as i32, &mut across);
-                        let place = rect(text_x - pad, y, (across.cx + 2 * pad).min(width - text_x), row);
+                        // (as wide as `draw_text` draws it)
+                        let across = text_width(self.fonts.code, &words);
+                        let place = rect(text_x - pad, y, (across + 2 * pad).min(width - text_x), row);
                         let brush = CreateSolidBrush(theme::background());
                         FillRect(device, &place, brush);
                         DeleteObject(brush);
@@ -10236,24 +10235,27 @@ impl App {
                         _ => ("", theme::faint()),
                     };
                     draw_text(device, mark, RECT { left: mark_x, right: text_x, top: y, bottom: y + row }, self.fonts.code, mark_color, DT_SINGLELINE | DT_VCENTER);
-                    // What is pushed aside sideways stays behind the numbers.
-                    let clip = CreateRectRgn(text_x, y.max(0), width, (y + row).min(client.bottom));
-                    SelectClipRgn(device, clip);
-                    let mut x = text_x - self.diff_across;
-                    for (text, kind) in &line.runs {
-                        if x > width {
-                            break;
+                    // The line as one layout, from where it is moved sideways to; what is pushed aside stays behind the numbers.
+                    let words = RECT { left: text_x, right: width, top: y, bottom: y + row };
+                    let coloured: Vec<(&str, u32)> = line.runs.iter().map(|(text, kind)| (text.as_str(), colour(*kind))).collect();
+                    if !crate::render::runs(device, words, self.diff_across, &coloured, self.fonts.code) {
+                        // (with GDI, run by run, each as wide as GDI draws it: a run of Japanese in the face that has it)
+                        let clip = CreateRectRgn(text_x, y.max(0), width, (y + row).min(client.bottom));
+                        SelectClipRgn(device, clip);
+                        let mut x = text_x - self.diff_across;
+                        for (text, kind) in &line.runs {
+                            if x > width {
+                                break;
+                            }
+                            let across = width_on(device, self.fonts.code, text);
+                            if x + across >= text_x {
+                                draw_text(device, text, RECT { left: x, right: x + across + s(ds::space::XS), top: y, bottom: y + row }, self.fonts.code, colour(*kind), DT_SINGLELINE | DT_VCENTER);
+                            }
+                            x += across;
                         }
-                        let units: Vec<u16> = text.encode_utf16().collect();
-                        let mut across = SIZE { cx: 0, cy: 0 };
-                        GetTextExtentPoint32W(device, units.as_ptr(), units.len() as i32, &mut across);
-                        if x + across.cx >= text_x {
-                            draw_text(device, text, RECT { left: x, right: x + across.cx + s(ds::space::XS), top: y, bottom: y + row }, self.fonts.code, colour(*kind), DT_SINGLELINE | DT_VCENTER);
-                        }
-                        x += across.cx;
+                        SelectClipRgn(device, std::ptr::null_mut());
+                        DeleteObject(clip);
                     }
-                    SelectClipRgn(device, std::ptr::null_mut());
-                    DeleteObject(clip);
                 }
             }
             y += row;

@@ -318,6 +318,44 @@ pub unsafe fn text(device: HDC, text: &str, area: RECT, font: HFONT, color: u32,
     .is_some()
 }
 
+/// One line in runs of their own colours, laid out as one: each run starts where DirectWrite ends the one before it. Runs measured each with GDI
+/// and drawn each with DirectWrite did not meet, and a run of Japanese in a Latin face, which GDI measured in that face and DirectWrite draws in
+/// the Japanese one, was cut at half its width. `across`: how far the line is moved left of `area`'s left edge; what falls outside `area` is
+/// not drawn. False: not drawn.
+pub unsafe fn runs(device: HDC, area: RECT, across: i32, runs: &[(&str, u32)], font: HFONT) -> bool {
+    let text: String = runs.iter().map(|(text, _)| *text).collect();
+    if text.is_empty() {
+        return true;
+    }
+    with_engine(|engine| {
+        // (as wide as a line can be, so that what is moved into view from the right is in the layout)
+        let laid = layout(engine, &text, font, 1.0e6, (area.bottom - area.top) as f32, DT_SINGLELINE | DT_VCENTER)?;
+        engine.draw(device, area, |target, _| {
+            let mut brushes: Vec<(u32, ID2D1SolidColorBrush)> = Vec::new();
+            let mut start = 0;
+            for (text, color) in runs {
+                let length = text.encode_utf16().count() as u32;
+                let brush = match brushes.iter().find(|(made, _)| made == color) {
+                    Some((_, brush)) => brush.clone(),
+                    None => {
+                        let brush = target.CreateSolidColorBrush(&self::color(*color), None)?;
+                        brushes.push((*color, brush.clone()));
+                        brush
+                    }
+                };
+                if length > 0 {
+                    laid.SetDrawingEffect(&brush, DWRITE_TEXT_RANGE { startPosition: start, length })?;
+                }
+                start += length;
+            }
+            let Some((_, first)) = brushes.first() else { return Ok(()) };
+            target.DrawTextLayout(Vector2 { X: -(across as f32), Y: 0.0 }, &laid, first, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            Ok(())
+        })
+    })
+    .is_some()
+}
+
 /// How wide `text` is on one line, and how tall wrapped to `width` (None: on one line). None where DirectWrite is not there.
 pub unsafe fn measure(font: HFONT, text: &str, width: Option<i32>) -> Option<(i32, i32)> {
     with_engine(|engine| {
@@ -808,6 +846,55 @@ mod tests {
             })
             .join()
             .unwrap();
+        }
+    }
+
+    /// A line of runs in a Latin face is drawn to its end where most of it is Japanese, each run in its own colour, and moved sideways within its area. (A
+    /// diff's rows were measured run by run with GDI in the Latin face and cut where that measure ended: a heading of a Markdown file at about half of it.)
+    #[test]
+    fn a_line_of_runs_is_drawn_to_its_end_in_its_colours() {
+        use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS};
+        let (width, height) = (900, 24);
+        // SAFETY: a font and a bitmap of this thread's own, read once its drawing is done.
+        unsafe {
+            let face = crate::paint::wide("Consolas");
+            let font = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, face.as_ptr());
+            let draw = |left: i32, across: i32, runs: &[(&str, u32)]| {
+                let device = CreateCompatibleDC(std::ptr::null_mut());
+                let mut info: BITMAPINFO = std::mem::zeroed();
+                info.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+                let mut bits = std::ptr::null_mut();
+                let bitmap = CreateDIBSection(device, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+                let previous = SelectObject(device, bitmap);
+                assert!(super::runs(device, RECT { left, top: 0, right: width, bottom: height }, across, runs, font));
+                let pixels = std::slice::from_raw_parts(bits as *const u32, (width * height) as usize).to_vec();
+                SelectObject(device, previous);
+                DeleteObject(bitmap);
+                DeleteDC(device);
+                pixels
+            };
+            // (as 0xRRGGBB, from GDI's 0xBBGGRR)
+            let channel = |pixel: u32, shift: u32| (pixel >> shift) & 0xFF;
+            let inked = |pixels: &[u32], x: i32| (0..height).any(|y| (0..3).any(|at| channel(pixels[(y * width + x) as usize], 8 * at) > 64));
+            let last_ink = |pixels: &[u32]| (0..width).rev().find(|&x| inked(pixels, x)).unwrap_or(0);
+            let heading = [("# ", 0x00_FF_FF_FF), ("Dogmind レビューまとめ", 0x00_FF_FF_FF), ("（2026-11-30 セッション", 0x00_FF_FF_FF)];
+            let whole: String = heading.iter().map(|(text, _)| *text).collect();
+            let (wide, _) = measure(font, &whole, None).expect("DirectWrite");
+            let drawn = draw(0, 0, &heading);
+            assert!(last_ink(&drawn) >= wide * 9 / 10 && last_ink(&drawn) <= wide + 2, "ink to {} of a line {wide} wide", last_ink(&drawn));
+            // Moved sideways: the same, that much to the left, and nothing left of its area.
+            let moved = draw(50, 100, &heading);
+            assert!((last_ink(&moved) - (last_ink(&drawn) + 50 - 100)).abs() <= 1, "{} then {}", last_ink(&drawn), last_ink(&moved));
+            assert!((0..50).all(|x| !inked(&moved, x)));
+            // Each run in its colour: red, then blue.
+            let (red, blue) = (0x00_00_00_FF, 0x00_FF_00_00);
+            let (first, _) = measure(font, "Dogmind ", None).expect("DirectWrite");
+            let coloured = draw(0, 0, &[("Dogmind ", red), ("レビューまとめ", blue)]);
+            let sum = |from: i32, to: i32, shift: u32| (from..to).flat_map(|x| (0..height).map(move |y| (x, y))).map(|(x, y)| channel(coloured[(y * width + x) as usize], shift)).sum::<u32>();
+            let end = last_ink(&coloured) + 1;
+            assert!(sum(0, first, 16) > 3 * sum(0, first, 0), "the first run is red");
+            assert!(sum(first, end, 0) > 3 * sum(first, end, 16), "the second run is blue");
+            DeleteObject(font);
         }
     }
 
