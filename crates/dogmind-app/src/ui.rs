@@ -17302,6 +17302,18 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             0
         }
+        // A file among the Overview's changes: the menu a row of the Files view has.
+        WM_RBUTTONUP if app.panel == Panel::Chat => {
+            let (x, y) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
+            let within = |area: &RECT| x >= area.left && x < area.right && y >= area.top && y < area.bottom;
+            match app.right_hits.iter().find(|(area, _)| within(area)).map(|(_, at)| *at) {
+                Some(at) => {
+                    app.change_menu(at, (x, y));
+                    0
+                }
+                None => DefWindowProcW(window, message, wparam, lparam),
+            }
+        }
         WM_TIMER if wparam == TIMER_SEARCH => {
             app.search_now();
             0
