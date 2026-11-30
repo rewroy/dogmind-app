@@ -759,10 +759,12 @@ pub fn suggestion_phrase(text: &str) -> Option<String> {
     english.find(typed).filter(|_| typed.ends_with(['?', '？']) && !english_asks.is_match(typed)).map(|found| found.as_str().to_string())
 }
 
-/// The turn's note while what the person wrote is a suggestion put as a question (`suggestion_phrase`): what to answer, and the folder open for experiments.
+/// The turn's note while what the person wrote is a suggestion put as a question (`suggestion_phrase`): what to answer, and the folder open for experiments. It is read
+/// from the wording alone, so the model is told so, and how to answer a message that is plainly a question instead: a note that is wrong is a false premise, and the
+/// answer to a question became a plan (2026-11-30).
 pub fn suggestion_note(scratch: &std::path::Path) -> String {
     format!("## A Suggestion
-The user's message is a suggestion put as a question, not a request: answer it with your view, the plan, and what it would change (which files, what the user would see). Nothing is changed in this turn: create_file and apply_patch are refused in the workspace. If they ask for it next, do it then. For an experiment use the scratch folder `{}`.", scratch.display())
+The user's message is a suggestion put as a question, not a request: answer it with your view, the plan, and what it would change (which files, what the user would see). Nothing is changed in this turn: create_file and apply_patch are refused in the workspace. If they ask for it next, do it then. For an experiment use the scratch folder `{}`. This was read from the wording alone: if the message plainly asks about something rather than suggests a change (a fact, a value, how something behaves), answer that question as asked, with no plan.", scratch.display())
 }
 
 /// The turn's note while the person has asked for no changes to the files: what is closed, and the folder that is open for experiments.
