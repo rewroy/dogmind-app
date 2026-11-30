@@ -1506,34 +1506,54 @@ impl Workbench {
         Some((found.display().to_string(), said))
     }
 
-    fn apply_patch(&mut self, arguments: &Value, workspace: &Path) -> Result<String, String> {
-        // (a list written as a string of JSON is the list: a model sent its edits so twice in one conversation, and each was refused and sent again)
-        let supplied = arguments.get("edits").ok_or("edits is required: a list of {path, old_string, new_string}")?;
+    /// An apply_patch's arguments as they are to be weighed, shown, kept for a rewind and run: the agent takes every apply_patch through this before its gate
+    /// (run_gated_call, and a cut write it would keep). Edits written as a string of JSON are the list (a model sent its edits so twice in one conversation, and each
+    /// was refused and sent again), and an edit with no path has the one file read in this session that has its old_string, its path written in (path_by_reads),
+    /// with the line the result is to carry for each edit so placed. Placed only at the run, such an edit was weighed as writing nothing, and a git hook, git's
+    /// config or a file outside the workspace that had been read was written with no card and no copy kept for a rewind. An error where the string is no JSON.
+    pub(crate) fn normalized_patch(&self, arguments: &Value, workspace: &Path) -> Result<(Value, Vec<String>), String> {
+        let mut normalized = arguments.clone();
         let decoded;
-        let value = if let Some(text) = supplied.as_str() {
-            decoded = serde_json::from_str::<Value>(text).map_err(|error| format!("edits contains invalid JSON: {error}. Send edits as an array of {{path, old_string, new_string}}."))?;
-            &decoded
-        } else {
-            supplied
+        let edits = match arguments.get("edits") {
+            Some(Value::String(text)) => {
+                decoded = serde_json::from_str::<Value>(text).map_err(|error| format!("edits contains invalid JSON: {error}. Send edits as an array of {{path, old_string, new_string}}."))?;
+                &decoded
+            }
+            Some(edits) => edits,
+            // (none: the run says it is required)
+            None => return Ok((normalized, Vec::new())),
         };
-        let edits = value.as_array().ok_or("edits must be an array of {path, old_string, new_string}")?;
-        if edits.is_empty() {
-            return Err("edits is empty: provide at least one edit".into());
-        }
+        // (no list: the run says what it must be)
+        let Some(list) = edits.as_array() else {
+            normalized["edits"] = edits.clone();
+            return Ok((normalized, Vec::new()));
+        };
         let expected: Vec<&str> = arguments.get("expected_files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-        // (an edit with no path, where one file read in this session has its old_string, is that file's, and the result says so)
-        let mut found_paths = Vec::new();
-        let placed: Vec<Value> = edits.iter().enumerate().map(|(number, edit)| match self.path_by_reads(edit, workspace, &expected) {
+        let mut notes = Vec::new();
+        let placed: Vec<Value> = list.iter().enumerate().map(|(number, edit)| match self.path_by_reads(edit, workspace, &expected) {
             Some((path, given)) => {
-                found_paths.push(format!("edit {} had no path: it was applied to {given}, the one file read in this session that has its old_string", number + 1));
+                notes.push(format!("edit {} had no path: it was applied to {given}, the one file read in this session that has its old_string", number + 1));
                 let mut placed = edit.clone();
                 placed["path"] = json!(path);
                 placed
             }
             None => edit.clone(),
         }).collect();
+        normalized["edits"] = Value::Array(placed);
+        Ok((normalized, notes))
+    }
+
+    /// (its arguments as normalized_patch leaves them: a list, each edit with its path or the one expected file's; an edit with no path is refused for it here, and
+    /// a list written as a string is no list, so that nothing reaches a file the gate was not shown)
+    fn apply_patch(&mut self, arguments: &Value, workspace: &Path) -> Result<String, String> {
+        let edits = arguments.get("edits").ok_or("edits is required: a list of {path, old_string, new_string}")?
+            .as_array().ok_or("edits must be an array of {path, old_string, new_string}")?;
+        if edits.is_empty() {
+            return Err("edits is empty: provide at least one edit".into());
+        }
+        let expected: Vec<&str> = arguments.get("expected_files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
         // (a span given by its lines is its own text from here on, each by the file as it is before any edit lands, as the lines were numbered then)
-        let by_lines: Vec<Value> = placed.iter().enumerate().map(|(number, edit)| self.edit_by_lines(number, edit, workspace, &expected)).collect::<Result<_, _>>()?;
+        let by_lines: Vec<Value> = edits.iter().enumerate().map(|(number, edit)| self.edit_by_lines(number, edit, workspace, &expected)).collect::<Result<_, _>>()?;
         let edits = &by_lines;
         let mut files: Vec<PatchFile> = Vec::new();
         for (number, edit) in edits.iter().enumerate() {
@@ -1650,9 +1670,6 @@ impl Workbench {
             self.saw(path.clone(), sha16(&bytes));
         }
         let mut said = spill("edits", &report, limits().output);
-        for found in &found_paths {
-            said.push_str(&format!("{found}\n"));
-        }
         if self.in_japanese {
             for edit in edits {
                 said.push_str(&not_japanese_note(edit.get("new_string").and_then(Value::as_str).unwrap_or("")));
@@ -5263,15 +5280,24 @@ mod tests {
         std::fs::write(dir.path().join("b.js"), "let b = 2;\nlet shared = 0;\n").unwrap();
         std::fs::write(dir.path().join("c.js"), "let c = 3;\n").unwrap();
         let patch = |old: &str| json!({"edits": [{"old_string": old, "new_string": "let z = 9;"}]});
-        assert!(bench.run("apply_patch", &patch("let a = 1;"), dir.path(), &cancel).unwrap_err().contains("path is required"), "no file read yet");
+        // (as the agent runs it: normalized, then run)
+        let normalized_run = |bench: &mut Workbench, arguments: &Value| -> Result<(String, Vec<String>), String> {
+            let (normalized, notes) = bench.normalized_patch(arguments, dir.path())?;
+            bench.run("apply_patch", &normalized, dir.path(), &cancel).map(|said| (said, notes))
+        };
+        assert!(normalized_run(&mut bench, &patch("let a = 1;")).unwrap_err().contains("path is required"), "no file read yet");
         for name in ["a.js", "b.js"] {
             bench.run("read_file", &json!({"path": name}), dir.path(), &cancel).unwrap();
         }
-        let said = bench.run("apply_patch", &patch("let a = 1;"), dir.path(), &cancel).unwrap();
-        assert!(said.contains("edit 1 had no path: it was applied to a.js, the one file read in this session that has its old_string"), "{said}");
+        // (the run alone places nothing: an edit reaches no file the gate was not shown)
+        assert!(bench.run("apply_patch", &patch("let a = 1;"), dir.path(), &cancel).unwrap_err().contains("path is required"), "not normalized");
+        let (normalized, _) = bench.normalized_patch(&patch("let a = 1;"), dir.path()).unwrap();
+        assert!(normalized["edits"][0]["path"].as_str().is_some_and(|path| path.ends_with("a.js")), "{normalized}");
+        let (_, notes) = normalized_run(&mut bench, &patch("let a = 1;")).unwrap();
+        assert_eq!(notes, ["edit 1 had no path: it was applied to a.js, the one file read in this session that has its old_string"]);
         assert_eq!(std::fs::read_to_string(dir.path().join("a.js")).unwrap(), "let z = 9;\nlet shared = 0;\n");
-        assert!(bench.run("apply_patch", &patch("let shared = 0;"), dir.path(), &cancel).unwrap_err().contains("path is required"), "two read files have it");
-        assert!(bench.run("apply_patch", &patch("let c = 3;"), dir.path(), &cancel).unwrap_err().contains("path is required"), "the one that has it was not read");
+        assert!(normalized_run(&mut bench, &patch("let shared = 0;")).unwrap_err().contains("path is required"), "two read files have it");
+        assert!(normalized_run(&mut bench, &patch("let c = 3;")).unwrap_err().contains("path is required"), "the one that has it was not read");
         assert_eq!(std::fs::read_to_string(dir.path().join("c.js")).unwrap(), "let c = 3;\n");
     }
 
@@ -5561,7 +5587,11 @@ mod tests {
         let (dir, mut bench, cancel) = bench();
         std::fs::write(dir.path().join("page.html"), "<p>one</p>\n<p>two</p>\n").unwrap();
         let listed = serde_json::to_string(&json!([{"path": "page.html", "old_string": "<p>two</p>", "new_string": "<p>2</p>"}])).unwrap();
-        bench.run("apply_patch", &json!({"edits": listed}), dir.path(), &cancel).unwrap();
+        // (the run alone takes no string: the agent decodes it before its gate)
+        assert!(bench.run("apply_patch", &json!({"edits": listed}), dir.path(), &cancel).unwrap_err().contains("edits must be an array"));
+        let (normalized, _) = bench.normalized_patch(&json!({"edits": listed}), dir.path()).unwrap();
+        assert!(normalized["edits"].is_array());
+        bench.run("apply_patch", &normalized, dir.path(), &cancel).unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("page.html")).unwrap(), "<p>one</p>\n<p>2</p>\n");
     }
 
@@ -5576,7 +5606,7 @@ mod tests {
             (json!({"edits": "{}"}), "edits must be an array"),
             (json!({"edits": "[{\"new_string\" string=\"true\""}), "expected `:` at line 1 column 16"),
         ] {
-            let error = bench.run("apply_patch", &arguments, dir.path(), &cancel).unwrap_err();
+            let error = bench.normalized_patch(&arguments, dir.path()).and_then(|(normalized, _)| bench.run("apply_patch", &normalized, dir.path(), &cancel)).unwrap_err();
             assert!(error.contains(reason), "{error}");
         }
     }

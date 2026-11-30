@@ -407,13 +407,15 @@ pub enum AlwaysScope {
 /// What a card says in place of "always", where a line's parts cannot each be allowed (see [`LineParts`]).
 pub const NO_ALWAYS: &str = "Always cannot be used for this line.";
 
-/// The paths a call of `create_file` or `apply_patch` writes.
-fn written<'a>(tool: &str, arguments: &'a Value) -> Vec<&'a str> {
-    let text = |value: &'a Value| value.as_str();
+/// The paths a call of `create_file` or `apply_patch` writes: an apply_patch's edits as a list, or as the list a string of JSON writes. (The agent decodes such a
+/// string before its gate; one that came here undecoded was weighed as writing nothing, and asked no one in AcceptEdits and Auto whatever it wrote.)
+fn written(tool: &str, arguments: &Value) -> Vec<String> {
+    let text = |value: &Value| value.as_str().map(str::to_string);
     match tool {
         "create_file" => arguments.get("path").and_then(text).into_iter().collect(),
         "apply_patch" => {
-            let edits = arguments.get("edits").and_then(Value::as_array).into_iter().flatten().filter_map(|edit| edit.get("path").and_then(text));
+            let decoded = arguments.get("edits").and_then(Value::as_str).and_then(|listed| serde_json::from_str::<Value>(listed).ok());
+            let edits = decoded.as_ref().or(arguments.get("edits")).and_then(Value::as_array).into_iter().flatten().filter_map(|edit| edit.get("path").and_then(text));
             edits.chain(arguments.get("expected_files").and_then(Value::as_array).into_iter().flatten().filter_map(text)).collect()
         }
         _ => Vec::new(),
@@ -936,7 +938,7 @@ impl Gate {
         }
         let mut folders: Vec<PathBuf> = Vec::new();
         for path in written(tool, arguments) {
-            let full = resolve(workspace, path);
+            let full = resolve(workspace, &path);
             if !within(workspace, &full) {
                 let real = real_path(&full).unwrap_or(full);
                 if let Some(folder) = real.parent().map(Path::to_path_buf).filter(|folder| !folders.contains(folder)) {
@@ -977,7 +979,8 @@ impl Gate {
             },
             "create_file" => self.write_verdict(workspace, text("path").into_iter()),
             "apply_patch" => {
-                self.write_verdict(workspace, written("apply_patch", arguments).into_iter())
+                let paths = written("apply_patch", arguments);
+                self.write_verdict(workspace, paths.iter().map(String::as_str))
             }
             "execute_command" => {
                 let stated = match text("risk_level") {
@@ -2110,6 +2113,20 @@ mod tests {
         assert!(matches!(gate.check("create_file", &json!({"path": ".gitignore", "content": ""}), root), Verdict::Ask { risk: Risk::Low, reason: None }));
         assert!(matches!(gate.check("create_file", &json!({"path": ".github\\x.yml", "content": ""}), root), Verdict::Ask { risk: Risk::Low, reason: None }));
         assert!(matches!(gate.check("create_file", &json!({"path": ".git.txt", "content": ""}), root), Verdict::Ask { risk: Risk::Low, reason: None }));
+    }
+
+    /// An apply_patch whose edits come as the string of JSON a list is written as is weighed by the files that list writes, as the list is: one into git's own
+    /// folder asks a person in every mode, where taken as writing nothing it ran in AcceptEdits and Auto with no card.
+    #[test]
+    fn edits_given_as_a_string_are_weighed_by_the_files_they_write() {
+        let gate = Gate::new();
+        let root = Path::new("C:\\work");
+        let listed = serde_json::to_string(&json!([{"path": ".git/config", "old_string": "[core]", "new_string": "[core]\n\thooksPath = x"}])).unwrap();
+        let Verdict::Ask { risk, reason } = gate.check("apply_patch", &json!({"edits": listed}), root) else { panic!("it asks") };
+        assert!(matches!(risk, Risk::High), "{risk:?}");
+        for mode in [Mode::AcceptEdits, Mode::Auto] {
+            assert!(!delegated(mode, "apply_patch", risk, reason.as_deref(), true), "{mode:?}");
+        }
     }
 
     /// A junction in the workspace to its `.git` leads into it: writing through it is writing in git's own folder, and asks as that does.
