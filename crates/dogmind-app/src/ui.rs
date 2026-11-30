@@ -16093,7 +16093,8 @@ unsafe fn with_thin_bar(app: &mut App, window: HWND, base: WNDPROC, message: u32
                 SetCapture(window);
                 return 0;
             }
-            if window == app.side && side_row_at(window, lparam).is_none() {
+            // (a press under the last row is on none: the list would select the last)
+            if (window == app.side || window == app.tree_list) && list_row_at(window, lparam).is_none() {
                 return 0;
             }
         }
@@ -16565,7 +16566,7 @@ fn mix(under: u32, over: u32, cover: f32) -> u32 {
 }
 
 /// LB_ITEMFROMPOINT returns the nearest row even in the empty space below it.
-unsafe fn side_row_at(window: HWND, position: LPARAM) -> Option<usize> {
+unsafe fn list_row_at(window: HWND, position: LPARAM) -> Option<usize> {
     let found = SendMessageW(window, LB_ITEMFROMPOINT, 0, position);
     if (found >> 16) & 0xFFFF != 0 {
         return None;
@@ -16627,8 +16628,8 @@ unsafe extern "system" fn list_subclass(window: HWND, message: u32, wparam: WPAR
             }
             let hover = if message == WM_MOUSELEAVE {
                 None
-            } else if is_side {
-                side_row_at(window, lparam)
+            } else if is_side || is_tree {
+                list_row_at(window, lparam)
             } else {
                 let found = SendMessageW(window, LB_ITEMFROMPOINT, 0, lparam);
                 ((found >> 16) & 0xFFFF == 0).then_some((found & 0xFFFF) as usize)
@@ -16650,11 +16651,10 @@ unsafe extern "system" fn list_subclass(window: HWND, message: u32, wparam: WPAR
             }
             with_thin_bar(app, window, base, message, wparam, lparam)
         }
-        // The files of the folder: a press on a row's own button, a double click, the keys and the menu.
+        // The files of the folder: a press on a row's own button, a double click, the keys and the menu; the empty space under the rows does nothing.
         WM_RBUTTONUP if is_tree => {
-            let found = SendMessageW(window, LB_ITEMFROMPOINT, 0, lparam);
-            if (found >> 16) & 0xFFFF == 0 {
-                app.files_menu((found & 0xFFFF) as usize, ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32));
+            if let Some(index) = list_row_at(window, lparam) {
+                app.files_menu(index, ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32));
             }
             0
         }
@@ -16662,32 +16662,35 @@ unsafe extern "system" fn list_subclass(window: HWND, message: u32, wparam: WPAR
             app.files_menu_from_key();
             0
         }
+        WM_LBUTTONDBLCLK if is_tree && list_row_at(window, lparam).is_none() => 0,
         WM_LBUTTONUP if is_tree && app.bar_grab.is_none() => {
+            let index = list_row_at(window, lparam);
+            if index.is_none() && GetCapture() != window {
+                return 0;
+            }
             let result = CallWindowProcW(base, window, message, wparam, lparam);
-            let found = SendMessageW(window, LB_ITEMFROMPOINT, 0, lparam);
-            if (found >> 16) & 0xFFFF == 0 {
-                app.files_row_clicked((found & 0xFFFF) as usize, (lparam & 0xFFFF) as i16 as i32);
+            if let Some(index) = index {
+                app.files_row_clicked(index, (lparam & 0xFFFF) as i16 as i32);
             }
             result
         }
         WM_LBUTTONDBLCLK if is_tree => {
             let result = CallWindowProcW(base, window, message, wparam, lparam);
-            let found = SendMessageW(window, LB_ITEMFROMPOINT, 0, lparam);
-            if (found >> 16) & 0xFFFF == 0 {
-                app.files_row_double_clicked((found & 0xFFFF) as usize);
+            if let Some(index) = list_row_at(window, lparam) {
+                app.files_row_double_clicked(index);
             }
             result
         }
         WM_KEYDOWN if is_tree && app.files_key(wparam as u16) => 0,
         WM_RBUTTONUP if is_side => {
-            if let Some(index) = side_row_at(window, lparam) {
+            if let Some(index) = list_row_at(window, lparam) {
                 app.on_side_menu(index);
             }
             0
         }
-        WM_LBUTTONDBLCLK if is_side && side_row_at(window, lparam).is_none() => 0,
+        WM_LBUTTONDBLCLK if is_side && list_row_at(window, lparam).is_none() => 0,
         WM_LBUTTONUP if is_side && app.bar_grab.is_none() => {
-            let index = side_row_at(window, lparam);
+            let index = list_row_at(window, lparam);
             if index.is_none() && GetCapture() != window {
                 return 0;
             }
@@ -19772,6 +19775,43 @@ mod tests {
         assert_eq!(update_button_kind_of(&fetching(3), false), ButtonKind::Link);
         // (the buttons of an update that is not being fetched are as they were: none when there is none)
         assert_eq!(update_button_words_of(&ReleaseUpdate::None, false, false, false), None);
+    }
+
+    /// A press in the empty space under a list's last row is on no row. A list whose rows say their own heights, as the Files view's do, answers
+    /// LB_ITEMFROMPOINT there with its last row, as inside the list, and the Files view opened that row for a press under the rows. A press on a row is on
+    /// that row.
+    #[test]
+    fn a_press_under_the_last_row_of_a_list_is_on_no_row() {
+        const ROW: i32 = 26;
+        unsafe extern "system" fn rows_of_their_height(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if message == WM_MEASUREITEM {
+                (*(lparam as *mut MEASUREITEMSTRUCT)).itemHeight = ROW as u32;
+                return 1;
+            }
+            DefWindowProcW(window, message, wparam, lparam)
+        }
+        // SAFETY: a hidden window and list of this test's own, on this thread.
+        unsafe {
+            let (name, instance) = (wide("DogTestListParent"), GetModuleHandleW(std::ptr::null()));
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(rows_of_their_height), hInstance: instance, lpszClassName: name.as_ptr(), ..std::mem::zeroed() });
+            let parent = CreateWindowExW(0, name.as_ptr(), std::ptr::null(), WS_OVERLAPPED, 0, 0, 300, 400, std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null());
+            let class = wide("LISTBOX");
+            let style = WS_CHILD | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS) as u32;
+            let list = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), style, 0, 0, 200, 300, parent, 1 as _, instance, std::ptr::null());
+            assert!(!parent.is_null() && !list.is_null());
+            for name in ["alpha.md", "beta.md", "delta.md", "gamma.md"] {
+                let name = wide(name);
+                SendMessageW(list, LB_ADDSTRING, 0, name.as_ptr() as LPARAM);
+            }
+            assert_eq!(SendMessageW(list, LB_GETITEMHEIGHT, 0, 0) as i32, ROW);
+            let at = |x: i32, y: i32| ((y as isize) << 16) | (x as isize & 0xFFFF);
+            let under = at(20, 6 * ROW);
+            let found = SendMessageW(list, LB_ITEMFROMPOINT, 0, under);
+            assert_eq!((found & 0xFFFF, (found >> 16) & 0xFFFF), (3, 0), "the list's own answer: its last row, and inside the list");
+            assert_eq!(list_row_at(list, under), None);
+            assert_eq!(list_row_at(list, at(20, ROW + ROW / 2)), Some(1));
+            DestroyWindow(parent);
+        }
     }
 
     #[test]
