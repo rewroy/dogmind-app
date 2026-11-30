@@ -121,7 +121,7 @@ function WaitIdle($a, [int]$Seconds = 60) { $t = Get-Date; $busy = $false; while
 function New-Data([string]$Name, [string]$Display = 'ja', [string]$Theme = 'dark', [switch]$Fresh, [hashtable]$Extra = @{}, [int]$Port = 18490) {
   $data = "$S\data\$Name"; Remove-Item $data -Recurse -Force -EA SilentlyContinue; $work = "$S\work\$Name"; Remove-Item $work -Recurse -Force -EA SilentlyContinue; New-Item -ItemType Directory -Force $data, $work | Out-Null
   if (-not $Fresh) {
-    $settings = @{ providers = @(@{ name = 'Homelab'; kind = 'server'; base_url = "http://127.0.0.1:$Port/v1" }); active = 'Homelab'; workspace = $work; workspaces = @($work); set_up = $true; show_thinking = $false; language = 'auto'; display_language = $Display; theme = $Theme; tray_told = $true; web_tools = $false; mode = 'auto' }
+    $settings = @{ providers = @(@{ name = 'Server'; kind = 'server'; base_url = "http://127.0.0.1:$Port/v1" }); active = 'Server'; workspace = $work; workspaces = @($work); set_up = $true; show_thinking = $false; language = 'auto'; display_language = $Display; theme = $Theme; tray_told = $true; web_tools = $false; mode = 'auto' }
     foreach ($k in $Extra.GetEnumerator()) { $settings[$k.Key] = $k.Value }
     $settings | ConvertTo-Json -Depth 6 | Set-Content "$data\settings.json" -Encoding utf8
   }

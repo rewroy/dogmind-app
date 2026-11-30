@@ -342,6 +342,10 @@ impl Anthropic {
 }
 
 impl Provider for Anthropic {
+    fn wide_tools(&self) -> bool {
+        true
+    }
+
     /// The Messages API streams a tool call's input as it is written.
     fn shows_calls_as_written(&self) -> bool {
         true

@@ -160,7 +160,7 @@ impl ProviderConfig {
             return Some(t(ADDRESS_HOLDS_A_KEY).into());
         }
         if self.kind == Kind::Server && dogmind_agent::http::Url::parse(self.base_url.trim()).is_err() {
-            return Some(t("An address looks like http://192.168.0.100:8080/v1").into());
+            return Some(t("An address looks like http://192.168.1.20:8080/v1").into());
         }
         if self.kind == Kind::Anthropic && !self.base_url.trim().is_empty() && dogmind_agent::http::Url::parse(self.base_url.trim()).is_err() {
             return Some(t("An address looks like https://api.anthropic.com/v1, or leave it empty.").into());
@@ -236,6 +236,8 @@ pub const WORKSPACES_KEPT: usize = 30;
 pub struct Settings {
     pub providers: Vec<ProviderConfig>,
     pub active: String,
+    /// The connection the explore tool's helper reads with, by its name ([`Settings::helper_provider`]). Empty: the conversation's own model.
+    pub helper: String,
     pub workspace: Option<PathBuf>,
     /// Folders a session was started in, the latest first.
     pub workspaces: Vec<PathBuf>,
@@ -351,6 +353,7 @@ impl Default for Settings {
                 ProviderConfig { name: "Claude".into(), kind: Kind::Anthropic, base_url: String::new(), model: String::new(), api_key: "env:ANTHROPIC_API_KEY".into() },
             ],
             active: "This PC".into(),
+            helper: String::new(),
             workspace: None,
             workspaces: Vec::new(),
             mode: "default".into(),
@@ -557,6 +560,19 @@ impl Settings {
     pub fn active_provider(&self) -> Option<&ProviderConfig> {
         self.providers.iter().find(|provider| provider.name == self.active).or_else(|| self.providers.first())
     }
+
+    /// The connection explore's helper reads with, where it is another than the one in use and is there: None is the conversation's own model.
+    /// The PC's own engine is never one, as it is the conversation's or would be started beside it.
+    pub fn helper_provider(&self) -> Option<&ProviderConfig> {
+        let active = self.active_provider().map(|provider| provider.name.as_str());
+        self.providers.iter().find(|provider| !self.helper.is_empty() && provider.name == self.helper && Some(provider.name.as_str()) != active && provider.kind != Kind::Embedded)
+    }
+
+    /// The connections a helper may read with, by their names: any but the one in use and the PC's own engine.
+    pub fn helper_choices(&self) -> Vec<String> {
+        let active = self.active_provider().map(|provider| provider.name.clone());
+        self.providers.iter().filter(|provider| provider.kind != Kind::Embedded && Some(&provider.name) != active.as_ref()).map(|provider| provider.name.clone()).collect()
+    }
 }
 
 /// What came of moving the keys an older version left in the file.
@@ -676,6 +692,26 @@ pub fn what_remove_leaves(data: &Path, keep: Option<&Path>) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// A helper's own connection is one that is there, other than the one in use, and not the PC's engine; any other choice is the conversation's model.
+    #[test]
+    fn the_helpers_own_connection_is_another_one_that_is_there() {
+        let mut settings = Settings::default();
+        assert_eq!((settings.active.as_str(), settings.helper_provider()), ("This PC", None), "none is chosen at first");
+        assert_eq!(settings.helper_choices(), ["Codex", "Claude"], "the PC's engine is not offered");
+        settings.helper = "Claude".into();
+        assert_eq!(settings.helper_provider().map(|provider| provider.kind), Some(Kind::Anthropic));
+        settings.active = "Claude".into();
+        assert_eq!(settings.helper_provider(), None, "the one in use is the conversation's own");
+        assert_eq!(settings.helper_choices(), ["Codex"]);
+        settings.active = "This PC".into();
+        settings.helper = "This PC".into();
+        assert_eq!(settings.helper_provider(), None, "the PC's engine is the conversation's");
+        settings.helper = "Gone".into();
+        assert_eq!(settings.helper_provider(), None, "one taken away is none");
+        let read: Settings = serde_json::from_str(r#"{"active": "This PC"}"#).unwrap();
+        assert_eq!(read.helper, "", "settings written before it have none");
+    }
+
     /// A folder chosen that is a junction opens as the folder it leads to; one that is not, as it is.
     #[test]
     fn a_folder_chosen_that_is_a_junction_opens_as_where_it_leads() {
@@ -873,8 +909,8 @@ mod tests {
         let path = dir.path().join("sub/settings.json");
         assert_eq!(Settings::load(&path), Settings::fresh());
         let mut settings = Settings::default();
-        settings.providers.push(ProviderConfig { name: "homelab".into(), kind: Kind::Server, base_url: "http://192.168.0.100:8080/v1".into(), model: String::new(), api_key: "env:KEY".into() });
-        settings.active = "homelab".into();
+        settings.providers.push(ProviderConfig { name: "server".into(), kind: Kind::Server, base_url: "http://192.168.1.20:8080/v1".into(), model: String::new(), api_key: "env:KEY".into() });
+        settings.active = "server".into();
         settings.vram = Some(5.0);
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), settings);
@@ -1020,22 +1056,22 @@ mod tests {
         let dir = crate::in_container::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let mut settings = Settings::default();
-        settings.providers.push(server("Homelab", "http://host/v1"));
+        settings.providers.push(server("Server", "http://host/v1"));
         settings.providers.last_mut().unwrap().api_key = KEY.into();
         settings.search_key = OTHER.into();
         let done = settings.move_keys_to(&Refusing);
         assert!(!done.moved && done.to_save());
-        assert_eq!(done.not_kept.iter().map(|(owner, _)| owner.as_str()).collect::<Vec<_>>(), ["Homelab", "the web search"], "{done:?}");
+        assert_eq!(done.not_kept.iter().map(|(owner, _)| owner.as_str()).collect::<Vec<_>>(), ["Server", "the web search"], "{done:?}");
         let words = done.words();
         assert_eq!(words.len(), 2);
-        assert!(words[0].contains("Homelab") && words[0].contains("access denied") && words[0].contains("Paste it again"), "{words:?}");
+        assert!(words[0].contains("Server") && words[0].contains("access denied") && words[0].contains("Paste it again"), "{words:?}");
         assert!(words.iter().all(|said| !said.contains(KEY) && !said.contains(OTHER)), "the key is not in what is said");
         settings.save(&path).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(!written.contains(KEY) && !written.contains(OTHER), "{written}");
         // (and one the store takes goes, with the others still said)
         let mut settings = Settings::default();
-        settings.providers.push(server("Homelab", "http://host/v1"));
+        settings.providers.push(server("Server", "http://host/v1"));
         settings.providers.last_mut().unwrap().api_key = KEY.into();
         let store = keys::MemoryKeys::default();
         let done = settings.move_keys_to(&store);
@@ -1057,12 +1093,12 @@ mod tests {
             "https://host.example/v1?v=2&token=abc", "https://host.example/v1?access_token=abc#x", "https://host.example/v1?auth=abc", "https://host.example/v1?x=sk-0123456789abcdefghij",
             "https://host.example/v1?a=1&b=abcdefghijklmnopqrstuvwxyz0123456",
         ] {
-            let problem = server("Homelab", address).problem();
+            let problem = server("Server", address).problem();
             assert!(problem.is_some_and(|words| words.contains("API key field")), "{address}");
             assert!(address_holds_a_key(address), "{address}");
         }
-        for address in ["http://192.168.0.100:8080/v1", "https://host.example/v1?v=2", "https://host.example/v1?api-version=2024-02-01", "https://host.example:8443/v1/", "https://host.example/v1?key=", "http://localhost:8080/v1#key=none"] {
-            assert!(server("Homelab", address).problem().is_none(), "{address}");
+        for address in ["http://192.168.1.20:8080/v1", "https://host.example/v1?v=2", "https://host.example/v1?api-version=2024-02-01", "https://host.example:8443/v1/", "https://host.example/v1?key=", "http://localhost:8080/v1#key=none"] {
+            assert!(server("Server", address).problem().is_none(), "{address}");
             assert!(!address_holds_a_key(address), "{address}");
         }
         // (and Claude's own address, or none, as before)
@@ -1078,7 +1114,7 @@ mod tests {
             let problem = server(name, "http://host/v1").problem();
             assert!(problem.is_some_and(|words| words.contains("API key field") && !words.contains(name)), "{name}");
         }
-        for name in ["Homelab", "This PC", "Claude (work)", "サーバー 1"] {
+        for name in ["Server", "This PC", "Claude (work)", "サーバー 1"] {
             assert!(server(name, "http://host/v1").problem().is_none(), "{name}");
         }
     }
@@ -1091,13 +1127,13 @@ mod tests {
         let path = dir.path().join("settings.json");
         let mut settings = Settings::default();
         settings.providers.push(server(KEY, &format!("https://host.example/v1?key={KEY}")));
-        settings.providers.push(server("Homelab", &format!("https://user:{KEY}@host.example/v1")));
+        settings.providers.push(server("Server", &format!("https://user:{KEY}@host.example/v1")));
         settings.providers.push(server("Ordinary", "https://host.example/v1?v=2"));
         settings.active = KEY.into();
         settings.save(&path).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(!written.contains(KEY) && !written.contains("sk-"), "{written}");
-        assert!(written.contains("https://host.example/v1?v=2") && written.contains("Ordinary") && written.contains("Homelab"), "what is ordinary stays: {written}");
+        assert!(written.contains("https://host.example/v1?v=2") && written.contains("Ordinary") && written.contains("Server"), "what is ordinary stays: {written}");
     }
 
     #[test]
@@ -1169,7 +1205,7 @@ mod tests {
     fn a_server_needs_a_url_it_can_reach() {
         let mut provider = ProviderConfig { name: "p".into(), kind: Kind::Server, base_url: "ftp://x/v1".into(), model: String::new(), api_key: String::new() };
         assert!(provider.problem().is_some());
-        provider.base_url = "http://192.168.0.100:8080/v1".into();
+        provider.base_url = "http://192.168.1.20:8080/v1".into();
         assert!(provider.problem().is_none());
         provider.base_url = "https://x/v1".into();
         assert!(provider.problem().is_none(), "an https server is reachable too");

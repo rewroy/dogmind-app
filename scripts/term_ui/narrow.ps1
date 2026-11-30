@@ -8,7 +8,7 @@ $tag = if ($env:TERM_UI_TAG) { $env:TERM_UI_TAG } else { 'narrow' }
 $asks = @{ en = 'What is in this picture? One sentence.'; ja = 'この画像には何が写っていますか。一文で。' }
 foreach ($display in 'en', 'ja') {
   $theme = if ($display -eq 'en') { 'dark' } else { 'light' }
-  $data = New-Data "$tag-n-$display" -Display $display -Theme $theme -Extra @{ providers = @(@{ name = 'Homelab'; kind = 'server'; base_url = $env:TERM_UI_SERVER }) }
+  $data = New-Data "$tag-n-$display" -Display $display -Theme $theme -Extra @{ providers = @(@{ name = 'Server'; kind = 'server'; base_url = $env:TERM_UI_SERVER }) }
   $work = "$S\work\$tag-n-$display"
   New-Picture "$work\window.png"
   # (as narrow as the window goes: the app keeps it no narrower than it can be laid out in)

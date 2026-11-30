@@ -220,6 +220,7 @@ const ID_SEND: isize = 10;
 const ID_APPROVE: isize = 11;
 const ID_ALWAYS: isize = 12;
 const ID_REJECT: isize = 13;
+const ID_SESSION_ALLOW: isize = 25;
 const ID_NEW_SESSION: isize = 14;
 const ID_SETTINGS: isize = 15;
 const ID_MODEL_CHIP: isize = 16;
@@ -304,6 +305,7 @@ const ID_TEXT_SIZE: isize = 9630; // ..+ TEXT_SIZES
 const ID_SKILL_TOGGLE: isize = 10000; // ..+ as many skills as there are
 const ID_MEMORY_REMOVE: isize = 10400; // ..+ as many notes as there are
 const ID_MODE_SELECT: isize = 9614;
+const ID_HELPER_SELECT: isize = 9627;
 const ID_KEY_REPLACE: isize = 9615;
 const ID_KEY_REMOVE: isize = 9616;
 const ID_ADVANCED: isize = 9617;
@@ -489,6 +491,9 @@ const M_DELETE_SESSION: usize = 152;
 const M_NEW_THERE: usize = 153;
 const M_PIN_SESSION: usize = 154;
 const M_PROVIDER: usize = 200; // and on
+/// The explore helper's model: the conversation's (at the base), then each connection [`Settings::helper_choices`] offers.
+const M_HELPER: usize = 9400; // ..+ HELPER_CHOICES
+const HELPER_CHOICES: usize = 64;
 const M_MODEL_CHOICE: usize = 9500; // and on
 
 /// What `/` offers, in this order.
@@ -770,6 +775,17 @@ enum ReleaseUpdate {
     Ready(updates::Ready),
 }
 
+/// What About says of Straydog's update besides the engine that waits for the restart (`engine_waiting`), as it says the app's.
+enum EngineLook {
+    None,
+    /// The person's look, under way: the button says so.
+    Checking,
+    /// A release's engine on its way: how far.
+    Fetching { version: String, done: u64, total: u64 },
+    /// What a look came to, and whether that is a trouble.
+    Said(String, bool),
+}
+
 /// What About says when the setup of an update was not fetched, and whether that is a trouble.
 fn fetch_words(failed: &updates::Failed) -> (String, bool) {
     use updates::Failed;
@@ -795,7 +811,10 @@ enum Note {
     EngineVersion(Option<String>, Option<u64>),
     /// A look at GitHub's latest release is over: whether the app made it on its own, and what it came to.
     ReleaseLooked { on_its_own: bool, outcome: updates::Outcome },
-    StraydogUpdate(engine_updates::Result),
+    /// What a look at Straydog's releases came to (`engine_updates::look_and_stage`); `asked`: the person's, from "Check for updates".
+    StraydogLooked { asked: bool, look: engine_updates::Look },
+    /// How far the download of a Straydog release has come.
+    StraydogProgress { version: String, done: u64, total: u64 },
     /// How far the engine fetched for a first start has come ([`App::fetch_engine_first`]), in bytes of the whole.
     EngineFetch { done: u64, whole: u64 },
     /// The engine fetched for a first start is here (its path), or why it is not.
@@ -812,6 +831,9 @@ enum Note {
     EngineStarted(u64, Engine),
     Connected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool> },
     ConnectFailed(u64, String),
+    /// The explore helper's own connection is made ([`App::connect_helper`]), or why not.
+    HelperConnected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, ms: u64 },
+    HelperFailed { generation: u64, name: String, error: String, ms: u64 },
     Catalog(Result<Catalog, String>),
     /// The report is written, or why not.
     Report(Result<PathBuf, String>),
@@ -2219,6 +2241,8 @@ struct App {
     help_section: usize,
     theme_segments: [HWND; 3],
     mode_select: HWND,
+    /// The explore helper's model, on the Models and connections page.
+    helper_select: HWND,
     key_replace: HWND,
     key_remove: HWND,
     advanced_button: HWND,
@@ -2270,6 +2294,8 @@ struct App {
     engine_waiting: Option<String>,
     /// Later was pressed on the notice of that engine alone.
     engine_notice_closed: bool,
+    /// What About says of Straydog's update besides the engine that waits: the person's look going on, the download as it comes, or what a look came to.
+    engine_look: EngineLook,
     /// The setup that waits is being checked before it is run (a thread reads all of its bytes: a second or two): the buttons that restart into it say so, and cannot be pressed again.
     checking_setup: bool,
     /// A newer release on GitHub than this one, found on the app's own look: the notice at the top of the main screen tells of it (`notice`), with a button for its page while nothing of its
@@ -2362,6 +2388,12 @@ struct App {
     waiting_times: Vec<(RECT, WaitRow)>,
     /// What a session opened beside a working one will connect with.
     provider: Option<(Arc<dyn Provider>, String, u64)>,
+    /// The explore helper's own model, where the settings name one and it is connected; what it was made from; the number of the last connection asked
+    /// for (an older one's result is dropped); and what the page says of it (and whether that is a problem).
+    helper: Option<(Arc<dyn Provider>, String, u64)>,
+    helper_for: Option<ProviderConfig>,
+    helper_generation: u64,
+    helper_said: (String, bool),
     /// What sessions said after they stopped being on screen, until they are opened.
     held_notices: HashMap<PathBuf, Vec<(String, Style)>>,
     /// Chats out of sight whose last turn failed, until they are opened.
@@ -2464,6 +2496,8 @@ struct App {
     note: HWND,
     approve: HWND,
     always: HWND,
+    /// An MCP server's card: its tools for the rest of the session.
+    session_allow: HWND,
     reject: HWND,
     feedback: HWND,
     activity_area: RECT,
@@ -2683,6 +2717,8 @@ struct App {
     window_tokens: u64,
     /// Latest measured cache reuse for each conversation during this app run.
     session_cache_percent: HashMap<PathBuf, u64>,
+    /// Why each session's last request was slow, where it was ([`why_slow`]): said on the status line until a request that was not.
+    session_slow: HashMap<PathBuf, String>,
     rate: Option<f64>,
     catalog: Vec<CatalogEntry>,
     /// This PC, as Straydog sees it, for who is choosing a model.
@@ -3008,6 +3044,59 @@ fn mcp_path_text(typed: &str) -> &str {
 fn mcp_working_directory(typed: &str) -> Option<PathBuf> {
     let folder = mcp_path_text(typed);
     (!folder.is_empty()).then(|| PathBuf::from(folder))
+}
+
+/// What a read under this takes is not said: a few seconds is a request's ordinary wait.
+const SLOW_READ_SECONDS: f64 = 5.0;
+
+/// Why a request was slow, from what Straydog said of it: how long it read the prompt, and why that was long, when it was. The engine had lost the
+/// conversation and read it from its start (`resumed_from` root), or it read much that was new; and meanwhile it read the model's weights from the
+/// drive (a partially resident model). In the owner's records 12 requests read the conversation again from its start (216 s in all, 93 s the longest)
+/// and 42 read over 1 GB of weights from the drive (366 s), and the window said nothing of either. None when the read took less than
+/// [`SLOW_READ_SECONDS`], or the server said nothing of it.
+fn why_slow(timings: &serde_json::Value) -> Option<String> {
+    let number = |key: &str| timings.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+    let (tokens, seconds, drive) = (number("prefill_tokens"), number("prefill_seconds"), number("prefill_drive_bytes"));
+    if seconds < SLOW_READ_SECONDS || tokens < 1.0 {
+        return None;
+    }
+    // (short, and the time first, for the status line has the room of a few words: 122K tokens, 73 s, 5.4 s)
+    let tokens = if tokens >= 10_000.0 { format!("{}K", (tokens / 1000.0).round()) } else { grouped(tokens as u64) };
+    let brief = |value: f64| if value >= 10.0 { format!("{value:.0}") } else { format!("{value:.1}") };
+    let again = timings.get("resumed_from").and_then(serde_json::Value::as_str) == Some("root");
+    let gib = drive / (1u64 << 30) as f64;
+    let from_drive = if gib >= 1.0 { tf(", {0} GB from the drive", &[&brief(gib)]) } else { String::new() };
+    Some(if again {
+        tf("Read again from the start: {1} s ({0} tokens{2})", &[&tokens, &brief(seconds), &from_drive])
+    } else {
+        tf("Last read took {1} s ({0} tokens{2})", &[&tokens, &brief(seconds), &from_drive])
+    })
+}
+
+/// A count with its thousands set apart: 121,988.
+fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// A session's reason for its last request's wait, or none for one that was not slow.
+fn remember_slow(known: &mut HashMap<PathBuf, String>, session: Option<&std::path::Path>, timings: Option<&serde_json::Value>) {
+    let Some(path) = session else { return };
+    match timings.and_then(why_slow) {
+        Some(words) => {
+            known.insert(path.to_owned(), words);
+        }
+        None => {
+            known.remove(path);
+        }
+    }
 }
 
 fn remember_request_cache(known: &mut HashMap<PathBuf, u64>, session: Option<&std::path::Path>, percent: Option<u64>) {
@@ -6838,6 +6927,7 @@ impl App {
         for window in [self.note, self.approve, self.always, self.reject, self.feedback] {
             show(window, band && !(window == self.always && without_always(self.pending.as_ref())));
         }
+        show(self.session_allow, band && self.pending.as_ref().is_some_and(|pending| pending.session_server.is_some()));
         show(self.transcript, conversation && self.has_messages);
         if !(conversation && self.has_messages) {
             self.hide_card_field();
@@ -7079,12 +7169,19 @@ impl App {
                 }
                 let row = top + s(ds::size::MENU_ROW) + head_room + note_height + line;
                 let button = s(96);
-                // (with no "always", reject moves into its place)
-                let slots = if without_always(self.pending.as_ref()) { 2 } else { 3 };
+                // (with no "always", reject moves into its place; an MCP server's card has its session's button after "always", as wide as its words)
+                let always_slot = usize::from(!without_always(self.pending.as_ref()));
+                let session = self.pending.as_ref().is_some_and(|pending| pending.session_server.is_some());
+                let session_width = if session { text_width(self.fonts.body, &get_text(self.session_allow)) + 2 * s(ds::space::L) } else { 0 };
                 place(self.approve, left + s(ds::space::L), row, button, s(ds::size::CONTROL));
                 place(self.always, left + s(ds::space::L) + button + s(ds::space::S), row, button, s(ds::size::CONTROL));
-                place(self.reject, left + s(ds::space::L) + (slots - 1) * (button + s(ds::space::S)), row, button, s(ds::size::CONTROL));
-                let after = left + s(ds::space::L) + slots * (button + s(ds::space::S));
+                let mut x = left + s(ds::space::L) + (1 + always_slot as i32) * (button + s(ds::space::S));
+                if session {
+                    place(self.session_allow, x, row, session_width, s(ds::size::CONTROL));
+                    x += session_width + s(ds::space::S);
+                }
+                place(self.reject, x, row, button, s(ds::size::CONTROL));
+                let after = x + button + s(ds::space::S);
                 shapes.push(Shape::Round { area: rect(after, row, left + column - s(ds::space::L) - after, s(ds::size::CONTROL)), radius: s(ds::radius::CONTROL), fill: Some(theme::raised()), border: None });
                 place(self.feedback, after + s(ds::space::M), row + s(ds::size::FIELD_INSET), left + column - s(ds::space::L) - after - 2 * s(ds::space::M), s(ds::size::FIELD_TEXT));
                 bottom = top - s(ds::space::S);
@@ -7449,7 +7546,7 @@ impl App {
         all.push(self.vision_delete);
         all.extend(self.read_folder_remove.iter().copied());
         all.extend([self.read_folder_add, self.read_folder_stop]);
-        all.extend([self.toggle_thinking, self.toggle_safe, self.toggle_web, self.toggle_code_mode, self.toggle_compact, self.toggle_updates, self.toggle_straydog_updates, self.toggle_remember, self.toggle_keep, self.toggle_language, self.mode_select, self.key_replace, self.key_remove, self.advanced_button, self.variable_toggle, self.mcp_import, self.setup_again, self.remove_all]);
+        all.extend([self.toggle_thinking, self.toggle_safe, self.toggle_web, self.toggle_code_mode, self.toggle_compact, self.toggle_updates, self.toggle_straydog_updates, self.toggle_remember, self.toggle_keep, self.toggle_language, self.mode_select, self.helper_select, self.key_replace, self.key_remove, self.advanced_button, self.variable_toggle, self.mcp_import, self.setup_again, self.remove_all]);
         all
     }
 
@@ -7653,7 +7750,7 @@ impl App {
                 field_cue(self.fields[KEY_FIELD], t("Kept in Windows Credential Manager"));
                 match self.kind {
                     Kind::Server => {
-                        field_cue(self.fields[1], "http://192.168.0.100:8080/v1");
+                        field_cue(self.fields[1], "http://192.168.1.20:8080/v1");
                         field_cue(self.fields[2], t("The first it offers"));
                     }
                     Kind::Anthropic => {
@@ -7782,6 +7879,11 @@ impl App {
                     form.buttons(0, &[self.buttons[0], self.buttons[1], self.buttons[3]]);
                 }
                 form.note(&log, log_color);
+                form.section(t("Looking across files"));
+                form.select(t("Model for explore"), self.helper_select);
+                let (said, problem) = self.helper_said.clone();
+                let words = if said.is_empty() { t(HELPER_WORDS).to_string() } else { said };
+                form.note(&words, if problem { theme::bad() } else { theme::muted() });
             }
             Panel::Models => {
                 let about = self.about_this_pc();
@@ -8124,7 +8226,9 @@ impl App {
                 form.y += s(ds::space::M);
                 // Whether a newer release is out: asked for here, and said here. Once its setup is here, there is nothing left to look for: the button that stands in the look's place restarts into it.
                 let setup_here = self.ready_setup().is_some();
-                form.button_centered(if setup_here { self.buttons[3] } else { self.buttons[1] });
+                // (so too with Straydog waiting alone: its restart stands where the look stood; with the app's setup here, that one's restart takes both)
+                let engine_alone = self.engine_waiting.is_some() && !setup_here;
+                form.button_centered(if setup_here { self.buttons[3] } else if engine_alone { self.buttons[4] } else { self.buttons[1] });
                 if let Some((words, problem)) = self.release_words() {
                     let tall = text_height(self.fonts.small, &words, form.width);
                     form.shapes.push(Shape::Text { area: rect(0, form.y, form.width, tall + s(ds::space::HAIR)), text: words, font: FontKind::Small, color: if problem { theme::bad() } else { theme::soft() }, flags: DT_CENTER | DT_WORDBREAK });
@@ -8143,6 +8247,12 @@ impl App {
                     } else if self.update_button_words().is_some() {
                         form.link_centered(self.buttons[3]);
                     }
+                }
+                // Straydog's update, said as the app's: what the look came to, the download as it comes, or the engine that waits (its restart is above).
+                if let Some((words, problem)) = self.engine_words() {
+                    let tall = text_height(self.fonts.small, &words, form.width);
+                    form.shapes.push(Shape::Text { area: rect(0, form.y, form.width, tall + s(ds::space::HAIR)), text: words, font: FontKind::Small, color: if problem { theme::bad() } else { theme::soft() }, flags: DT_CENTER | DT_WORDBREAK });
+                    form.y += tall + s(ds::space::HAIR) + s(ds::space::S);
                 }
                 form.toggle_centered(t("Update automatically"), self.toggle_updates);
                 let what_it_does = t("It downloads in the background and asks before restarting.");
@@ -9203,6 +9313,11 @@ impl App {
             let tall = area.bottom - area.top;
             icon::draw(device, "info", rect(x, area.top, s(ds::size::ICON), tall), s(ds::size::ICON_SMALL), theme::warn());
             draw_text(device, t("Web content is here: network commands ask"), RECT { left: x + s(ds::size::RIGHT_INDENT), right: notice_right.max(x), ..area }, self.fonts.small, theme::warn(), ONE_LINE);
+        } else if let Some(words) = self.current_session.as_ref().and_then(|path| self.session_slow.get(path)) {
+            // (why the last request took long, where the engine said: the person otherwise sees a wait and no reason for it)
+            let tall = area.bottom - area.top;
+            icon::draw(device, "info", rect(x, area.top, s(ds::size::ICON), tall), s(ds::size::ICON_SMALL), theme::muted());
+            draw_text(device, words, RECT { left: x + s(ds::size::RIGHT_INDENT), right: notice_right.max(x), ..area }, self.fonts.small, theme::muted(), ONE_LINE);
         }
     }
 
@@ -10265,6 +10380,7 @@ impl App {
         }
         let mode = self.current_mode();
         set_text(self.mode_select, t(MODES.iter().find(|(known, _)| *known == mode).map_or("", |(_, name)| name)));
+        set_text(self.helper_select, self.settings.helper_provider().map_or(t("The model in use"), |provider| provider.name.as_str()));
         set_text(self.toggle_language, match self.settings.language.as_str() {
             "ja" => t("Japanese, always"),
             "en" => t("English, always"),
@@ -11138,7 +11254,7 @@ impl App {
         if updates::is_due_after(self.settings.last_update_check, updates::now(), every) {
             self.start_release_look(true);
             // (the engine's look with it: what each finds is offered in the one notice, for one restart)
-            self.start_straydog_update();
+            self.start_straydog_look(false);
         }
     }
 
@@ -11158,13 +11274,18 @@ impl App {
 
     /// The About page's button for the look: what it says, and that it waits while a look is going on.
     unsafe fn show_release_controls(&self) {
-        set_text_if_changed(self.buttons[1], if self.release_checking { t("Checking…") } else { t("Check for updates") });
+        // (a look at either, the app's or Straydog's, is a look going on)
+        let checking = self.release_checking || matches!(self.engine_look, EngineLook::Checking);
+        set_text_if_changed(self.buttons[1], if checking { t("Checking…") } else { t("Check for updates") });
         set_text_if_changed(self.buttons[2], t("Open the release page"));
         if let Some(words) = self.update_button_words() {
             set_text_if_changed(self.buttons[3], words);
             set_button_style(self.buttons[3], self.update_button_kind(), theme::background());
         }
-        EnableWindow(self.buttons[1], i32::from(!self.release_checking));
+        // (the restart into Straydog that waits, alone, when no setup of the app's is here: with one, the app's button restarts into both)
+        set_text_if_changed(self.buttons[4], if self.restart_when_done { t("Not now") } else { t("Restart to update") });
+        set_button_style(self.buttons[4], if self.restart_when_done { ButtonKind::Secondary } else { ButtonKind::Primary }, theme::background());
+        EnableWindow(self.buttons[1], i32::from(!checking));
         EnableWindow(self.buttons[3], i32::from(!self.checking_setup));
     }
 
@@ -11221,19 +11342,56 @@ impl App {
         self.save();
         self.update_toggles();
         self.layout();
-        if self.settings.check_straydog_updates { self.start_straydog_update(); }
+        if self.settings.check_straydog_updates { self.start_straydog_look(false); }
     }
 
-    fn start_straydog_update(&self) {
-        if !self.settings.check_straydog_updates || self.engine_update_inflight.swap(true, Ordering::AcqRel) { return }
-        let (poster, settings, data, cancel, inflight) = (self.poster.clone(), self.settings.clone(), self.folder.clone(), self.engine_update_cancel.clone(), self.engine_update_inflight.clone());
+    /// Straydog's look, on a thread of its own: the app's (`asked` false: only with its switch on, and said only once an engine is ready or could not
+    /// be) or the person's, from "Check for updates" (said in About whatever it comes to, as the app's look is, and not held back by the switch). The
+    /// person's, while the app's is under way, takes that one's answer.
+    unsafe fn start_straydog_look(&mut self, asked: bool) {
+        if asked {
+            self.engine_look = EngineLook::Checking;
+        } else if !self.settings.check_straydog_updates {
+            return;
+        }
+        if self.engine_update_inflight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // (the switch turned off stops the app's look; the person's has a stop of its own, which nothing but the app's end sets)
+        let cancel = if asked { Arc::new(AtomicBool::new(false)) } else { self.engine_update_cancel.clone() };
+        let (poster, settings, data, inflight) = (self.poster.clone(), self.settings.clone(), self.folder.clone(), self.engine_update_inflight.clone());
         std::thread::spawn(move || {
-            let outcome = engine_updates::check_and_stage(&settings, &data, &cancel);
+            let progress = poster.clone();
+            let mut said = None;
+            let look = engine_updates::look_and_stage(&settings, &data, &cancel, asked, &mut |version, done, total| {
+                // (a note for each percent: the bytes come in pieces of a few kilobytes)
+                let percent = done * 100 / total.max(1);
+                if said != Some(percent) {
+                    said = Some(percent);
+                    progress.send(Note::StraydogProgress { version: version.to_string(), done, total });
+                }
+            });
             inflight.store(false, Ordering::Release);
             if !cancel.load(Ordering::Relaxed) {
-                if let Some(outcome) = outcome { poster.send(Note::StraydogUpdate(outcome)); }
+                poster.send(Note::StraydogLooked { asked, look });
             }
         });
+        if self.panel == Panel::About {
+            self.show_release_controls();
+            self.layout();
+        }
+    }
+
+    /// About's line on Straydog's update, as the app's: the engine that waits for the restart, the download as it comes, or what the person's look came to.
+    fn engine_words(&self) -> Option<(String, bool)> {
+        if let Some(version) = &self.engine_waiting {
+            return Some((tf("Straydog {0} is ready: it is used after the app restarts.", &[version]), false));
+        }
+        match &self.engine_look {
+            EngineLook::None | EngineLook::Checking => None,
+            EngineLook::Fetching { version, done, total } => Some((tf("Downloading Straydog {0}… {1}%", &[version, &(done * 100 / (*total).max(1))]), false)),
+            EngineLook::Said(words, problem) => Some((words.clone(), *problem)),
+        }
     }
 
     unsafe fn asked_to_quit(&mut self) {
@@ -11743,6 +11901,9 @@ impl App {
         let _ = handle.commands.send(Command::SetEffort(self.effort_to_send()));
         if let Some((provider, model, window)) = &self.provider {
             let _ = handle.commands.send(Command::Provider(provider.clone(), model.clone(), *window));
+        }
+        if self.helper.is_some() {
+            let _ = handle.commands.send(Command::HelperProvider(self.helper.clone()));
         }
         (handle, events)
     }
@@ -13202,6 +13363,9 @@ impl App {
                 if self.settings.active == self.settings.providers[at].name {
                     self.settings.active = provider.name.clone();
                 }
+                if self.settings.helper == self.settings.providers[at].name {
+                    self.settings.helper = provider.name.clone();
+                }
                 self.settings.providers[at] = provider;
             }
             None => {
@@ -13211,6 +13375,8 @@ impl App {
         }
         self.save();
         self.fill_providers();
+        // (the helper's own connection may be the one changed)
+        self.connect_helper();
         match left_behind {
             Some(words) => self.problem_in_panel(&words),
             None => self.say_in_panel(t("Saved.")),
@@ -13224,6 +13390,41 @@ impl App {
         if starts_the_engine(self.engine_waits, self.setup_holds_off_the_engine(), self.engine_failed_at.map(|at| at.elapsed())) {
             self.connect();
         }
+    }
+
+    /// Connects the model explore's helper reads with, where the settings name another connection than the one in use, and hands it to every agent; with
+    /// none, or until it is connected, or if it cannot be, the helper reads with the conversation's model. One that is connected already, from the same
+    /// settings, is kept.
+    unsafe fn connect_helper(&mut self) {
+        let wanted = self.settings.helper_provider().cloned();
+        if wanted.is_some() && wanted == self.helper_for && self.helper.is_some() {
+            return;
+        }
+        self.helper_generation += 1;
+        self.set_helper(None);
+        self.helper_for = wanted.clone();
+        self.helper_said = (String::new(), false);
+        let Some(provider) = wanted else { return };
+        self.helper_said = (tf("Connecting {0}.", &[&provider.name]), false);
+        let (poster, generation) = (self.poster.clone(), self.helper_generation);
+        std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            let result = helper_client(&provider);
+            let ms = began.elapsed().as_millis() as u64;
+            poster.send(match result {
+                Ok((client, model, window)) => Note::HelperConnected { generation, provider: client, model, window, ms },
+                Err(error) => Note::HelperFailed { generation, name: provider.name.clone(), error, ms },
+            });
+        });
+    }
+
+    /// The helper's model for every agent, the ones on screen and the ones parked, and for those still to come.
+    fn set_helper(&mut self, helper: Option<(Arc<dyn Provider>, String, u64)>) {
+        for parked in &self.parked {
+            let _ = parked.agent.commands.send(Command::HelperProvider(helper.clone()));
+        }
+        let _ = self.agent.commands.send(Command::HelperProvider(helper.clone()));
+        self.helper = helper;
     }
 
     /// Starts using the active provider: stops what the last one needed and connects on another thread.
@@ -13265,14 +13466,7 @@ impl App {
         match provider.kind {
             Kind::Anthropic => {
                 std::thread::spawn(move || {
-                    let result = (|| {
-                        let key = provider.key()?.ok_or(t("Claude needs an API key"))?;
-                        let url = if provider.base_url.is_empty() { anthropic::DEFAULT_URL } else { &provider.base_url };
-                        let client = Anthropic::new(url, key)?;
-                        let model = if provider.model.is_empty() { anthropic::DEFAULT_MODEL.to_string() } else { provider.model.clone() };
-                        let window = client.context_of(&model)?;
-                        Ok::<_, String>((client, model, window))
-                    })();
+                    let result = anthropic_client(&provider);
                     poster.send(match result {
                         Ok((client, model, window)) => Note::Connected { generation, model, window, straydog: false, vision: None, provider: Arc::new(client) },
                         Err(error) => Note::ConnectFailed(generation, error),
@@ -13353,20 +13547,13 @@ impl App {
             Kind::Server => {
                 std::thread::spawn(move || {
                     let result = (|| {
-                        let mut client = Client::new(&provider.base_url, provider.key()?)?;
+                        let client = Client::new(&provider.base_url, provider.key()?)?;
                         // A server that has no /health still answers its models.
                         if let Ok(Health::Loading(_)) = client.health() {
                             let mut say = |text: String| poster.send(Note::Status(generation, text));
                             engine::wait_ready(&client, &current, &mut say)?;
                         }
-                        let info = client.describe()?;
-                        client.replay_reasoning = info.straydog;
-                        client.suppresses_letters = info.suppresses_letters;
-                        client.tool_writing = info.tool_writing;
-                        client.image_digests = info.image_digests;
-                        client.app_role = info.app_role();
-                        client.vision = info.vision;
-                        Ok::<_, String>((client, info))
+                        described(client)
                     })();
                     poster.send(match result {
                         Ok((client, info)) => Note::Connected { generation, model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
@@ -13805,6 +13992,7 @@ impl App {
             }
             Event::SessionUsage(totals) => parked.totals = totals,
             Event::RequestCache(percent) => remember_request_cache(&mut self.session_cache_percent, parked.path.as_deref(), percent),
+            Event::RequestTimings(timings) => remember_slow(&mut self.session_slow, parked.path.as_deref(), timings.as_ref()),
             Event::Interjected(text) => {
                 if let Some(place) = parked.interjected.iter().position(|known| *known == text) {
                     parked.interjected.remove(place);
@@ -14278,6 +14466,9 @@ impl App {
                 SendMessageW(self.note, EM_SCROLLCARET, 0, 0);
                 SendMessageW(self.note, WM_VSCROLL, SB_TOP as WPARAM, 0);
                 EnableWindow(self.always, i32::from(approval.always_allowed));
+                if let Some(server) = &approval.session_server {
+                    self.tip(self.session_allow, &tf("Allows every tool of {0}, with no card, until this session ends. Nothing is saved.", &[server]));
+                }
                 self.attention_note(t("Dogmind is waiting for you"), &tf("It asks to use {0}.", &[&t(tool_name(&approval.tool))]));
                 self.pending = Some(approval);
                 InvalidateRect(self.side, std::ptr::null(), 0);
@@ -14324,6 +14515,10 @@ impl App {
             Event::SessionUsage(totals) => self.totals = totals,
             Event::RequestCache(percent) => {
                 remember_request_cache(&mut self.session_cache_percent, self.current_session.as_deref(), percent);
+                InvalidateRect(self.window, &self.status_area, 0);
+            }
+            Event::RequestTimings(timings) => {
+                remember_slow(&mut self.session_slow, self.current_session.as_deref(), timings.as_ref());
                 InvalidateRect(self.window, &self.status_area, 0);
             }
             Event::WebSeen(on) => {
@@ -14591,6 +14786,8 @@ impl App {
                 }
                 self.provider = Some((provider.clone(), model.clone(), window));
                 let _ = self.agent.commands.send(Command::Provider(provider, model, window));
+                // (which connection is the helper's own depends on the one in use)
+                self.connect_helper();
                 self.update_status();
                 self.send_effort();
                 if !self.attachments.is_empty() || self.queued.iter().any(|item| !item.images.is_empty()) {
@@ -14666,7 +14863,23 @@ impl App {
                 self.engine = Some(started);
             }
             // Dropped, it stops: the person moved on while it started.
-            Note::EngineStarted(..) | Note::Status(..) | Note::Models(..) | Note::Connected { .. } | Note::ConnectFailed(..) => {}
+            Note::HelperConnected { generation, provider, model, window, ms } if generation == self.helper_generation => {
+                let outcome = format!("ok: {model}, {window} tokens");
+                self.helper_said = (tf("Explore reads with {0}.", &[&model]), false);
+                self.set_helper(Some((provider, model, window)));
+                let _ = self.agent.commands.send(Command::Connection { at: dogmind_agent::trajectory::now(), what: "helper".into(), ms, outcome });
+                if self.panel == Panel::Providers {
+                    self.layout();
+                }
+            }
+            Note::HelperFailed { generation, name, error, ms } if generation == self.helper_generation => {
+                self.helper_said = (tf("{0} could not be reached, and explore reads with the model in use: {1}", &[&name, &error]), true);
+                let _ = self.agent.commands.send(Command::Connection { at: dogmind_agent::trajectory::now(), what: "helper".into(), ms, outcome: format!("failed: {error}") });
+                if self.panel == Panel::Providers {
+                    self.layout();
+                }
+            }
+            Note::EngineStarted(..) | Note::Status(..) | Note::Models(..) | Note::Connected { .. } | Note::ConnectFailed(..) | Note::HelperConnected { .. } | Note::HelperFailed { .. } => {}
             Note::Attached { path, result } => self.file_attached(path, result),
             Note::Thumb { path, room, decoded } => self.thumb_came(path, room, decoded),
             Note::Sessions(mut sessions) => {
@@ -14883,22 +15096,51 @@ impl App {
                     Err(reason) => self.say(&reason),
                 }
             }
-            Note::StraydogUpdate(outcome) => match outcome {
-                engine_updates::Result::Ready(version) => {
-                    // (over the engine that runs, it waits for the restart the notice offers; a first engine, with none before it, is selected at once)
-                    self.engine_waiting = engine_updates::waiting(&self.folder);
-                    if self.engine_waiting.is_some() {
-                        self.engine_notice_closed = false;
-                        self.release_update_changed();
-                    } else {
-                        self.say(&tf("Straydog {0} is ready for the next engine start.", &[&version]));
+            Note::StraydogProgress { version, done, total } => {
+                self.engine_look = EngineLook::Fetching { version, done, total };
+                if self.panel == Panel::About {
+                    self.layout();
+                }
+            }
+            Note::StraydogLooked { asked, look } => {
+                // (the person's look, or the app's while the person's waited on it: About says what it came to)
+                let answering = asked || matches!(self.engine_look, EngineLook::Checking | EngineLook::Fetching { .. });
+                self.engine_look = EngineLook::None;
+                match look {
+                    engine_updates::Look::Staged(engine_updates::Result::Ready(version)) => {
+                        // (over the engine that runs, it waits for the restart the notice offers; a first engine, with none before it, is selected at once)
+                        self.engine_waiting = engine_updates::waiting(&self.folder);
+                        if self.engine_waiting.is_some() {
+                            self.engine_notice_closed = false;
+                            self.release_update_changed();
+                        } else {
+                            let words = tf("Straydog {0} is ready for the next engine start.", &[&version]);
+                            if answering {
+                                self.engine_look = EngineLook::Said(words.clone(), false);
+                            }
+                            self.say(&words);
+                        }
                     }
+                    engine_updates::Look::Staged(engine_updates::Result::ModelNotReady(reason)) => {
+                        self.engine_look = EngineLook::Said(reason.clone(), true);
+                        self.say(&reason);
+                    }
+                    engine_updates::Look::Staged(engine_updates::Result::Failed(_)) => {
+                        let words = t("The Straydog update could not be prepared. See engine.log for details.");
+                        self.engine_look = EngineLook::Said(words.to_string(), true);
+                        self.say(words);
+                    }
+                    engine_updates::Look::UpToDate(version) if answering => {
+                        self.engine_look = EngineLook::Said(tf("Straydog {0} is up to date.", &[&version]), false);
+                    }
+                    engine_updates::Look::NotLooked { why, trouble } if answering => self.engine_look = EngineLook::Said(why, trouble),
+                    engine_updates::Look::UpToDate(_) | engine_updates::Look::NotLooked { .. } => {}
                 }
-                engine_updates::Result::ModelNotReady(reason) => self.say(&reason),
-                engine_updates::Result::Failed(_) => {
-                    self.say(t("The Straydog update could not be prepared. See engine.log for details."));
+                if self.panel == Panel::About {
+                    self.show_release_controls();
+                    self.layout();
                 }
-            },
+            }
             Note::ReleaseProgress { done, total } => {
                 if let ReleaseUpdate::Fetching { done: so_far, total: of, .. } = &mut self.release_update {
                     (*so_far, *of) = (done, total);
@@ -15302,6 +15544,9 @@ impl App {
             (Panel::Providers, 3) => {
                 if let Some(at) = self.selected_provider.filter(|&at| at < self.settings.providers.len() && self.settings.providers.len() > 1) {
                     let gone = self.settings.providers.remove(at);
+                    if gone.name == self.settings.helper {
+                        self.settings.helper.clear();
+                    }
                     let left_behind = settings::remove_key(crate::keys::store(), &gone.api_key);
                     let was_active = gone.name == self.settings.active;
                     if was_active {
@@ -15314,6 +15559,7 @@ impl App {
                     if was_active {
                         self.connect();
                     }
+                    self.connect_helper();
                     // (the connection is gone either way: what could not go with it is told, where a person looks)
                     if let Some(words) = left_behind {
                         if self.panel == Panel::Chat { self.say(&words) } else { self.problem_in_panel(&words) }
@@ -15337,7 +15583,16 @@ impl App {
             (Panel::ConfirmRemove, 0) => self.leave_this_pc(false),
             (Panel::ConfirmRemove, 1) if self.model_in_the_data_folder().is_some() => self.leave_this_pc(true),
             (Panel::ConfirmRemove, _) => self.set_panel(Panel::General),
-            (Panel::About, 1) => self.start_release_look(false),
+            (Panel::About, 1) => {
+                // (the app and its engine: both are looked at, and each says what it found)
+                self.start_release_look(false);
+                self.start_straydog_look(true);
+            }
+            // (the restart into the Straydog that waits, as the notice's)
+            (Panel::About, 4) => {
+                self.update_offer_pressed();
+                self.show_release_controls();
+            }
             (Panel::About, 3) => match &self.release_update {
                 ReleaseUpdate::Fetching { stop, .. } => stop.store(true, Ordering::Relaxed),
                 ReleaseUpdate::Ready(_) => {
@@ -15416,6 +15671,7 @@ impl App {
                     self.set_panel(Panel::Chat);
                     if !restored {
                         self.session_cache_percent.remove(&path);
+                        self.session_slow.remove(&path);
                     }
                     if !retry && self.current_session.as_ref() == Some(&path) {
                         self.start_session(self.workspace.clone());
@@ -15550,12 +15806,13 @@ impl App {
             (self.settings_button, "settings|Settings"),
             (self.approve, "Yes (Y)"),
             (self.always, "Always (A)"),
+            (self.session_allow, "For this session (S)"),
             (self.reject, "No (N)"),
             (self.composer_cue, "Message Dogmind"),
         ] {
             set_text(window, t(words));
         }
-        for (edit, words) in [(self.feedback, "Reason (optional)"), (self.find_field, "Find in this conversation"), (self.card_field, "Write your own answer…"), (self.side_search, "Search sessions"), (self.timeline.search, "Search the timeline")] {
+        for (edit, words) in [(self.feedback, "Reason or a word with your yes (optional)"), (self.find_field, "Find in this conversation"), (self.card_field, "Write your own answer…"), (self.side_search, "Search sessions"), (self.timeline.search, "Search the timeline")] {
             let cue = wide(t(words));
             SendMessageW(edit, EM_SETCUEBANNER, 0, cue.as_ptr() as LPARAM);
         }
@@ -15691,6 +15948,14 @@ impl App {
                 set_text(self.kind_chip, t(self.kind.label()));
                 let shown = ProviderConfig { name: get_text(self.fields[0]), kind: self.kind, base_url: String::new(), model: String::new(), api_key: String::new() };
                 self.show_provider_fields(&shown);
+            }
+            _ if (M_HELPER..M_HELPER + HELPER_CHOICES).contains(&id) => {
+                let offered = self.settings.helper_choices();
+                self.settings.helper = if id == M_HELPER { String::new() } else { offered.get(id - M_HELPER - 1).cloned().unwrap_or_default() };
+                self.save();
+                self.connect_helper();
+                self.update_toggles();
+                self.layout();
             }
             _ if id >= M_PROVIDER && id - M_PROVIDER < self.settings.providers.len() => {
                 self.settings.active = self.settings.providers[id - M_PROVIDER].name.clone();
@@ -17204,6 +17469,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 ID_FIND_CLOSE => app.close_find(),
                 ID_APPROVE => app.answer_approval(Decision::Approve),
                 ID_ALWAYS => app.answer_approval(Decision::Always),
+                ID_SESSION_ALLOW => app.answer_approval(Decision::ServerForSession),
                 ID_REJECT => app.answer_approval(Decision::Reject),
                 ID_NEW_SESSION => app.new_session(),
                 ID_TERM_NEW | ID_TERM_START | ID_TERM_AGAIN => {
@@ -17293,6 +17559,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 }
                 _ if (ID_THEME_SEGMENT..ID_THEME_SEGMENT + 3).contains(&id) => {
                     app.on_menu(M_THEME + (id - ID_THEME_SEGMENT) as usize);
+                    app.update_toggles();
+                }
+                ID_HELPER_SELECT => {
+                    let offered = app.settings.helper_choices();
+                    let chosen = app.settings.helper_provider().and_then(|provider| offered.iter().position(|name| *name == provider.name)).map_or(0, |at| at + 1);
+                    let names: Vec<&str> = std::iter::once("The model in use").chain(offered.iter().map(String::as_str)).take(HELPER_CHOICES).collect();
+                    app.choices(app.helper_select, M_HELPER, &names, chosen);
                     app.update_toggles();
                 }
                 ID_MODE_SELECT => {
@@ -17928,6 +18201,11 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
                 }
             }
             0x4E => app.answer_approval(Decision::Reject), // N
+            0x53 => {
+                if app.pending.as_ref().is_some_and(|pending| pending.session_server.is_some()) {
+                    app.answer_approval(Decision::ServerForSession);
+                }
+            }
             _ => return false,
         }
         return true;
@@ -18629,6 +18907,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             help_section: 0,
             theme_segments: std::array::from_fn(|at| make_button(pane, ID_THEME_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
             mode_select: make_button(pane, ID_MODE_SELECT, "", ButtonKind::Select, theme::background()),
+            helper_select: make_button(pane, ID_HELPER_SELECT, "", ButtonKind::Select, theme::background()),
             key_replace: make_button(pane, ID_KEY_REPLACE, "", ButtonKind::Secondary, theme::background()),
             key_remove: make_button(pane, ID_KEY_REMOVE, "", ButtonKind::Secondary, theme::background()),
             advanced_button: make_button(pane, ID_ADVANCED, "", ButtonKind::Ghost, theme::background()),
@@ -18676,6 +18955,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             restart_when_done: false,
             engine_waiting: None,
             engine_notice_closed: false,
+            engine_look: EngineLook::None,
             checking_setup: false,
             read_folder_add: make_button(pane, ID_READ_FOLDER_ADD, "", ButtonKind::Secondary, theme::background()),
             read_folder_stop: make_button(pane, ID_READ_FOLDER_STOP, "", ButtonKind::Secondary, theme::background()),
@@ -18740,6 +19020,10 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             waiting_hits: Vec::new(),
             waiting_times: Vec::new(),
             provider: None,
+            helper: None,
+            helper_for: None,
+            helper_generation: 0,
+            helper_said: (String::new(), false),
             held_notices: HashMap::new(),
             failed_sessions: HashSet::new(),
             turn_failed: false,
@@ -18819,6 +19103,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             note: rich_edit_of("RICHEDIT50W", window, ES_READONLY as u32 | WS_VSCROLL, theme::surface(), ds::points::CODE),
             approve: make_button(window, ID_APPROVE, t("Yes (Y)"), ButtonKind::Primary, theme::surface()),
             always: make_button(window, ID_ALWAYS, t("Always (A)"), ButtonKind::Secondary, theme::surface()),
+            session_allow: make_button(window, ID_SESSION_ALLOW, t("For this session (S)"), ButtonKind::Secondary, theme::surface()),
             reject: make_button(window, ID_REJECT, t("No (N)"), ButtonKind::Secondary, theme::surface()),
             feedback: control(window, "EDIT", "", edit_style, 0, 0),
             activity_area: rect(0, 0, 0, 0),
@@ -18960,6 +19245,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             used: 0,
             window_tokens: 0,
             session_cache_percent: HashMap::new(),
+            session_slow: HashMap::new(),
             rate: None,
             catalog: Vec::new(),
             machine_line: String::new(),
@@ -19031,7 +19317,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         SetTimer(window, TIMER_UPDATE, 5000, None);
         SetTimer(window, TIMER_RELEASES, FIRST_RELEASE_LOOK_MS, None);
         app.tidy_updates();
-        app.start_straydog_update();
+        app.start_straydog_look(false);
         app.update_status();
         app.refresh_sessions();
         if !needs_folder {
@@ -19134,6 +19420,34 @@ fn app_line(kind: Option<Kind>, model: &str) -> String {
 }
 
 #[cfg(test)]
+mod why_slow_tests {
+    use serde_json::json;
+
+    /// The status line's reason for a slow request: the conversation read again from its start, or much read, with the weights the drive gave
+    /// meanwhile; nothing for an ordinary wait, or from a server that says nothing of it.
+    #[test]
+    fn a_slow_request_says_why_and_an_ordinary_one_says_nothing() {
+        crate::lang::set("en");
+        let again = json!({"resumed_from": "root", "prefill_tokens": 121988, "prefill_seconds": 73.2, "prefill_drive_bytes": 109_212_000_000u64});
+        assert_eq!(super::why_slow(&again).as_deref(), Some("Read again from the start: 73 s (122K tokens, 102 GB from the drive)"));
+        let much = json!({"resumed_from": "live", "prefill_tokens": 43738, "prefill_seconds": 28.4, "prefill_drive_bytes": 0});
+        assert_eq!(super::why_slow(&much).as_deref(), Some("Last read took 28 s (44K tokens)"));
+        let first = json!({"resumed_from": "none", "prefill_tokens": 4517, "prefill_seconds": 6.62, "prefill_drive_bytes": 2_684_354_560u64});
+        assert_eq!(super::why_slow(&first).as_deref(), Some("Last read took 6.6 s (4,517 tokens, 2.5 GB from the drive)"));
+        let ordinary = json!({"resumed_from": "live", "prefill_tokens": 382, "prefill_seconds": 1.86, "prefill_drive_bytes": 1_843_191_808u64});
+        assert_eq!(super::why_slow(&ordinary), None);
+        assert_eq!(super::why_slow(&json!({})), None, "a server that says nothing of it");
+        let mut known = std::collections::HashMap::new();
+        let session = std::path::Path::new("s.jsonl");
+        super::remember_slow(&mut known, Some(session), Some(&much));
+        assert!(known.contains_key(session));
+        super::remember_slow(&mut known, Some(session), Some(&ordinary));
+        assert!(known.is_empty(), "an ordinary request takes the reason away");
+        assert_eq!((super::grouped(0), super::grouped(999), super::grouped(1000), super::grouped(1234567)), ("0".into(), "999".into(), "1,000".into(), "1,234,567".into()));
+    }
+}
+
+#[cfg(test)]
 mod app_line_tests {
     /// A trajectory says which build of the app made a connection, and to what.
     #[test]
@@ -19206,6 +19520,54 @@ mod read_folder_words_tests {
         assert!(work.words().contains("12"));
         work.stopping = true;
         assert!(work.words().contains("undoing"));
+    }
+}
+
+/// What the page says of the explore helper's model while nothing is to be said of its connection.
+const HELPER_WORDS: &str = "The explore tool's helper reads files and reports what it found. Another model here leaves the conversation's model and its cache alone; a cloud model is sent what the helper reads.";
+
+/// A Claude connection's client, its model and that model's context.
+fn anthropic_client(provider: &ProviderConfig) -> Result<(Anthropic, String, u64), String> {
+    let key = provider.key()?.ok_or(t("Claude needs an API key"))?;
+    let url = if provider.base_url.is_empty() { anthropic::DEFAULT_URL } else { &provider.base_url };
+    let client = Anthropic::new(url, key)?;
+    let model = if provider.model.is_empty() { anthropic::DEFAULT_MODEL.to_string() } else { provider.model.clone() };
+    let window = client.context_of(&model)?;
+    Ok((client, model, window))
+}
+
+/// A server's client, with what the server says of itself set on it, and that.
+fn described(mut client: Client) -> Result<(Client, llm::ServerInfo), String> {
+    let info = client.describe()?;
+    client.replay_reasoning = info.straydog;
+    client.suppresses_letters = info.suppresses_letters;
+    client.tool_writing = info.tool_writing;
+    client.image_digests = info.image_digests;
+    client.app_role = info.app_role();
+    client.vision = info.vision;
+    Ok((client, info))
+}
+
+/// The explore helper's own connection: its provider, model and context. A server is not waited for while it loads; it is used once it answers.
+fn helper_client(provider: &ProviderConfig) -> Result<(Arc<dyn Provider>, String, u64), String> {
+    match provider.kind {
+        Kind::Anthropic => anthropic_client(provider).map(|(client, model, window)| (Arc::new(client) as Arc<dyn Provider>, model, window)),
+        Kind::Server => {
+            let (client, info) = described(Client::new(&provider.base_url, provider.key()?)?)?;
+            let model = if provider.model.is_empty() { info.model } else { provider.model.clone() };
+            Ok((Arc::new(client), model, info.context))
+        }
+        Kind::Codex => {
+            crate::machine::refresh_path();
+            let client = Codex::default();
+            let model = if provider.model.is_empty() {
+                client.models().map_err(|error| error.to_string())?.into_iter().next().ok_or_else(|| t("this plan offers no models").to_string())?
+            } else {
+                provider.model.clone()
+            };
+            Ok((Arc::new(client), model, codex::context_fallback()))
+        }
+        Kind::Embedded => Err(t("the PC's own engine is the conversation's").to_string()),
     }
 }
 

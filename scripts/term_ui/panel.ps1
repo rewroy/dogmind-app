@@ -19,7 +19,7 @@ $displays = if ($env:TERM_UI_DISPLAYS) { $env:TERM_UI_DISPLAYS -split ',' } else
 foreach ($display in $displays) {
   $theme = if ($display -eq 'en') { 'dark' } else { 'light' }
   # (as a file from the Terminal view would have it: that view, and the Command Prompt as the shell last chosen)
-  $data = New-Data "panel-$display" -Display $display -Theme $theme -Extra @{ providers = @(@{ name = 'Homelab'; kind = 'server'; base_url = $env:TERM_UI_SERVER }); center_view = 'terminal'; terminal_shell = 'cmd' }
+  $data = New-Data "panel-$display" -Display $display -Theme $theme -Extra @{ providers = @(@{ name = 'Server'; kind = 'server'; base_url = $env:TERM_UI_SERVER }); center_view = 'terminal'; terminal_shell = 'cmd' }
   $a = Start-App -Data $data -Width 1280 -Height 860 -Env $envs
   try {
     Start-Sleep -Milliseconds 900

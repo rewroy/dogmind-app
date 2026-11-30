@@ -67,7 +67,7 @@ pub fn engine_on_this_machine(here: bool) {
 /// Whether a page draws with WebGL, from its HTML and the scripts of its own it loads: a context of it named, or a library that draws with it (three.js by its
 /// file or its import name, Babylon.js, PixiJS, A-Frame, regl).
 fn draws_webgl(texts: &[String]) -> bool {
-    let pattern = Regex::new(r#"(?i)webgl|three(\.module)?(\.min)?\.js|from\s*["']three["']|["']three["']\s*:|babylon|pixi(\.min)?\.js|aframe(\.min)?\.js|\bregl\b"#).expect("the pattern is valid");
+    let pattern = { static WEBGL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); WEBGL.get_or_init(|| Regex::new(r#"(?i)webgl|three(\.module)?(\.min)?\.js|from\s*["']three["']|["']three["']\s*:|babylon|pixi(\.min)?\.js|aframe(\.min)?\.js|\bregl\b"#).expect("the pattern is valid")) };
     texts.iter().any(|text| pattern.is_match(text))
 }
 const FLAGS: &str = "--headless=new --no-sandbox --no-first-run --disable-background-networking --disable-sync --disable-component-update --disable-features=msWindowsTaskManager,DisableLoadExtensionCommandLineSwitch --enable-logging=stderr --log-level=0 --allow-file-access-from-files";
@@ -94,15 +94,24 @@ fn view_window(width: u32, height: u32, virtual_screen: bool) -> String {
 }
 
 /// The command line of a run that dumps the page's DOM, as the sandbox's shell is given it: `%TEMP%` is the container's own folder, where the run's profile is.
-fn page_line(program: &Path, flags: &str, virtual_screen: bool, wait: u64, profile: &str, address: &str) -> String {
-    let window = if virtual_screen { view_window(1280, 800, true) } else { "--window-size=1280,800".to_string() };
-    format!("\"{}\" {flags} {window} --virtual-time-budget={wait} --user-data-dir=\"%TEMP%\\{profile}\" --dump-dom \"{address}\"", program.display())
+/// With `shot`, the same run takes the page's picture into it as well, as the DOM is dumped. `size`: the screen the page is read on, where there is a
+/// virtual one (the desktop's, or the one view asked for); without one, the desktop window.
+fn page_line(program: &Path, flags: &str, virtual_screen: bool, size: (u32, u32), wait: u64, profile: &str, address: &str, shot: Option<&Path>) -> String {
+    let window = if virtual_screen { view_window(size.0, size.1, true) } else { "--window-size=1280,800".to_string() };
+    let shot = shot.map_or(String::new(), |shot| format!(" --screenshot=\"{}\"", shot.display()));
+    format!("\"{}\" {flags} {window} --virtual-time-budget={wait} --user-data-dir=\"%TEMP%\\{profile}\"{shot} --dump-dom \"{address}\"", program.display())
 }
 
 /// The command line of a run that takes a picture of `frame` (a path) into `shot`, in a window of `window`.
 fn shot_line(program: &Path, flags: &str, window: &str, wait: u64, profile: &str, shot: &Path, frame: &str) -> String {
     format!("\"{}\" {flags} {window} --virtual-time-budget={wait} --user-data-dir=\"%TEMP%\\{profile}\" --screenshot=\"{}\" \"{frame}\"", program.display(), shot.display())
 }
+
+/// The narrowest view whose page is read at its own size; a phone's is read at the desktop's and pictured in a frame, as a window is no narrower than
+/// about 500 pixels.
+const LEAST_READ_WIDTH: u32 = 600;
+/// The tallest screen a page is read on.
+const MOST_READ_HEIGHT: u32 = 1600;
 
 /// How long a page runs before it is read, unless the model asks for longer, for an animation, and the most it may.
 const WAIT_MS: u64 = 1500;
@@ -463,8 +472,10 @@ fn utf8_declared(html: &str) -> String {
     if content_type.is_match(html) {
         return content_type.replace(html, "${1}charset=utf-8").into_owned();
     }
-    let place = |pattern: &str| Regex::new(pattern).ok().and_then(|pattern| pattern.find(html).map(|found| found.end()));
-    let at = place(r"(?i)<head(?:\s[^>]*)?>").or_else(|| place(r"(?i)<html(?:\s[^>]*)?>")).or_else(|| place(r"(?i)^\s*<!doctype[^>]*>")).unwrap_or(0);
+    // (where it goes: after the head's tag, else the html's, else the doctype; each pattern built once)
+    static PLACES: std::sync::OnceLock<[Regex; 3]> = std::sync::OnceLock::new();
+    let places = PLACES.get_or_init(|| [r"(?i)<head(?:\s[^>]*)?>", r"(?i)<html(?:\s[^>]*)?>", r"(?i)^\s*<!doctype[^>]*>"].map(|pattern| Regex::new(pattern).expect("the pattern is valid")));
+    let at = places.iter().find_map(|pattern| pattern.find(html).map(|found| found.end())).unwrap_or(0);
     format!("{}<meta charset=\"utf-8\">{}", &html[..at], &html[at..])
 }
 
@@ -870,7 +881,18 @@ struct Needs {
 }
 
 fn attribute(tag: &str, name: &str) -> Option<String> {
-    let pattern = Regex::new(&format!(r#"(?i)\b{name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)).expect("the pattern is valid");
+    // (the four names asked for, each built once; another is built as it is asked for)
+    static NAMES: std::sync::OnceLock<[(&str, Regex); 4]> = std::sync::OnceLock::new();
+    let shape = |name: &str| Regex::new(&format!(r#"(?i)\b{name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)).expect("the pattern is valid");
+    let names = NAMES.get_or_init(|| ["type", "rel", "href", "src"].map(|name| (name, shape(name))));
+    let built;
+    let pattern = match names.iter().find(|(known, _)| *known == name) {
+        Some((_, pattern)) => pattern,
+        None => {
+            built = shape(name);
+            &built
+        }
+    };
     let found = pattern.captures(tag)?;
     Some(found.get(1).or(found.get(2)).or(found.get(3))?.as_str().to_string())
 }
@@ -920,7 +942,7 @@ fn follow(file: &Path, map: &[(String, String)], imports: &mut ModuleImports, ro
 }
 
 fn imports_of(text: &str, folder: &Path, map: &[(String, String)], imports: &mut ModuleImports, root: &Path, scan: ModuleScan) {
-    let pattern = Regex::new(r#"(?m)(?:^|[\s;])(?:import|export)\s[^'"\n;]*?from\s*['"]([^'"]+)['"]|(?:^|[\s;])import\s*['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]"#).expect("the pattern is valid");
+    let pattern = { static IMPORTS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); IMPORTS.get_or_init(|| Regex::new(r#"(?m)(?:^|[\s;])(?:import|export)\s[^'"\n;]*?from\s*['"]([^'"]+)['"]|(?:^|[\s;])import\s*['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]"#).expect("the pattern is valid")) };
     for found in pattern.captures_iter(text) {
         let Some(name) = found.get(1).or(found.get(2)).or(found.get(3)) else { continue };
         // Map targets are relative to the page that declares the map; other imports are relative to the importing module.
@@ -946,7 +968,7 @@ fn inspect_page(page: &Path, scan: ModuleScan) -> Needs {
     let mut needs = Needs::default();
     let Ok((text, _)) = page_text(page) else { return needs };
     let root = page.parent().unwrap_or(Path::new("."));
-    let scripts = Regex::new(r"(?is)<script\b([^>]*)>(.*?)</script\s*>").expect("the pattern is valid");
+    let scripts = { static SCRIPTS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); SCRIPTS.get_or_init(|| Regex::new(r"(?is)<script\b([^>]*)>(.*?)</script\s*>").expect("the pattern is valid")) };
     let mut map = Vec::new();
     for found in scripts.captures_iter(&text) {
         if attribute(&found[1], "type").is_some_and(|kind| kind.eq_ignore_ascii_case("importmap")) {
@@ -957,7 +979,7 @@ fn inspect_page(page: &Path, scan: ModuleScan) -> Needs {
             }
         }
     }
-    let links = Regex::new(r"(?is)<link\b[^>]*>").expect("the pattern is valid");
+    let links = { static LINKS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); LINKS.get_or_init(|| Regex::new(r"(?is)<link\b[^>]*>").expect("the pattern is valid")) };
     for link in links.find_iter(&text) {
         if attribute(link.as_str(), "rel").is_some_and(|rel| rel.eq_ignore_ascii_case("stylesheet")) {
             match attribute(link.as_str(), "href") {
@@ -1061,8 +1083,8 @@ const NO_SOUND_YET: &str = "The AudioContext was not allowed to start";
 const SOUND_NOTE: &str = "(The AudioContext line is the browser's rule that sound waits for a person's tap, click or key. Those of steps are not a person's to the browser, so it comes whatever the page does: a page that creates or resumes its AudioContext in a handler of a person's input plays in a real browser.)\n";
 
 fn console_lines(err: &str, folder_url: &str) -> Vec<String> {
-    let start = Regex::new(r#"INFO:CONSOLE:\d+\] "(.*)"#).expect("the pattern is valid");
-    let end = Regex::new(r#"^(.*)", source: (.*) \((\d+)\)\s*$"#).expect("the pattern is valid");
+    let start = { static CONSOLE_START: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); CONSOLE_START.get_or_init(|| Regex::new(r#"INFO:CONSOLE:\d+\] "(.*)"#).expect("the pattern is valid")) };
+    let end = { static CONSOLE_END: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); CONSOLE_END.get_or_init(|| Regex::new(r#"^(.*)", source: (.*) \((\d+)\)\s*$"#).expect("the pattern is valid")) };
     let (mut lines, mut open): (Vec<String>, Option<String>) = (Vec::new(), None);
     let finish = |text: &str, source: &str, line: &str, lines: &mut Vec<String>| {
         if source.starts_with("chrome-extension:") || source.starts_with("chrome:") || source.starts_with("edge:") {
@@ -1307,7 +1329,7 @@ fn left_words(left: &Left, base_url: &str, copy: &str, page_name: &str) -> Strin
 
 /// The title and the words a person would read, from the page as its scripts left it.
 fn shown(dom: &str) -> (String, String) {
-    let title = Regex::new(r"(?is)<title[^>]*>(.*?)</title\s*>").expect("the pattern is valid").captures(dom).map_or(String::new(), |found| found[1].trim().to_string());
+    let title = { static TITLE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); TITLE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title\s*>").expect("the pattern is valid")) }.captures(dom).map_or(String::new(), |found| found[1].trim().to_string());
     (title, visible_text(dom))
 }
 
@@ -1326,7 +1348,7 @@ enum EndOfRun {
 
 /// The browser's own reason for a page it could not load, as its log says it: a net error, or a file error.
 fn load_failure(log: &str) -> Option<String> {
-    let found = Regex::new(r"(?:net::)?ERR_[A-Z0-9_]{4,}").expect("the pattern is valid").find(log)?;
+    let found = { static LOAD_FAILURE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); LOAD_FAILURE.get_or_init(|| Regex::new(r"(?:net::)?ERR_[A-Z0-9_]{4,}").expect("the pattern is valid")) }.find(log)?;
     Some(found.as_str().to_string())
 }
 
@@ -1626,6 +1648,15 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
     };
     // (how long the last run that read the page took, for what is said of a picture that took too long)
     let read_took = std::cell::Cell::new(Duration::ZERO);
+    // A check of one view has its picture taken by the read's own run: the read is of the same page (the copy with its steps or its reading script) on a
+    // screen of the view's size, and a run of its own was a start of the browser more, 1 to 2 s on a page of nothing and some 7 s in the owner's records (66
+    // picture runs of checks of the desktop alone, 441 s), most of them one after the read, as steps at a long wait take theirs after it. A view of another
+    // size is read at that size, as asked, rather than at the desktop's (two such checks, 1872x902 and 1400x680, had both their picture runs stopped at the
+    // limit, and no picture). Not a phone's width, under 600: the read stays at the desktop's, and the view's picture is taken in a frame as before; nor a
+    // screen taller than [`MOST_READ_HEIGHT`]. Where no virtual screen gives the page a size, every picture is taken as before.
+    let read_view = views.first().filter(|view| views.len() == 1 && (LEAST_READ_WIDTH..=2560).contains(&view.width) && view.height <= MOST_READ_HEIGHT && virtual_screen && ours.is_some());
+    let read_size = read_view.map_or((1280, 800), |view| (view.width, view.height));
+    let read_shot = read_view.and_then(|_| temp.as_deref().map(|temp| temp.join(shot_of(&next_run()))));
     // The page read, at `run_wait` of its time: its DOM, what the browser said, whether it was read, how the last run ended (`exit code 0x0`, `timed out`) and as what.
     // `once`: a read that is a chance and no more (steps read again at the longest wait): one run, and one that does not end well is no failure of the GPU's
     // and is not tried again on the CPU. Counted as one, it turned every later check of a run to the CPU, where that page's runs were stopped at their limit.
@@ -1644,7 +1675,10 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
             let started = std::time::Instant::now();
             let profile = profiles.next();
             let gpu_run = on_gpu.load(Ordering::Relaxed);
-            let line = page_line(&program, &browser_flags(), virtual_screen, run_wait, &profile, &address);
+            if let Some(shot) = &read_shot {
+                let _ = std::fs::remove_file(shot);
+            }
+            let line = page_line(&program, &browser_flags(), virtual_screen, read_size, run_wait, &profile, &address, read_shot.as_deref());
             let done = crate::sandbox::run_browser(&line, &cwd, workspace, limit, cancel)?;
             (dom, err) = (crate::sandbox::decode(&done.stdout), browser_stderr(&done.stderr));
             #[cfg(debug_assertions)]
@@ -1764,6 +1798,20 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
         taken
     };
     let take = &take;
+    // The picture the read's run took (`read_shot`), as a view's own run would have given it; none where that run took none, and the view's own run takes it.
+    let picture_of_read = |err: &str| -> Option<Taken> {
+        let (shot, ours, view) = (read_shot.as_ref()?, ours.as_deref()?, views.first()?);
+        let whole = written_by_the_sandbox(shot).ok().and_then(|bytes| crate::images::decode_picture(&bytes).ok());
+        let _ = std::fs::remove_file(shot);
+        let whole = whole?;
+        let tag = view.label.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        let picture = ours.join(format!("dogmind-page-{taken_at}-{tag}.png"));
+        crate::temp_writes::place_for(ours, &picture).ok()?;
+        whole.crop_imm(0, 0, view.width, view.height).save_with_format(&picture, image::ImageFormat::Png).ok()?;
+        let said_there = page_console(err, &base_url, page.as_deref().zip(copy_name.as_deref()));
+        Some(Taken { picture: Some(picture), hangs: 0, limit: Duration::ZERO, said_there, stopped: false, runs: Vec::new() })
+    };
+    let picture_of_read = &picture_of_read;
     std::thread::scope(|scope| -> Result<String, String> {
         // The pictures need nothing of the read but its wait: they are taken with it, each view in a run of its own, [`AT_ONCE`] runs at a time. A picture
         // taken at a wait the read then leaves is taken again.
@@ -1772,6 +1820,13 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
                 return Vec::new();
             }
             views.iter().map(|view| scope.spawn(move || take(view, wait))).collect()
+        };
+        // (after a read: its own picture where it took one, and otherwise each view's run)
+        let start_after = |wait: u64, err: Option<&str>| -> Vec<std::thread::ScopedJoinHandle<'_, Taken>> {
+            match err.and_then(picture_of_read) {
+                Some(taken) => vec![scope.spawn(move || taken)],
+                None => start(wait),
+            }
         };
         // (what was being taken, ended and waited for; the turn stopped meanwhile ends it too)
         let ended = |handles: Vec<std::thread::ScopedJoinHandle<'_, Taken>>, end_now: bool| -> Vec<Taken> {
@@ -1794,14 +1849,14 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
         let read_with_pictures = |wait: u64, once: bool| {
             // A single GPU-rendered view can take its picture alongside the read even for long steps.
             // Check again on a retry, since the first run may have switched to the CPU.
-            let beside = !long_steps || (views.len() == 1 && on_gpu.load(Ordering::Relaxed));
+            let beside = read_shot.is_none() && (!long_steps || (views.len() == 1 && on_gpu.load(Ordering::Relaxed)));
             read_ms.store(u64::MAX, Ordering::Relaxed);
             let reading = slots.take(&never);
             let pictures = if beside { start(wait) } else { Vec::new() };
             let read = read_at(run_wait_of(wait), once);
             read_ms.store(read_took.get().as_millis() as u64, Ordering::Relaxed);
             let kept = reading.filter(|_| !beside || read_took.get() > SLOW_READ);
-            let pictures = if beside { pictures } else { start(wait) };
+            let pictures = if beside { pictures } else { start_after(wait, read.as_ref().ok().filter(|read| read.2).map(|read| read.1.as_str())) };
             (read, pictures, kept)
         };
         let (read, mut pictures, mut kept) = read_with_pictures(wait, false);
@@ -1869,7 +1924,7 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
                 _ => stopped_again = true,
             }
             stop.store(false, Ordering::Relaxed);
-            pictures = start(wait);
+            pictures = if stopped_again { start(wait) } else { start_after(wait, Some(err.as_str())) };
         }
         let mut console = console_lines(&err, &base_url);
         let (mut steps_said, mut steps_lost) = (String::new(), None);
@@ -1932,7 +1987,7 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
         // (the words that the page the steps left said at their end are not of the page that is shown)
         let seen = copy_name.as_ref().filter(|_| steps.is_none() || steps_left(&err).is_none()).and_then(|_| steps_text(&err));
         let cdn = fetched.map(|fetched| CdnWords { loaded: fetched.loaded, files: fetched.files, refused: fetched.refused });
-        let reading = Reading { not_loaded, steps_lost, read_view_note: read_view_note(&views, virtual_screen), seen, timed_out: how == "timed out", cdn, on_gpu: on_gpu.load(Ordering::Relaxed) };
+        let reading = Reading { not_loaded, steps_lost, read_view_note: if read_view.is_some() { None } else { read_view_note(&views, virtual_screen) }, seen, timed_out: how == "timed out", cdn, on_gpu: on_gpu.load(Ordering::Relaxed) };
         let said = format!("{}{wait_cut}{shortened}{steps_said}", report(&name, browser_name, finished, needs.as_ref(), &console, &dom, &reading));
         if !finished {
             ended(pictures, true);
@@ -3003,6 +3058,39 @@ mod tests {
         assert_eq!(desktop.get_pixel(1260, 20).0, [0xcc, 0x33, 0x33]);
     }
 
+    /// With the real browser, in the real sandbox: one view of its own size, a wide one, is read at that size, and its picture comes from the read's run,
+    /// with steps and without; a phone's width alone is read at the desktop's and pictured in a run of its own, as before.
+    #[test]
+    #[ignore = "starts Edge in the sandbox"]
+    fn one_view_is_read_at_its_size_and_pictured_by_the_read() {
+        let data = crate::in_container::tempdir().unwrap();
+        crate::workspace_grants::use_test_folder(data.path());
+        let (dir, _) = page(&[("index.html", "<!DOCTYPE html><title>w</title><style>body{margin:0}.w{height:40px;background:#cc3333}</style><div class=w id=w></div><button id=b onclick=\"document.getElementById('w').style.background='#3366cc'\">b</button><script>console.log('width ' + innerWidth + 'x' + innerHeight)</script>")]);
+        if !browser().is_some_and(|(program, _)| supports_virtual_screen(&program)) {
+            return;
+        }
+        for steps in [None, Some("await click('#b');")] {
+            let mut arguments = serde_json::json!({"path": "index.html", "views": ["1400x680"]});
+            if let Some(steps) = steps {
+                arguments["steps"] = serde_json::json!(steps);
+            }
+            forget_runs();
+            let said = check_page(&arguments, dir.path(), &AtomicBool::new(false)).unwrap();
+            let runs: Vec<&str> = take_runs().iter().map(|run| run.of).collect();
+            assert_eq!(runs, ["page"], "one run for the read and its picture: {said}");
+            assert!(said.contains("width 1400x680") && !said.contains("read at 1280x800"), "read at the view's size: {said}");
+            let path = said.lines().find(|line| line.starts_with("How it looks at 1400x680 ")).and_then(|line| line.split("`read_file` ").nth(1)).map(PathBuf::from).unwrap_or_else(|| panic!("{said}"));
+            let picture = image::open(path).unwrap().to_rgb8();
+            assert_eq!((picture.width(), picture.height()), (1400, 680));
+            let color = if steps.is_some() { [0x33, 0x66, 0xcc] } else { [0xcc, 0x33, 0x33] };
+            assert_eq!(picture.get_pixel(1380, 20).0, color, "across the whole width, and as the steps left it: {said}");
+        }
+        forget_runs();
+        let phone = check_page(&serde_json::json!({"path": "index.html", "views": ["mobile"]}), dir.path(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(take_runs().iter().map(|run| run.of).collect::<Vec<_>>(), ["page", "picture"], "{phone}");
+        assert!(phone.contains("read at 1280x800"), "{phone}");
+    }
+
     /// With the real browser, in the real sandbox: what a page hides is not in what it shows, with steps and without them. (A style sheet that hides by class is known to the browser, which says
     /// the words in both; the DOM alone does not know it.)
     #[test]
@@ -3393,14 +3481,15 @@ mod tests {
         let said = check_page(&serde_json::json!({"path": "self.html", "steps": "console.log('steps ran');", "views": ["mobile"]}), dir.path(), &AtomicBool::new(false)).unwrap();
         println!("{said}");
         assert_eq!(said.matches("steps ran").count(), 1, "{said}");
-        let started = std::time::Instant::now();
         let said = check_page(&serde_json::json!({"path": "plain.html", "steps": "console.log('before'); const again = () => location.reload(); await again(); console.log('after');", "views": ["mobile"]}), dir.path(), &AtomicBool::new(false)).unwrap();
         println!("{said}");
         // (the load that follows the reload finds no part due, and runs nothing: each line once, and no loop to the end of the browser's time)
         assert!(said.matches(": before
 ").count() == 1 && said.matches(": after
 ").count() == 1 && !said.contains("crashed"), "{said}");
-        assert!(started.elapsed() < Duration::from_secs(40), "it did not loop until the browser was stopped");
+        // (a loop to the end of the browser's time is said, not timed: "NOT CHECKED", the browser stopped with the steps going or begun again and
+        // again. Timed from before the check, Edge's start in the sandbox was on the clock, and it took over 40 s beside the other browser tests)
+        assert!(!said.contains("NOT CHECKED"), "it did not loop until the browser was stopped: {said}");
         // a page that clears what the steps keep and reloads itself over and over does loop: that is said as the page's doing, not as the browser's crash
         let said = check_page(&serde_json::json!({"path": "loop.html", "steps": "console.log('x');", "views": ["mobile"]}), dir.path(), &AtomicBool::new(false)).unwrap();
         println!("{said}");
@@ -3490,9 +3579,9 @@ mod tests {
             let profile = profiles.next();
             let line = match mode.as_str() {
                 "shot" => shot_line(&program, &flags, &view_window(1280, 800, false), wait, &profile, &shot, &frame.display().to_string()),
-                "steps" => page_line(&program, &flags, supports_virtual_screen(&program), 2 * wait, &profile, &steps_copy.display().to_string()),
-                "read" => page_line(&program, &flags, supports_virtual_screen(&program), wait + READ_MARGIN_MS, &profile, &read_copy.display().to_string()),
-                _ => page_line(&program, &flags, supports_virtual_screen(&program), wait, &profile, &index.display().to_string()),
+                "steps" => page_line(&program, &flags, supports_virtual_screen(&program), (1280, 800), 2 * wait, &profile, &steps_copy.display().to_string(), None),
+                "read" => page_line(&program, &flags, supports_virtual_screen(&program), (1280, 800), wait + READ_MARGIN_MS, &profile, &read_copy.display().to_string(), None),
+                _ => page_line(&program, &flags, supports_virtual_screen(&program), (1280, 800), wait, &profile, &index.display().to_string(), None),
             };
             let started = std::time::Instant::now();
             // (as the check runs it, when asked to with DOGMIND_PROBE_LIKE_THE_CHECK: with the limit its wait gives, and a run that hung tried once more)
