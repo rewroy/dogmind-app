@@ -16799,6 +16799,13 @@ unsafe extern "system" fn diff_procedure(window: HWND, message: u32, wparam: WPA
             EndPaint(window, &paint);
             0
         }
+        // (a picture of the window asked of it: as it paints, on the device it is given)
+        WM_PRINTCLIENT => {
+            if client.right > 0 && client.bottom > 0 {
+                app.paint_diff(wparam as HDC, client);
+            }
+            0
+        }
         WM_MOUSEWHEEL => {
             app.diff_wheel(wparam);
             0
