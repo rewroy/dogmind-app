@@ -3481,14 +3481,15 @@ mod tests {
         let said = check_page(&serde_json::json!({"path": "self.html", "steps": "console.log('steps ran');", "views": ["mobile"]}), dir.path(), &AtomicBool::new(false)).unwrap();
         println!("{said}");
         assert_eq!(said.matches("steps ran").count(), 1, "{said}");
-        let started = std::time::Instant::now();
         let said = check_page(&serde_json::json!({"path": "plain.html", "steps": "console.log('before'); const again = () => location.reload(); await again(); console.log('after');", "views": ["mobile"]}), dir.path(), &AtomicBool::new(false)).unwrap();
         println!("{said}");
         // (the load that follows the reload finds no part due, and runs nothing: each line once, and no loop to the end of the browser's time)
         assert!(said.matches(": before
 ").count() == 1 && said.matches(": after
 ").count() == 1 && !said.contains("crashed"), "{said}");
-        assert!(started.elapsed() < Duration::from_secs(40), "it did not loop until the browser was stopped");
+        // (a loop to the end of the browser's time is said, not timed: "NOT CHECKED", the browser stopped with the steps going or begun again and
+        // again. Timed from before the check, Edge's start in the sandbox was on the clock, and it took over 40 s beside the other browser tests)
+        assert!(!said.contains("NOT CHECKED"), "it did not loop until the browser was stopped: {said}");
         // a page that clears what the steps keep and reloads itself over and over does loop: that is said as the page's doing, not as the browser's crash
         let said = check_page(&serde_json::json!({"path": "loop.html", "steps": "console.log('x');", "views": ["mobile"]}), dir.path(), &AtomicBool::new(false)).unwrap();
         println!("{said}");

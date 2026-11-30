@@ -1395,7 +1395,7 @@ mod tests {
                 if args.iter().any(|arg| arg == "--check-model") {
                     let at = args.iter().position(|arg| arg == "--config").unwrap();
                     if std::fs::read_to_string(&args[at + 1]).unwrap().contains("slow") {
-                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        std::thread::sleep(std::time::Duration::from_secs(60));
                     }
                     println!("Straydog model ready: Qwen3.8-Flash-Next / ISTA-DASLab / IQ2_XS in C:\\models (3 files)"); return;
                 }
@@ -1435,7 +1435,9 @@ mod tests {
         let started = Instant::now();
         let outcome = stage_with(&release, Some(&running), &settings, data.path(), &stop, &mut fetched);
         assert!(matches!(&outcome, Result::ModelNotReady(reason) if reason == t("The new Straydog model check timed out.")), "{outcome:?}");
-        assert!(started.elapsed() < Duration::from_secs(4), "ended at its limit: {:?}", started.elapsed());
+        // (the check's limit, 1 s, ended it, not the 60 s its program sleeps: the stage's other steps on the clock, the new program's runs (--version,
+        // --dlls) and Defender's first look at it, took 4.8 s beside the crate's other tests where the stage took 2-3 s alone)
+        assert!(started.elapsed() < Duration::from_secs(30), "ended at its limit: {:?}", started.elapsed());
         assert!(selected(data.path()).is_none());
         assert!(root(data.path()).join("v0.1.11/straydog.exe").is_file(), "the update stays where it was put");
         assert!(!root(data.path()).join(FAILED).exists(), "nothing is held against the engine");
