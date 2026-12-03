@@ -228,7 +228,6 @@ const ID_MODE_CHIP: isize = 17;
 const ID_EFFORT_CHIP: isize = 18;
 const ID_KIND_CHIP: isize = 19;
 const ID_BUTTONS: isize = 20; // ..=24
-const ID_DRAFTER: isize = 27;
 const ID_LIST: isize = 30;
 const ID_SIDE: isize = 31;
 const ID_HELP: isize = 35;
@@ -322,6 +321,7 @@ const ID_MCP_REMOVE: isize = 9625;
 const ID_MCP_CANCEL: isize = 9626;
 const ID_VISION: isize = 9903;
 const ID_VISION_DELETE: isize = 9904;
+const ID_DRAFTER_SEGMENT: isize = 9916; // ..+ 3
 const ID_VISION_OFFER: isize = 9905;
 const ID_UPDATE_OFFER: isize = 9906;
 const ID_RELEASE_OFFER: isize = 9907;
@@ -853,6 +853,8 @@ enum Note {
     Git(PathBuf, Option<GitInfo>),
     Setup(SetupLine),
     SetupDone(Result<(), String>),
+    /// The model was set up, and the drafter fetched after it did not come: what to tell the person. It comes after `SetupDone`.
+    DrafterMissed(String),
     /// A file has been looked over, to go with the next message.
     Attached { path: PathBuf, result: Result<dogmind_agent::images::Attachment, String> },
     /// A small copy of a picture, or why there is none.
@@ -1766,6 +1768,17 @@ impl Form {
         self.end_row(height);
     }
 
+    /// Choices side by side in the value's place, on a frame drawn here (`place_segments`).
+    unsafe fn segments(&mut self, words: &str, segments: &[HWND]) {
+        let height = self.s(ds::size::CONTROL);
+        self.label(words, height);
+        let frame = rect(self.value_x(), self.y, self.value_width(), height);
+        self.shapes.push(Shape::Round { area: frame, radius: self.s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(theme::line()) });
+        place_segments(self.fonts.body, self.dpi, frame, segments);
+        self.used.extend_from_slice(segments);
+        self.end_row(height);
+    }
+
     /// A switch with what it does beside it, for rows whose label names something else.
     unsafe fn toggle_beside(&mut self, words: &str, window: HWND, beside: &str) {
         let height = self.s(ds::size::CONTROL);
@@ -2511,7 +2524,8 @@ struct App {
     labels: [String; 4],
     buttons: [HWND; 5],
     kind_chip: HWND,
-    drafter_chip: HWND,
+    /// The faster-writing data: none, MTP's, or the one recommended (DFlash2, where this Straydog fetches it), side by side (`drafter::Pick::ALL`).
+    drafter_segments: [HWND; 3],
     /// Speed first for a PC short of memory: the engine's next start leaves the CPU's low-weight routes out.
     speed_chip: HWND,
     /// Whether the model reads pictures: a switch in a dialog, a choice on the first screens.
@@ -2531,12 +2545,14 @@ struct App {
     panel_log: String,
     progress: Option<f64>,
     kind: Kind,
-    /// For a model not yet there: whether to fetch its drafter with it. Of the model that is there, the settings say.
-    drafter: bool,
-    /// The folder of a drafter being fetched on its own for the model that is there: this download is for it and no more.
-    drafter_fetch: Option<PathBuf>,
+    /// For a model not yet there: which drafter to fetch with it. Of the model that is there, the settings say.
+    drafter_pick: drafter::Pick,
+    /// The folder of a drafter being fetched on its own for the model that is there, and which drafter: this download is for it and no more.
+    drafter_fetch: Option<(PathBuf, drafter::DrafterKind)>,
     /// The faster-writing data is in the settings, and the engine that is running began without it: it starts again once no work is under way.
     drafter_restart_waits: bool,
+    /// The model set up as it was before a setup of its vision file, which rewrites the settings: a DFlash2 drafter they named is put back when it ends (`drafter::keep`).
+    drafter_kept: Option<crate::vision::Installed>,
     // State.
     pending: Option<Approval>,
     tools_running: HashMap<String, (String, String)>,
@@ -3223,6 +3239,31 @@ fn notice_text(shown: &notice::Notice) -> (String, String) {
 unsafe fn place(window: HWND, x: i32, y: i32, width: i32, height: i32) {
     if child_area(window, GetParent(window)) == (x, y, width, height) { return; }
     SetWindowPos(window, std::ptr::null_mut(), x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+}
+
+/// How wide each of a few choices side by side is in `room`: as wide as its words `want`, and what is left shared out evenly; narrower in proportion where they do not fit.
+fn segment_widths(want: &[i32], room: i32) -> Vec<i32> {
+    let total: i32 = want.iter().sum();
+    if want.is_empty() || total <= 0 {
+        return vec![room / want.len().max(1) as i32; want.len()];
+    }
+    if total >= room {
+        return want.iter().map(|wants| (*wants as i64 * room as i64 / total as i64) as i32).collect();
+    }
+    let spare = (room - total) / want.len() as i32;
+    want.iter().map(|wants| wants + spare).collect()
+}
+
+/// Choices side by side in a frame its parent draws (`frame`), as the Appearance page has them: each as wide as `segment_widths` says, in the body font they are written in.
+unsafe fn place_segments(font: HFONT, dpi: u32, frame: RECT, segments: &[HWND]) {
+    let s = |value: i32| scale(dpi, value);
+    let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+    let want: Vec<i32> = segments.iter().map(|segment| text_width(font, &get_text(*segment)) + 2 * s(ds::space::M)).collect();
+    let mut x = frame.left + s(ds::space::HAIR);
+    for (segment, across) in segments.iter().zip(segment_widths(&want, width - s(ds::space::XS))) {
+        place(*segment, x, frame.top + s(ds::space::HAIR), across, height - s(ds::space::XS));
+        x += across;
+    }
 }
 
 /// Where a control stands in its parent, and how large it is.
@@ -7326,7 +7367,13 @@ impl App {
         show(self.provider_down, false);
         // (a PC that cannot run a model is not asked where to keep one)
         let refused = self.panel == Panel::Models && self.refusal.is_some();
-        show(self.drafter_chip, self.panel == Panel::Models && !refused);
+        let drafter_row = self.panel == Panel::Models && !refused && self.drafter_row_shown();
+        for segment in self.drafter_segments {
+            show(segment, false);
+        }
+        for segment in self.drafter_choices() {
+            show(segment, drafter_row);
+        }
         show(self.vram_slider, self.panel == Panel::Models && !refused);
         show(self.context_slider, self.panel == Panel::Models && !refused);
         show(self.speed_chip, self.panel == Panel::Models && !refused);
@@ -7455,10 +7502,14 @@ impl App {
                     place(slider, field_left, top, field_width, row);
                     top += row + s(ds::space::M);
                 }
-                shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: t("Faster-writing data (5 GB)").into(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
-                top += label_row;
-                place(self.drafter_chip, field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
-                top += row + s(ds::space::XS);
+                if self.drafter_row_shown() {
+                    shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: self.drafter_row(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
+                    top += label_row;
+                    let frame = rect(field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
+                    shapes.push(Shape::Round { area: frame, radius: s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(theme::line()) });
+                    place_segments(self.fonts.body, self.dpi, frame, &self.drafter_choices());
+                    top += row + s(ds::space::XS);
+                }
                 shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: t("Speed first (for a PC short of memory)").into(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
                 top += label_row;
                 place(self.speed_chip, field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
@@ -7528,7 +7579,8 @@ impl App {
 
     /// The controls that move between the window and a dialog as they are needed, and those that only a dialog has.
     fn shared_controls(&self) -> Vec<HWND> {
-        let mut all = vec![self.list, self.doc, self.kind_chip, self.drafter_chip, self.speed_chip, self.vision_chip, self.licence_link, self.toggle_display, self.provider_up, self.provider_down, self.vram_slider, self.context_slider];
+        let mut all = vec![self.list, self.doc, self.kind_chip, self.speed_chip, self.vision_chip, self.licence_link, self.toggle_display, self.provider_up, self.provider_down, self.vram_slider, self.context_slider];
+        all.extend(self.drafter_segments);
         all.extend(self.fields);
         all.extend(self.buttons);
         all
@@ -7908,7 +7960,9 @@ impl App {
                 form.field_with_button(t("Where models are kept"), self.fields[0], self.buttons[1]);
                 form.select(t("Graphics memory limit (GB)"), self.vram_slider);
                 form.select(t("Longest conversation (tokens)"), self.context_slider);
-                form.toggle(t("Faster-writing data (5 GB)"), self.drafter_chip);
+                if self.drafter_row_shown() {
+                    form.segments(&self.drafter_row(), &self.drafter_choices());
+                }
                 form.toggle(t("Speed first (for a PC short of memory)"), self.speed_chip);
                 if let Some(words) = self.vision_row() {
                     form.toggle(&words, self.vision_chip);
@@ -9794,7 +9848,7 @@ impl App {
                 self.vram_max_steps = 0;
                 self.context_steps = self.settings.context.map_or(0, |tokens| (tokens / 1024) as i32);
                 self.context_max_steps = 256;
-                self.update_drafter_chip();
+                self.update_drafter_segments();
                 self.update_speed_chip();
                 self.update_vision_chip();
                 set_text(self.vision_delete, t("Delete"));
@@ -10213,10 +10267,9 @@ impl App {
                     DeleteObject(brush);
                     let words = line.text();
                     if !words.is_empty() {
-                        let mut across = SIZE { cx: 0, cy: 0 };
-                        let units: Vec<u16> = words.encode_utf16().collect();
-                        GetTextExtentPoint32W(device, units.as_ptr(), units.len() as i32, &mut across);
-                        let place = rect(text_x - pad, y, (across.cx + 2 * pad).min(width - text_x), row);
+                        // (as wide as `draw_text` draws it)
+                        let across = text_width(self.fonts.code, &words);
+                        let place = rect(text_x - pad, y, (across + 2 * pad).min(width - text_x), row);
                         let brush = CreateSolidBrush(theme::background());
                         FillRect(device, &place, brush);
                         DeleteObject(brush);
@@ -10236,24 +10289,27 @@ impl App {
                         _ => ("", theme::faint()),
                     };
                     draw_text(device, mark, RECT { left: mark_x, right: text_x, top: y, bottom: y + row }, self.fonts.code, mark_color, DT_SINGLELINE | DT_VCENTER);
-                    // What is pushed aside sideways stays behind the numbers.
-                    let clip = CreateRectRgn(text_x, y.max(0), width, (y + row).min(client.bottom));
-                    SelectClipRgn(device, clip);
-                    let mut x = text_x - self.diff_across;
-                    for (text, kind) in &line.runs {
-                        if x > width {
-                            break;
+                    // The line as one layout, from where it is moved sideways to; what is pushed aside stays behind the numbers.
+                    let words = RECT { left: text_x, right: width, top: y, bottom: y + row };
+                    let coloured: Vec<(&str, u32)> = line.runs.iter().map(|(text, kind)| (text.as_str(), colour(*kind))).collect();
+                    if !crate::render::runs(device, words, self.diff_across, &coloured, self.fonts.code) {
+                        // (with GDI, run by run, each as wide as GDI draws it: a run of Japanese in the face that has it)
+                        let clip = CreateRectRgn(text_x, y.max(0), width, (y + row).min(client.bottom));
+                        SelectClipRgn(device, clip);
+                        let mut x = text_x - self.diff_across;
+                        for (text, kind) in &line.runs {
+                            if x > width {
+                                break;
+                            }
+                            let across = width_on(device, self.fonts.code, text);
+                            if x + across >= text_x {
+                                draw_text(device, text, RECT { left: x, right: x + across + s(ds::space::XS), top: y, bottom: y + row }, self.fonts.code, colour(*kind), DT_SINGLELINE | DT_VCENTER);
+                            }
+                            x += across;
                         }
-                        let units: Vec<u16> = text.encode_utf16().collect();
-                        let mut across = SIZE { cx: 0, cy: 0 };
-                        GetTextExtentPoint32W(device, units.as_ptr(), units.len() as i32, &mut across);
-                        if x + across.cx >= text_x {
-                            draw_text(device, text, RECT { left: x, right: x + across.cx + s(ds::space::XS), top: y, bottom: y + row }, self.fonts.code, colour(*kind), DT_SINGLELINE | DT_VCENTER);
-                        }
-                        x += across.cx;
+                        SelectClipRgn(device, std::ptr::null_mut());
+                        DeleteObject(clip);
                     }
-                    SelectClipRgn(device, std::ptr::null_mut());
-                    DeleteObject(clip);
                 }
             }
             y += row;
@@ -11609,14 +11665,7 @@ impl App {
         if self.vision_for_installed().is_some() {
             return None;
         }
-        let entry = unsafe { self.list_selection() }.and_then(|at| self.catalog.get(at))?;
-        let mut total = entry.download_bytes?;
-        if !self.vision_wanted {
-            total = total.saturating_sub(entry.vision_bytes.unwrap_or(0));
-        }
-        if !self.drafter {
-            total = total.saturating_sub(entry.drafter_bytes.unwrap_or(0));
-        }
+        let total = self.chosen_entry()?.download(self.vision_wanted, self.drafter_selected())?;
         Some(tf("{0} to download in all", &[&engine::gb(total)]))
     }
 
@@ -11701,6 +11750,7 @@ impl App {
         };
         self.vision_fetch = true;
         let args = engine::vision_arguments(&installed, &engine::config_path(&self.folder));
+        self.drafter_kept = Some(installed);
         self.run_setup(straydog, args, t("Setting up the vision file...").to_string());
         self.update_vision_chip();
         if self.panel == Panel::Chat {
@@ -11724,56 +11774,110 @@ impl App {
         self.vision_fetch || self.drafter_fetch.is_some()
     }
 
+    /// The row of the list chosen.
+    fn chosen_entry(&self) -> Option<&CatalogEntry> {
+        unsafe { self.list_selection() }.and_then(|at| self.catalog.get(at))
+    }
+
+    /// The model set up and its row of the list, when the Models page is about it.
+    fn installed_entry(&self) -> Option<(crate::vision::Installed, &CatalogEntry)> {
+        let installed = self.vision_for_installed()?;
+        let entry = self.catalog.iter().find(|entry| entry.is(&installed.bundle))?;
+        Some((installed, entry))
+    }
+
     /// The model set up, when the Models page is about it and it has a drafter: its settings say what the row says. Another one chosen is still only a choice, and only the list says
     /// which models have a drafter.
     fn drafter_for_installed(&self) -> Option<crate::vision::Installed> {
-        let installed = self.vision_for_installed()?;
-        self.catalog.iter().find(|entry| entry.is(&installed.bundle)).filter(|entry| entry.drafter_bytes.is_some()).map(|_| installed)
+        self.installed_entry().filter(|(_, entry)| entry.drafter().is_some()).map(|(installed, _)| installed)
     }
 
-    /// Whether the row stands on: as the settings of the model set up say, or the choice made.
-    fn drafter_is_on(&self) -> bool {
-        if self.drafter_fetch.is_some() {
-            return true;
+    /// The row of the list the drafter's row is about: the model set up, when the page is about it, or the one chosen.
+    fn drafter_entry(&self) -> Option<&CatalogEntry> {
+        self.installed_entry().map(|(_, entry)| entry).or_else(|| self.chosen_entry())
+    }
+
+    /// Whether the page has the drafter's row: not for a model the list names no drafter for (only the list says which have one).
+    fn drafter_row_shown(&self) -> bool {
+        !self.drafter_entry().is_some_and(|entry| entry.download_bytes.is_some() && entry.drafter().is_none())
+    }
+
+    /// The choices the row offers, left to right: none and MTP's always, and DFlash2 where this Straydog fetches it for the model, or where the settings name it already.
+    fn drafter_choices(&self) -> Vec<HWND> {
+        let dflash2 = Some(drafter::DrafterKind::Dflash2);
+        let offered = self.drafter_entry().and_then(CatalogEntry::drafter) == dflash2 || self.drafter_selected() == dflash2;
+        self.drafter_segments[..if offered { 3 } else { 2 }].to_vec()
+    }
+
+    /// The drafter the row stands at: the one being fetched for the model set up, the one its settings name, or for a model to come the one chosen.
+    fn drafter_selected(&self) -> Option<drafter::DrafterKind> {
+        if let Some((_, kind)) = &self.drafter_fetch {
+            return Some(*kind);
         }
         match self.drafter_for_installed() {
-            Some(installed) => installed.drafter,
-            None => self.drafter,
+            Some(installed) => installed.drafter_kind(),
+            None => self.drafter_pick.drafter(self.chosen_entry().and_then(CatalogEntry::drafter)),
         }
     }
 
-    unsafe fn update_drafter_chip(&self) {
-        let on = self.drafter_is_on();
-        if self.modal_open {
-            set_button_style(self.drafter_chip, if on { ButtonKind::ToggleOn } else { ButtonKind::Toggle }, theme::background());
-        } else {
-            set_button_style(self.drafter_chip, ButtonKind::Select, theme::background());
-            set_text(self.drafter_chip, if on { t("Build it too (about 5 GB more to download)") } else { t("Leave it out") });
+    /// What DFlash2 takes to download, as the list says it for the model the page is about, or the size of the tensors it is made from.
+    fn dflash2_bytes(&self) -> u64 {
+        self.drafter_entry().and_then(|entry| entry.drafter_download(drafter::DrafterKind::Dflash2)).unwrap_or(drafter::DFLASH2_DOWNLOAD_BYTES)
+    }
+
+    /// What the row is called: with the size of the drafter chosen, DFlash2's as the list says it and MTP's 5 GB, as it always said.
+    fn drafter_row(&self) -> String {
+        match self.drafter_selected() {
+            Some(drafter::DrafterKind::Dflash2) => tf("Faster-writing data ({0})", &[&engine::gb_file(self.dflash2_bytes())]),
+            Some(drafter::DrafterKind::Mtp) => t("Faster-writing data (5 GB)").to_string(),
+            None => t("Faster-writing data").to_string(),
         }
     }
 
-    /// The row used: on the settings of the model set up, or only as a choice for one to come.
-    unsafe fn drafter_clicked(&mut self) {
-        let Some(installed) = self.drafter_for_installed() else {
-            self.drafter = !self.drafter;
-            self.update_drafter_chip();
+    unsafe fn update_drafter_segments(&self) {
+        let chosen = drafter::Pick::of(self.drafter_selected());
+        for ((segment, pick), words) in self.drafter_segments.iter().zip(drafter::Pick::ALL).zip([t("None"), "MTP", t("DFlash2 (recommended)")]) {
+            set_text(*segment, words);
+            set_button_style(*segment, if pick == chosen { ButtonKind::SegmentOn } else { ButtonKind::Segment }, theme::surface());
+        }
+    }
+
+    /// The drafter a setup of `entry` asks for: the one the model set up has, when the page is about it (a setup again keeps it), or else the one chosen for the bundle.
+    fn drafter_for_setup(&self, entry: &CatalogEntry) -> Option<drafter::DrafterKind> {
+        match self.drafter_for_installed() {
+            Some(installed) => installed.drafter_kind(),
+            None => self.drafter_pick.drafter(entry.drafter()),
+        }
+    }
+
+    /// A choice of the row. For the model set up it is done now: the drafter chosen is fetched beside the model while the engine goes on with what it has (a file that is there is checked
+    /// and kept, with no download), goes into the settings on the one line there is for it, and the engine starts again with it once no work is under way; none takes it out of the
+    /// settings, and its file stays. For a model to come it is only the choice.
+    unsafe fn drafter_chosen(&mut self, pick: drafter::Pick) {
+        let Some((installed, recommended)) = self.installed_entry().and_then(|(installed, entry)| Some((installed, entry.drafter()?))) else {
+            self.drafter_pick = pick;
+            self.update_drafter_segments();
             self.layout();
             return;
         };
         if self.setting_up {
             return;
         }
-        if !installed.drafter {
-            // (the engine goes on while it is fetched, and starts again once it has ended and no work is under way)
-            self.start_drafter_setup(&installed);
+        let wanted = pick.drafter(Some(recommended));
+        if wanted == installed.drafter_kind() {
             return;
         }
-        if self.engine_is_busy() {
-            let words = t("That can be done once the work under way has ended.");
-            if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
+        let Some(kind) = wanted else {
+            if self.engine_is_busy() {
+                let words = t("That can be done once the work under way has ended.");
+                if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
+                return;
+            }
+            self.start_drafter_off(&installed);
             return;
-        }
-        self.start_drafter_off(&installed);
+        };
+        let config = std::fs::read_to_string(engine::config_path(&self.folder)).unwrap_or_default();
+        self.start_drafter_setup(drafter::folder_for(&config, &installed, kind), kind);
     }
 
     /// Whether a setup under way keeps an engine from running (see `setup_holds_off_the_engine`).
@@ -11783,17 +11887,16 @@ impl App {
 
     /// The drafter alone for the model that is there, with the progress, the cancel and the going on from where it stopped of the model's own download: its shards are not read again. The
     /// engine keeps running meanwhile. The settings take the drafter in when it is built (`Note::SetupDone`), and the engine starts again with it, when no work is under way.
-    unsafe fn start_drafter_setup(&mut self, installed: &crate::vision::Installed) {
+    unsafe fn start_drafter_setup(&mut self, folder: PathBuf, kind: drafter::DrafterKind) {
         let Some(straydog) = engine::find(&self.settings) else {
             let words = engine::not_found_words();
             if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
             return;
         };
-        let folder = drafter::directory(installed);
-        let args = drafter::fetch_arguments(&folder);
-        self.drafter_fetch = Some(folder);
+        let args = drafter::fetch_arguments(kind, &folder);
+        self.drafter_fetch = Some((folder, kind));
         self.run_setup(straydog, args, t("Getting the faster-writing data...").to_string());
-        self.update_drafter_chip();
+        self.update_drafter_segments();
         if self.panel == Panel::Chat {
             self.layout();
         }
@@ -11826,11 +11929,12 @@ impl App {
         }
     }
 
-    /// The engine's next start has no drafter, and it starts again now. Its file stays where it is: setup never takes one away, and turning the row on again needs no download.
+    /// The engine's next start has no drafter, and it starts again now. Its file stays where it is: setup never takes one away, and choosing it again needs no download.
     unsafe fn start_drafter_off(&mut self, installed: &crate::vision::Installed) {
         match drafter::turn_off(&engine::config_path(&self.folder)) {
             Ok(_) => {
-                let words = tf("The faster-writing data is off. Its file stays in {0}, and turning it on again needs no download.", &[&shown_path(&drafter::directory(installed))]);
+                let folder = installed.drafter.clone().unwrap_or_else(|| drafter::directory(installed, drafter::DrafterKind::Mtp));
+                let words = tf("The faster-writing data is off. Its file stays in {0}, and choosing it again needs no download.", &[&shown_path(&folder)]);
                 if self.panel == Panel::Chat { self.say(&words) } else { self.say_in_panel(&words) }
             }
             Err(error) => {
@@ -11838,7 +11942,7 @@ impl App {
                 return;
             }
         }
-        self.update_drafter_chip();
+        self.update_drafter_segments();
         self.layout();
         if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
             self.engine = None;
@@ -15032,7 +15136,7 @@ impl App {
                         self.offer_context(Some(0));
                         self.update_licence_link();
                         self.update_vision_chip();
-                        self.update_drafter_chip();
+                        self.update_drafter_segments();
                         if self.panel_log == t("Asking Straydog...") { self.panel_log.clear(); }
                     }
                     Err(error) => {
@@ -15239,24 +15343,39 @@ impl App {
                     self.connect();
                 }
             }
+            Note::DrafterMissed(words) => {
+                if self.panel == Panel::Chat { self.say(&words) } else { self.problem_in_panel(&words) }
+                if self.panel == Panel::Models {
+                    self.update_drafter_segments();
+                    self.layout();
+                }
+            }
             Note::SetupDone(result) => {
                 let cancelled = self.setup_cancel.swap(false, Ordering::Relaxed);
                 self.setting_up = false;
                 let was_vision = std::mem::take(&mut self.vision_fetch);
-                let drafter_folder = self.drafter_fetch.take();
-                let was_drafter = drafter_folder.is_some();
+                let drafter_fetched = self.drafter_fetch.take();
+                let was_drafter = drafter_fetched.is_some();
+                let kept = self.drafter_kept.take();
                 if was_vision && result.is_ok() {
                     self.vision_offer = None;
                     self.vision_told = false;
                 }
                 // The drafter that has been built goes into the settings, as setup would have put it, before the engine starts again.
-                let result = match (result, drafter_folder) {
-                    (Ok(()), Some(folder)) => drafter::turn_on(&engine::config_path(&self.folder), &folder).map(|_| ()),
+                let mut result = match (result, drafter_fetched) {
+                    (Ok(()), Some((folder, kind))) => drafter::turn_on(&engine::config_path(&self.folder), &folder, kind).map(|_| ()),
                     (result, _) => result,
                 };
+                // (setup rewrote the settings for the vision file, and has no word for DFlash2: the drafter they named is put back, however the setup ended)
+                if let Some(before) = kept {
+                    let put_back = drafter::keep(&engine::config_path(&self.folder), &before);
+                    if result.is_ok() {
+                        result = put_back.map(|_| ());
+                    }
+                }
                 if self.panel == Panel::Models {
                     self.update_vision_chip();
-                    self.update_drafter_chip();
+                    self.update_drafter_segments();
                 }
                 if self.panel == Panel::Chat {
                     self.layout();
@@ -15356,7 +15475,8 @@ impl App {
             }
         }
         let vision = if self.vision_for_installed().is_some() { self.vision_is_on() } else { self.vision_wanted };
-        let mut args = engine::setup_arguments(entry.bundle.as_ref(), &folder, &engine::config_path(&self.folder), self.drafter_is_on(), vision);
+        let drafter = self.drafter_for_setup(&entry);
+        let mut args = engine::setup_arguments(entry.bundle.as_ref(), &folder, &engine::config_path(&self.folder), drafter, vision);
         // One short of graphics memory is set up only when chosen, and by a Straydog that is told so: it refuses otherwise.
         if !entry.runs {
             if !engine::setup_can_force(&straydog) {
@@ -15380,7 +15500,7 @@ impl App {
             self.engine = None;
         }
         self.show_setup_status(first_words);
-        let (poster, cancel) = (self.poster.clone(), self.setup_cancel.clone());
+        let (poster, cancel, config) = (self.poster.clone(), self.setup_cancel.clone(), engine::config_path(&self.folder));
         std::thread::spawn(move || {
             engine::wait_for_endings();
             let (lines, seen) = channel();
@@ -15397,31 +15517,54 @@ impl App {
             // the engine is not started. (The drafter's fetch uses no card. Looked at anew each time: a person who updated the driver presses the button again.)
             let driver_problem = if crate::drafter::is_fetch(&args) { None } else { engine::driver_problem(true) };
             // (a Straydog older than the app does not know every option: asked of its help, here and not on the window's thread)
+            let dflash_after = driver_problem.is_none() && engine::dflash_after_setup(&straydog, &args);
             let args = if driver_problem.is_some() { args } else { engine::for_this_straydog(&straydog, args) };
-            let mut tries = 0;
-            let result = if let Some(words) = driver_problem { Err(words) } else { loop {
-                let waker = waker.clone();
-                let result = engine::run_setup(&straydog, &args, &lines, &move || waker.wake(), &cancel);
-                // A network that drops goes on by itself: what has arrived stays, and a person may be asleep.
-                match &result {
-                    Err(error) if tries < SETUP_TRIES && engine::setup_may_recover(error) && !cancel.load(Ordering::Relaxed) => {
-                        tries += 1;
-                        let _ = lines.send(SetupLine::Text(tf("The connection dropped. Trying again in {0} seconds, from where it stopped ({1} of {2})...", &[&SETUP_RETRY_SECONDS, &tries, &SETUP_TRIES])));
-                        poster.wake();
-                        let began = std::time::Instant::now();
-                        while began.elapsed().as_secs() < SETUP_RETRY_SECONDS && !cancel.load(Ordering::Relaxed) {
-                            std::thread::sleep(std::time::Duration::from_millis(200));
+            let attempt = |args: &[String]| {
+                let mut tries = 0;
+                loop {
+                    let waker = waker.clone();
+                    let result = engine::run_setup(&straydog, args, &lines, &move || waker.wake(), &cancel);
+                    // A network that drops goes on by itself: what has arrived stays, and a person may be asleep.
+                    match &result {
+                        Err(error) if tries < SETUP_TRIES && engine::setup_may_recover(error) && !cancel.load(Ordering::Relaxed) => {
+                            tries += 1;
+                            let _ = lines.send(SetupLine::Text(tf("The connection dropped. Trying again in {0} seconds, from where it stopped ({1} of {2})...", &[&SETUP_RETRY_SECONDS, &tries, &SETUP_TRIES])));
+                            poster.wake();
+                            let began = std::time::Instant::now();
+                            while began.elapsed().as_secs() < SETUP_RETRY_SECONDS && !cancel.load(Ordering::Relaxed) {
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                            }
+                            if cancel.load(Ordering::Relaxed) {
+                                break Err("cancelled".to_string());
+                            }
                         }
-                        if cancel.load(Ordering::Relaxed) {
-                            break Err("cancelled".to_string());
-                        }
+                        _ => break result,
                     }
-                    _ => break result,
                 }
-            } };
+            };
+            let result = if let Some(words) = driver_problem { Err(words) } else { attempt(&args) };
+            // DFlash2 from a Straydog whose setup does not get it: the model is set up, and its drafter is fetched beside its bundles and put in the settings setup wrote, with the same
+            // progress, cancel and going on, before the engine starts with them. What does not come is said, and the model runs without it: choosing it in the row gets it later.
+            let mut missed = None;
+            if let (Ok(()), true) = (&result, dflash_after) {
+                if let Some(folder) = drafter::dflash2_after_setup(&config) {
+                    let kind = drafter::DrafterKind::Dflash2;
+                    let _ = lines.send(SetupLine::Text(t("Getting the faster-writing data...").to_string()));
+                    poster.wake();
+                    let fetched = attempt(&drafter::fetch_arguments(kind, &folder)).and_then(|()| drafter::turn_on(&config, &folder, kind).map(|_| ()));
+                    missed = match fetched {
+                        Ok(()) => None,
+                        Err(_) if cancel.load(Ordering::Relaxed) => Some(t("The model is set up, without the faster-writing data: choosing it in Settings > Models on this PC gets it.").to_string()),
+                        Err(error) => Some(tf("The model is set up, but its faster-writing data did not come ({0}). Choosing it in Settings > Models on this PC tries again.", &[&error])),
+                    };
+                }
+            }
             drop(lines);
             let _ = relay.join();
             poster.send(Note::SetupDone(result));
+            if let Some(words) = missed {
+                poster.send(Note::DrafterMissed(words));
+            }
         });
     }
 
@@ -15847,7 +15990,7 @@ impl App {
         self.terminal_words();
         self.update_chips();
         self.update_toggles();
-        self.update_drafter_chip();
+        self.update_drafter_segments();
         self.update_speed_chip();
         // (with an empty box from the start, not lit until the first thing is typed and taken back)
         self.update_send_enabled();
@@ -16091,7 +16234,8 @@ unsafe fn with_thin_bar(app: &mut App, window: HWND, base: WNDPROC, message: u32
                 SetCapture(window);
                 return 0;
             }
-            if window == app.side && side_row_at(window, lparam).is_none() {
+            // (a press under the last row is on none: the list would select the last)
+            if (window == app.side || window == app.tree_list) && list_row_at(window, lparam).is_none() {
                 return 0;
             }
         }
@@ -16563,7 +16707,7 @@ fn mix(under: u32, over: u32, cover: f32) -> u32 {
 }
 
 /// LB_ITEMFROMPOINT returns the nearest row even in the empty space below it.
-unsafe fn side_row_at(window: HWND, position: LPARAM) -> Option<usize> {
+unsafe fn list_row_at(window: HWND, position: LPARAM) -> Option<usize> {
     let found = SendMessageW(window, LB_ITEMFROMPOINT, 0, position);
     if (found >> 16) & 0xFFFF != 0 {
         return None;
@@ -16625,8 +16769,8 @@ unsafe extern "system" fn list_subclass(window: HWND, message: u32, wparam: WPAR
             }
             let hover = if message == WM_MOUSELEAVE {
                 None
-            } else if is_side {
-                side_row_at(window, lparam)
+            } else if is_side || is_tree {
+                list_row_at(window, lparam)
             } else {
                 let found = SendMessageW(window, LB_ITEMFROMPOINT, 0, lparam);
                 ((found >> 16) & 0xFFFF == 0).then_some((found & 0xFFFF) as usize)
@@ -16648,11 +16792,10 @@ unsafe extern "system" fn list_subclass(window: HWND, message: u32, wparam: WPAR
             }
             with_thin_bar(app, window, base, message, wparam, lparam)
         }
-        // The files of the folder: a press on a row's own button, a double click, the keys and the menu.
+        // The files of the folder: a press on a row's own button, a double click, the keys and the menu; the empty space under the rows does nothing.
         WM_RBUTTONUP if is_tree => {
-            let found = SendMessageW(window, LB_ITEMFROMPOINT, 0, lparam);
-            if (found >> 16) & 0xFFFF == 0 {
-                app.files_menu((found & 0xFFFF) as usize, ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32));
+            if let Some(index) = list_row_at(window, lparam) {
+                app.files_menu(index, ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32));
             }
             0
         }
@@ -16660,32 +16803,35 @@ unsafe extern "system" fn list_subclass(window: HWND, message: u32, wparam: WPAR
             app.files_menu_from_key();
             0
         }
+        WM_LBUTTONDBLCLK if is_tree && list_row_at(window, lparam).is_none() => 0,
         WM_LBUTTONUP if is_tree && app.bar_grab.is_none() => {
+            let index = list_row_at(window, lparam);
+            if index.is_none() && GetCapture() != window {
+                return 0;
+            }
             let result = CallWindowProcW(base, window, message, wparam, lparam);
-            let found = SendMessageW(window, LB_ITEMFROMPOINT, 0, lparam);
-            if (found >> 16) & 0xFFFF == 0 {
-                app.files_row_clicked((found & 0xFFFF) as usize, (lparam & 0xFFFF) as i16 as i32);
+            if let Some(index) = index {
+                app.files_row_clicked(index, (lparam & 0xFFFF) as i16 as i32);
             }
             result
         }
         WM_LBUTTONDBLCLK if is_tree => {
             let result = CallWindowProcW(base, window, message, wparam, lparam);
-            let found = SendMessageW(window, LB_ITEMFROMPOINT, 0, lparam);
-            if (found >> 16) & 0xFFFF == 0 {
-                app.files_row_double_clicked((found & 0xFFFF) as usize);
+            if let Some(index) = list_row_at(window, lparam) {
+                app.files_row_double_clicked(index);
             }
             result
         }
         WM_KEYDOWN if is_tree && app.files_key(wparam as u16) => 0,
         WM_RBUTTONUP if is_side => {
-            if let Some(index) = side_row_at(window, lparam) {
+            if let Some(index) = list_row_at(window, lparam) {
                 app.on_side_menu(index);
             }
             0
         }
-        WM_LBUTTONDBLCLK if is_side && side_row_at(window, lparam).is_none() => 0,
+        WM_LBUTTONDBLCLK if is_side && list_row_at(window, lparam).is_none() => 0,
         WM_LBUTTONUP if is_side && app.bar_grab.is_none() => {
-            let index = side_row_at(window, lparam);
+            let index = list_row_at(window, lparam);
             if index.is_none() && GetCapture() != window {
                 return 0;
             }
@@ -16795,6 +16941,13 @@ unsafe extern "system" fn diff_procedure(window: HWND, message: u32, wparam: WPA
                 DeleteDC(device);
             }
             EndPaint(window, &paint);
+            0
+        }
+        // (a picture of the window asked of it: as it paints, on the device it is given)
+        WM_PRINTCLIENT => {
+            if client.right > 0 && client.bottom > 0 {
+                app.paint_diff(wparam as HDC, client);
+            }
             0
         }
         WM_MOUSEWHEEL => {
@@ -17290,6 +17443,18 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             0
         }
+        // A file among the Overview's changes: the menu a row of the Files view has.
+        WM_RBUTTONUP if app.panel == Panel::Chat => {
+            let (x, y) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
+            let within = |area: &RECT| x >= area.left && x < area.right && y >= area.top && y < area.bottom;
+            match app.right_hits.iter().find(|(area, _)| within(area)).map(|(_, at)| *at) {
+                Some(at) => {
+                    app.change_menu(at, (x, y));
+                    0
+                }
+                None => DefWindowProcW(window, message, wparam, lparam),
+            }
+        }
         WM_TIMER if wparam == TIMER_SEARCH => {
             app.search_now();
             0
@@ -17481,7 +17646,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                         app.terminal_close(terminal);
                     }
                 }
-                ID_DRAFTER => app.drafter_clicked(),
+                _ if (ID_DRAFTER_SEGMENT..ID_DRAFTER_SEGMENT + 3).contains(&id) => app.drafter_chosen(drafter::Pick::ALL[(id - ID_DRAFTER_SEGMENT) as usize]),
                 ID_SPEED_FIRST => {
                     app.settings.speed_first = !app.settings.speed_first;
                     app.save();
@@ -17712,7 +17877,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     app.offer_context(selected);
                     app.update_licence_link();
                     app.update_vision_chip();
-                    app.update_drafter_chip();
+                    app.update_drafter_segments();
                     app.layout();
                 }
                 ID_LIST if code == LBN_DBLCLK as usize && app.panel == Panel::Sessions => app.on_button(0),
@@ -19115,7 +19280,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             labels: std::array::from_fn(|_| String::new()),
             buttons: std::array::from_fn(|at| make_button(window, ID_BUTTONS + at as isize, "", ButtonKind::Secondary, theme::background())),
             kind_chip: make_button(window, ID_KIND_CHIP, "", ButtonKind::Select, theme::background()),
-            drafter_chip: make_button(window, ID_DRAFTER, "", ButtonKind::Chip, theme::background()),
+            drafter_segments: std::array::from_fn(|at| make_button(window, ID_DRAFTER_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
             speed_chip: make_button(window, ID_SPEED_FIRST, "", ButtonKind::Chip, theme::background()),
             vision_chip: make_button(window, ID_VISION, "", ButtonKind::Chip, theme::background()),
             vision_delete: make_button(pane, ID_VISION_DELETE, "", ButtonKind::Secondary, theme::background()),
@@ -19130,9 +19295,10 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             panel_log: String::new(),
             progress: None,
             kind: Kind::Server,
-            drafter: true,
+            drafter_pick: drafter::Pick::Recommended,
             drafter_fetch: None,
             drafter_restart_waits: false,
+            drafter_kept: None,
             pending: None,
             tools_running: HashMap::new(),
             running: false,
@@ -19575,6 +19741,18 @@ fn helper_client(provider: &ProviderConfig) -> Result<(Arc<dyn Provider>, String
 mod tests {
     use super::*;
 
+    /// Choices side by side fill the frame: each as wide as its words, with what is left shared out evenly, and narrower in proportion where they do not fit.
+    #[test]
+    fn choices_side_by_side_fill_their_frame_as_wide_as_their_words() {
+        assert_eq!(segment_widths(&[40, 40, 100], 300), [80, 80, 140]);
+        assert_eq!(segment_widths(&[100, 100, 200], 200), [50, 50, 100]);
+        assert_eq!(segment_widths(&[40, 60], 100), [40, 60]);
+        assert_eq!(segment_widths(&[0, 0], 100), [50, 50], "words not yet set");
+        assert!(segment_widths(&[], 100).is_empty());
+        let widths = segment_widths(&[37, 41, 113], 336);
+        assert!(widths.iter().sum::<i32>() <= 336 && widths.iter().sum::<i32>() > 330, "{widths:?}");
+    }
+
     #[test]
     fn mcp_working_directory_accepts_pasted_paths_and_can_be_cleared() {
         assert_eq!(mcp_working_directory("  \"C:\\Test Folder\\資料\"  "), Some(PathBuf::from("C:\\Test Folder\\資料")));
@@ -19763,6 +19941,43 @@ mod tests {
         assert_eq!(update_button_kind_of(&fetching(3), false), ButtonKind::Link);
         // (the buttons of an update that is not being fetched are as they were: none when there is none)
         assert_eq!(update_button_words_of(&ReleaseUpdate::None, false, false, false), None);
+    }
+
+    /// A press in the empty space under a list's last row is on no row. A list whose rows say their own heights, as the Files view's do, answers
+    /// LB_ITEMFROMPOINT there with its last row, as inside the list, and the Files view opened that row for a press under the rows. A press on a row is on
+    /// that row.
+    #[test]
+    fn a_press_under_the_last_row_of_a_list_is_on_no_row() {
+        const ROW: i32 = 26;
+        unsafe extern "system" fn rows_of_their_height(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if message == WM_MEASUREITEM {
+                (*(lparam as *mut MEASUREITEMSTRUCT)).itemHeight = ROW as u32;
+                return 1;
+            }
+            DefWindowProcW(window, message, wparam, lparam)
+        }
+        // SAFETY: a hidden window and list of this test's own, on this thread.
+        unsafe {
+            let (name, instance) = (wide("DogTestListParent"), GetModuleHandleW(std::ptr::null()));
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(rows_of_their_height), hInstance: instance, lpszClassName: name.as_ptr(), ..std::mem::zeroed() });
+            let parent = CreateWindowExW(0, name.as_ptr(), std::ptr::null(), WS_OVERLAPPED, 0, 0, 300, 400, std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null());
+            let class = wide("LISTBOX");
+            let style = WS_CHILD | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS) as u32;
+            let list = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), style, 0, 0, 200, 300, parent, 1 as _, instance, std::ptr::null());
+            assert!(!parent.is_null() && !list.is_null());
+            for name in ["alpha.md", "beta.md", "delta.md", "gamma.md"] {
+                let name = wide(name);
+                SendMessageW(list, LB_ADDSTRING, 0, name.as_ptr() as LPARAM);
+            }
+            assert_eq!(SendMessageW(list, LB_GETITEMHEIGHT, 0, 0) as i32, ROW);
+            let at = |x: i32, y: i32| ((y as isize) << 16) | (x as isize & 0xFFFF);
+            let under = at(20, 6 * ROW);
+            let found = SendMessageW(list, LB_ITEMFROMPOINT, 0, under);
+            assert_eq!((found & 0xFFFF, (found >> 16) & 0xFFFF), (3, 0), "the list's own answer: its last row, and inside the list");
+            assert_eq!(list_row_at(list, under), None);
+            assert_eq!(list_row_at(list, at(20, ROW + ROW / 2)), Some(1));
+            DestroyWindow(parent);
+        }
     }
 
     #[test]

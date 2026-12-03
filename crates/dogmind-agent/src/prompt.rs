@@ -733,16 +733,19 @@ fn names_the_whole_work(object: &str) -> bool {
 /// What the app says on the screen when what the person wrote reads as a suggestion put as a question: nothing is changed in this turn, and how to have it done.
 pub const SUGGESTION_NOTICE: &str = "Read as a suggestion: no files will be changed in this turn. Say \"go ahead\" to have it done.";
 
-/// The phrase of a suggestion put as a question, if what the person typed is one and asks for nothing to be done: 「〜したほうがよくない?」, 「〜はどう?」, 「〜したらどうかな」,
+/// The phrase of a suggestion put as a question, if what the person typed is one and asks for nothing to be done: 「〜したほうがよくない?」, 「〜するのはどう?」, 「〜したらどうかな」,
 /// "how about…?", "wouldn't it be better to…?". Not where it asks as well (「〜して」, 「お願い」, 「やって」, 「〜しておいて」, "please", "can you…?"), nor in what is quoted. A て or
 /// で that asks ends its clause (。, !, a space, the end): one with a comma after it is as often a particle (「ログ画面で、…したほうがよくない?」).
 /// (Told in the system prompt that such a suggestion is a question, a served DeepSeek still changed the code on the first, three runs of three: 「ctx の表示はある
 /// のだから、キャッシュヒット率も表示したほうがよくないかなあ。」, where the owner had answered it by asking for it themselves.)
+/// 「どう」 is a suggestion after a thing to do (a verb's plain form and の or って: 「寄せるのはどう?」, 「出すっていうのはどうだろう」) and not after a thing (「天気はどう?」,
+/// 「このエラーはどう?」, which ask about it); after たら, れば or ては only where the sentence ends there (「直したらどうかな」, and not 「失敗したらどうなる?」). (A question of the
+/// weather on 2026-11-30, 「週末の…、天気はどう？」, was read as a suggestion: its turn was made read-only and the model told to answer it with a plan.)
 pub fn suggestion_phrase(text: &str) -> Option<String> {
     static RULES: OnceLock<(Regex, Regex, Regex, Regex)> = OnceLock::new();
     let (japanese, japanese_asks, english, english_asks) = RULES.get_or_init(|| {
         (
-            Regex::new(r"(?:ほうが|方が)(?:よく|良く)ない|(?:ほうが|方が)(?:いい|良い)(?:かな|のでは|んじゃ)|(?:は|って|のは)どう(?:かな|だろう|でしょう|ですか)?\s*(?:[?？]|$)|(?:たら|れば|ては)どう(?:かな|だろう|でしょう|です|か)?").unwrap(),
+            Regex::new(r"(?:ほうが|方が)(?:よく|良く)ない|(?:ほうが|方が)(?:いい|良い)(?:かな|のでは|んじゃ)|[うくぐすつぬぶむる](?:のは|って)どう(?:かな|だろう|でしょう|ですか)?\s*(?:[?？。！!]|と思|$)|(?:たら|れば|ては)どう(?:かなあ?|だろう|でしょう|ですか|です|か)?\s*(?:[?？。！!]|と思|$)").unwrap(),
             Regex::new(r"(?:て|で)(?:ください|下さい|ほしい|欲しい|くれ|もらえ|おいて|おけ|いただけ)|(?:て|で)(?:[。！!．.\s]|$)|お願い|頼む|よろしく|やっといて|しといて").unwrap(),
             Regex::new(r"(?i)\b(?:how|what)\s+about\b|\bwould(?:n't|\s+not)\s+it\s+be\s+(?:better|nicer|good|nice|worth)|\bwould\s+it\s+(?:be\s+)?(?:better|make\s+sense)|\b(?:should|shall)\s+we\b|\bmaybe\s+(?:we|you)\s+should\b").unwrap(),
             Regex::new(r"(?i)\bplease\b|\bgo\s+ahead\b|^\s*(?:can|could|would|will)\s+you\b|\bdo\s+it\b").unwrap(),
@@ -756,10 +759,12 @@ pub fn suggestion_phrase(text: &str) -> Option<String> {
     english.find(typed).filter(|_| typed.ends_with(['?', '？']) && !english_asks.is_match(typed)).map(|found| found.as_str().to_string())
 }
 
-/// The turn's note while what the person wrote is a suggestion put as a question (`suggestion_phrase`): what to answer, and the folder open for experiments.
+/// The turn's note while what the person wrote is a suggestion put as a question (`suggestion_phrase`): what to answer, and the folder open for experiments. It is read
+/// from the wording alone, so the model is told so, and how to answer a message that is plainly a question instead: a note that is wrong is a false premise, and the
+/// answer to a question became a plan (2026-11-30).
 pub fn suggestion_note(scratch: &std::path::Path) -> String {
     format!("## A Suggestion
-The user's message is a suggestion put as a question, not a request: answer it with your view, the plan, and what it would change (which files, what the user would see). Nothing is changed in this turn: create_file and apply_patch are refused in the workspace. If they ask for it next, do it then. For an experiment use the scratch folder `{}`.", scratch.display())
+The user's message is a suggestion put as a question, not a request: answer it with your view, the plan, and what it would change (which files, what the user would see). Nothing is changed in this turn: create_file and apply_patch are refused in the workspace. If they ask for it next, do it then. For an experiment use the scratch folder `{}`. This was read from the wording alone: if the message plainly asks about something rather than suggests a change (a fact, a value, how something behaves), answer that question as asked, with no plan.", scratch.display())
 }
 
 /// The turn's note while the person has asked for no changes to the files: what is closed, and the folder that is open for experiments.
@@ -942,6 +947,11 @@ mod tests {
             // (a particle で, a comma after it: no request)
             "ログ画面で、エラーを赤くしたほうがよくない？",
             "設定で、検索を付けるのはどう？",
+            // (a thing to do, before どう)
+            "エラーは赤で出すってどう？",
+            "このまま main に入れるのはどうかな",
+            "先に直したらどうですか？",
+            "先に直したらどうかなと思う",
         ];
         const REQUESTS: &[&str] = &[
             "キャッシュヒット率を表示して。",
@@ -955,6 +965,18 @@ mod tests {
             "キャッシュヒット率を表示してもらえますか？",
             "どうして失敗するの？",
             "これはどうして遅いの？",
+            // (a question about a thing, and what happens if: no suggestion; the first was read as one on 2026-11-30)
+            "週末の天気はどう？",
+            "天気はどう？",
+            "味はどう？",
+            "調子はどう？",
+            "このエラーはどう？",
+            "明日の予定はどう？",
+            "これってどう？",
+            "Rust ってどう？",
+            "失敗したらどうなる？",
+            "雨が降ったらどうする？",
+            "考えてみればどうってことない",
             "テストを直して。",
             "Can you show the cache hit rate?",
             "Could you add a retry here?",

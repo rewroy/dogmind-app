@@ -64,6 +64,13 @@ pub(super) fn spoken(row: &Row) -> String {
     }
 }
 
+/// A changed file, as a row of the Files view would have it: its path from the workspace with `/` between the parts, and its name.
+pub(super) fn change_row(path: &str) -> Row {
+    let path = path.replace('\\', "/");
+    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+    Row { path, name, depth: 0, kind: files::RowKind::File, dim: false, mark: Mark::None }
+}
+
 /// Where a row's open button is, at the right end of a file's row.
 fn open_button(area: RECT, dpi: u32) -> RECT {
     RECT { left: area.right - scale(dpi, ds::size::ROW_ACTION), right: area.right - scale(dpi, ds::space::XS), top: area.top + scale(dpi, ds::space::HAIR), bottom: area.bottom - scale(dpi, ds::space::HAIR) }
@@ -512,6 +519,17 @@ impl App {
         self.panel_menu_show(items, MenuFor::Files, (point.x, point.y));
     }
 
+    /// The menu of a file in the Overview's list of changes, at `at` (in the window's pixels): what a row of the Files view offers, for its path. A file that is not on
+    /// this PC (one the changes delete) can only have its path copied or mentioned.
+    pub(super) unsafe fn change_menu(&mut self, index: usize, at: (i32, i32)) {
+        let Some(change) = self.changes.get(index) else { return };
+        let row = change_row(&change.path);
+        let there = self.tree_disk_path(&row).is_file();
+        let items = MENU_ITEMS.iter().map(|(does, words)| MenuItem { enabled: there || matches!(does, MenuDoes::Copy | MenuDoes::Mention), ..MenuItem::new(t(words)) }).collect();
+        self.tree_menu_row = Some(row);
+        self.panel_menu_show(items, MenuFor::Files, at);
+    }
+
     /// A little list stands over the window at `at` (in the window's pixels, and kept inside it), with these rows; the keys are in it.
     pub(super) unsafe fn panel_menu_show(&mut self, items: Vec<MenuItem>, whose: MenuFor, at: (i32, i32)) {
         self.tree_menu_hover = None;
@@ -547,7 +565,16 @@ impl App {
         self.tree_menu_hover = None;
         show(self.tree_menu, false);
         if refocus {
-            SetFocus(if whose == MenuFor::Files { self.tree_list } else { self.term.window });
+            // (a file's menu from the Overview goes back to the message being written: the Files view is not there to have the keys)
+            match whose {
+                MenuFor::Files if IsWindowVisible(self.tree_list) != 0 => {
+                    SetFocus(self.tree_list);
+                }
+                MenuFor::Files => self.focus_composer(),
+                _ => {
+                    SetFocus(self.term.window);
+                }
+            }
         }
     }
 
@@ -760,6 +787,15 @@ mod tests {
         }
         assert_eq!(key_does(VK_F5, false, None), KeyDoes::Refresh);
         assert_eq!(key_does(VK_DOWN, false, Some(&file)), KeyDoes::Nothing, "the arrows up and down are the list's own");
+    }
+
+    /// A changed file in the Overview has the row the Files view would give it, so that its menu does to it what the Files view's does.
+    #[test]
+    fn a_changed_file_is_the_row_the_files_view_has_for_it() {
+        let row = change_row(r"docs\notes\review.md");
+        assert_eq!((row.path.as_str(), row.name.as_str(), row.depth), ("docs/notes/review.md", "review.md", 0));
+        assert!(row.is_file());
+        assert_eq!(change_row("README.md").name, "README.md");
     }
 
     #[test]
