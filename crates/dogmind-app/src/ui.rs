@@ -15132,8 +15132,9 @@ impl App {
                             active: false,
                         }).collect();
                         self.fill_list();
-                        SendMessageW(self.list, LB_SETCURSEL, 0, 0);
-                        self.offer_context(Some(0));
+                        let at = opening_row(&self.catalog, self.vision_installed().as_ref().map(|installed| &installed.bundle));
+                        SendMessageW(self.list, LB_SETCURSEL, at, 0);
+                        self.offer_context(Some(at));
                         self.update_licence_link();
                         self.update_vision_chip();
                         self.update_drafter_segments();
@@ -16850,6 +16851,12 @@ unsafe extern "system" fn list_subclass(window: HWND, message: u32, wparam: WPAR
 /// The diff: the wheel, a drag of its thumb or across its rows.
 fn vram_steps_for_bytes(bytes: u64) -> i32 {
     ((bytes as u128 * 100 / (1u128 << 30)).min(25_600)) as i32
+}
+
+/// The row the Models page opens on: the model set up, when the list has it, so that what the page offers for it (its faster-writing data, its
+/// pictures, its context) acts on it from the start; the first row, the one Straydog recommends, when none is set up or the list does not have it.
+fn opening_row(catalog: &[CatalogEntry], set_up: Option<&engine::Bundle>) -> usize {
+    set_up.and_then(|bundle| catalog.iter().position(|entry| entry.is(bundle))).unwrap_or(0)
 }
 
 fn default_context_steps(entry: Option<&CatalogEntry>, max_steps: i32) -> i32 {
@@ -19889,6 +19896,26 @@ mod tests {
         assert_eq!(default_context_steps(Some(deepseek), 1024), 256);
         assert_eq!(model_slider_step_at(-100, 340, 800, 8), 0);
         assert_eq!(model_slider_step_at(340, 340, 800, 8), 800);
+    }
+
+    /// The Models page opens on the model set up, not on the first row: the faster-writing data chosen there acts on the model only while its row
+    /// is the one chosen, and a page that opened on the recommended row turned a press of DFlash2 into a choice for a model to come.
+    #[test]
+    fn the_models_page_opens_on_the_model_set_up() {
+        let list = r#"{"machine":{"gpus":[{"name":"A","total_bytes":17179869184}]},"bundles":[
+            {"model":"Qwen3.8-Flash-Next","provider":"Unsloth","quant":"UD-IQ1_S","runs":true,"recommended":true,"context":262144,"context_max":262144},
+            {"model":"DeepSeek-V4.1-Flash-1017","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"context":65536,"context_max":1048576},
+            {"model":"Qwen3.8-Flash-Next","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"context":262144,"context_max":262144}]}"#;
+        let catalog = engine::parse_list(list, true).unwrap().entries;
+        let row = |config: &str| opening_row(&catalog, crate::vision::installed(config).as_ref().map(|installed| &installed.bundle));
+        let qwen = catalog.iter().position(|entry| entry.name.starts_with("Qwen") && entry.bundle.as_ref().is_some_and(|bundle| bundle.quant == "IQ2_XS")).unwrap();
+        assert_ne!(qwen, 0, "the bundle set up is not the first row here");
+        // (an engine.toml as setup writes it for a model and its drafter: the quantization alone, which names Qwen3.8's, not DeepSeek's of the same name)
+        assert_eq!(row("model = 'C:\\m\\IQ2_XS'\nmodel_draft = 'C:\\m\\mtp'\nquant = \"IQ2_XS\"\n"), qwen);
+        assert_eq!(row("model = 'C:\\m\\IQ2_XS'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"ISTA-DASLab\"\nquant = \"IQ2_XS\"\n"), qwen);
+        // (none set up, or one the list does not have: the first row, the recommended one, as before)
+        assert_eq!(opening_row(&catalog, None), 0);
+        assert_eq!(row("model = 'C:\\m\\Q8_0'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"ISTA-DASLab\"\nquant = \"Q8_0\"\n"), 0);
     }
 
     #[test]
