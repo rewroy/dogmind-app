@@ -228,7 +228,6 @@ const ID_MODE_CHIP: isize = 17;
 const ID_EFFORT_CHIP: isize = 18;
 const ID_KIND_CHIP: isize = 19;
 const ID_BUTTONS: isize = 20; // ..=24
-const ID_DRAFTER: isize = 27;
 const ID_LIST: isize = 30;
 const ID_SIDE: isize = 31;
 const ID_HELP: isize = 35;
@@ -322,7 +321,7 @@ const ID_MCP_REMOVE: isize = 9625;
 const ID_MCP_CANCEL: isize = 9626;
 const ID_VISION: isize = 9903;
 const ID_VISION_DELETE: isize = 9904;
-const ID_DRAFTER_SWITCH: isize = 9916;
+const ID_DRAFTER_SEGMENT: isize = 9916; // ..+ 3
 const ID_VISION_OFFER: isize = 9905;
 const ID_UPDATE_OFFER: isize = 9906;
 const ID_RELEASE_OFFER: isize = 9907;
@@ -1769,6 +1768,17 @@ impl Form {
         self.end_row(height);
     }
 
+    /// Choices side by side in the value's place, on a frame drawn here (`place_segments`).
+    unsafe fn segments(&mut self, words: &str, segments: &[HWND]) {
+        let height = self.s(ds::size::CONTROL);
+        self.label(words, height);
+        let frame = rect(self.value_x(), self.y, self.value_width(), height);
+        self.shapes.push(Shape::Round { area: frame, radius: self.s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(theme::line()) });
+        place_segments(self.fonts.body, self.dpi, frame, segments);
+        self.used.extend_from_slice(segments);
+        self.end_row(height);
+    }
+
     /// A switch with what it does beside it, for rows whose label names something else.
     unsafe fn toggle_beside(&mut self, words: &str, window: HWND, beside: &str) {
         let height = self.s(ds::size::CONTROL);
@@ -2514,9 +2524,8 @@ struct App {
     labels: [String; 4],
     buttons: [HWND; 5],
     kind_chip: HWND,
-    drafter_chip: HWND,
-    /// DFlash2 in place of the MTP drafter the model set up uses: a button in a dialog, where this Straydog fetches it.
-    drafter_switch: HWND,
+    /// The faster-writing data: none, MTP's, or the one recommended (DFlash2, where this Straydog fetches it), side by side (`drafter::Pick::ALL`).
+    drafter_segments: [HWND; 3],
     /// Speed first for a PC short of memory: the engine's next start leaves the CPU's low-weight routes out.
     speed_chip: HWND,
     /// Whether the model reads pictures: a switch in a dialog, a choice on the first screens.
@@ -2536,8 +2545,8 @@ struct App {
     panel_log: String,
     progress: Option<f64>,
     kind: Kind,
-    /// For a model not yet there: whether to fetch its drafter with it. Of the model that is there, the settings say.
-    drafter: bool,
+    /// For a model not yet there: which drafter to fetch with it. Of the model that is there, the settings say.
+    drafter_pick: drafter::Pick,
     /// The folder of a drafter being fetched on its own for the model that is there, and which drafter: this download is for it and no more.
     drafter_fetch: Option<(PathBuf, drafter::DrafterKind)>,
     /// The faster-writing data is in the settings, and the engine that is running began without it: it starts again once no work is under way.
@@ -3230,6 +3239,31 @@ fn notice_text(shown: &notice::Notice) -> (String, String) {
 unsafe fn place(window: HWND, x: i32, y: i32, width: i32, height: i32) {
     if child_area(window, GetParent(window)) == (x, y, width, height) { return; }
     SetWindowPos(window, std::ptr::null_mut(), x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+}
+
+/// How wide each of a few choices side by side is in `room`: as wide as its words `want`, and what is left shared out evenly; narrower in proportion where they do not fit.
+fn segment_widths(want: &[i32], room: i32) -> Vec<i32> {
+    let total: i32 = want.iter().sum();
+    if want.is_empty() || total <= 0 {
+        return vec![room / want.len().max(1) as i32; want.len()];
+    }
+    if total >= room {
+        return want.iter().map(|wants| (*wants as i64 * room as i64 / total as i64) as i32).collect();
+    }
+    let spare = (room - total) / want.len() as i32;
+    want.iter().map(|wants| wants + spare).collect()
+}
+
+/// Choices side by side in a frame its parent draws (`frame`), as the Appearance page has them: each as wide as `segment_widths` says, in the body font they are written in.
+unsafe fn place_segments(font: HFONT, dpi: u32, frame: RECT, segments: &[HWND]) {
+    let s = |value: i32| scale(dpi, value);
+    let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+    let want: Vec<i32> = segments.iter().map(|segment| text_width(font, &get_text(*segment)) + 2 * s(ds::space::M)).collect();
+    let mut x = frame.left + s(ds::space::HAIR);
+    for (segment, across) in segments.iter().zip(segment_widths(&want, width - s(ds::space::XS))) {
+        place(*segment, x, frame.top + s(ds::space::HAIR), across, height - s(ds::space::XS));
+        x += across;
+    }
 }
 
 /// Where a control stands in its parent, and how large it is.
@@ -7333,13 +7367,18 @@ impl App {
         show(self.provider_down, false);
         // (a PC that cannot run a model is not asked where to keep one)
         let refused = self.panel == Panel::Models && self.refusal.is_some();
-        show(self.drafter_chip, self.panel == Panel::Models && !refused);
+        let drafter_row = self.panel == Panel::Models && !refused && self.drafter_row_shown();
+        for segment in self.drafter_segments {
+            show(segment, false);
+        }
+        for segment in self.drafter_choices() {
+            show(segment, drafter_row);
+        }
         show(self.vram_slider, self.panel == Panel::Models && !refused);
         show(self.context_slider, self.panel == Panel::Models && !refused);
         show(self.speed_chip, self.panel == Panel::Models && !refused);
         show(self.vision_chip, self.panel == Panel::Models && !refused && self.vision_row().is_some());
         show(self.vision_delete, false);
-        show(self.drafter_switch, false);
         show(self.licence_link, self.panel == Panel::Models && !refused && !get_text(self.licence_link).is_empty());
         show(self.toggle_display, matches!(self.panel, Panel::Setup | Panel::Welcome));
         let field_count: usize = match self.panel {
@@ -7463,10 +7502,14 @@ impl App {
                     place(slider, field_left, top, field_width, row);
                     top += row + s(ds::space::M);
                 }
-                shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: self.drafter_row(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
-                top += label_row;
-                place(self.drafter_chip, field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
-                top += row + s(ds::space::XS);
+                if self.drafter_row_shown() {
+                    shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: self.drafter_row(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
+                    top += label_row;
+                    let frame = rect(field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
+                    shapes.push(Shape::Round { area: frame, radius: s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(theme::line()) });
+                    place_segments(self.fonts.body, self.dpi, frame, &self.drafter_choices());
+                    top += row + s(ds::space::XS);
+                }
                 shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: t("Speed first (for a PC short of memory)").into(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
                 top += label_row;
                 place(self.speed_chip, field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
@@ -7536,7 +7579,8 @@ impl App {
 
     /// The controls that move between the window and a dialog as they are needed, and those that only a dialog has.
     fn shared_controls(&self) -> Vec<HWND> {
-        let mut all = vec![self.list, self.doc, self.kind_chip, self.drafter_chip, self.speed_chip, self.vision_chip, self.licence_link, self.toggle_display, self.provider_up, self.provider_down, self.vram_slider, self.context_slider];
+        let mut all = vec![self.list, self.doc, self.kind_chip, self.speed_chip, self.vision_chip, self.licence_link, self.toggle_display, self.provider_up, self.provider_down, self.vram_slider, self.context_slider];
+        all.extend(self.drafter_segments);
         all.extend(self.fields);
         all.extend(self.buttons);
         all
@@ -7552,7 +7596,6 @@ impl App {
         all.extend(self.skill_toggles.iter().copied());
         all.extend(self.memory_remove.iter().copied());
         all.push(self.vision_delete);
-        all.push(self.drafter_switch);
         all.extend(self.read_folder_remove.iter().copied());
         all.extend([self.read_folder_add, self.read_folder_stop]);
         all.extend([self.toggle_thinking, self.toggle_safe, self.toggle_web, self.toggle_code_mode, self.toggle_compact, self.toggle_updates, self.toggle_straydog_updates, self.toggle_remember, self.toggle_keep, self.toggle_language, self.mode_select, self.helper_select, self.key_replace, self.key_remove, self.advanced_button, self.variable_toggle, self.mcp_import, self.setup_again, self.remove_all]);
@@ -7917,9 +7960,8 @@ impl App {
                 form.field_with_button(t("Where models are kept"), self.fields[0], self.buttons[1]);
                 form.select(t("Graphics memory limit (GB)"), self.vram_slider);
                 form.select(t("Longest conversation (tokens)"), self.context_slider);
-                form.toggle(&self.drafter_row(), self.drafter_chip);
-                if let Some(words) = self.drafter_switch_row() {
-                    form.button_row(&words, self.drafter_switch, "");
+                if self.drafter_row_shown() {
+                    form.segments(&self.drafter_row(), &self.drafter_choices());
                 }
                 form.toggle(t("Speed first (for a PC short of memory)"), self.speed_chip);
                 if let Some(words) = self.vision_row() {
@@ -9806,11 +9848,10 @@ impl App {
                 self.vram_max_steps = 0;
                 self.context_steps = self.settings.context.map_or(0, |tokens| (tokens / 1024) as i32);
                 self.context_max_steps = 256;
-                self.update_drafter_chip();
+                self.update_drafter_segments();
                 self.update_speed_chip();
                 self.update_vision_chip();
                 set_text(self.vision_delete, t("Delete"));
-                set_text(self.drafter_switch, t("Switch to it"));
                 set_text(self.buttons[1], t("Browse..."));
                 set_text(self.buttons[2], if !self.onboarding { t("Connect again") } else if self.setting_up { t("Continue while it downloads") } else { t("Back") });
                 set_text(self.buttons[3], t("Engine's log"));
@@ -11624,7 +11665,7 @@ impl App {
         if self.vision_for_installed().is_some() {
             return None;
         }
-        let total = self.chosen_entry()?.download(self.vision_wanted, self.drafter)?;
+        let total = self.chosen_entry()?.download(self.vision_wanted, self.drafter_selected())?;
         Some(tf("{0} to download in all", &[&engine::gb(total)]))
     }
 
@@ -11751,109 +11792,92 @@ impl App {
         self.installed_entry().filter(|(_, entry)| entry.drafter().is_some()).map(|(installed, _)| installed)
     }
 
-    /// Whether the row stands on: as the settings of the model set up say, or the choice made.
-    fn drafter_is_on(&self) -> bool {
-        if self.drafter_fetch.is_some() {
-            return true;
-        }
-        match self.drafter_for_installed() {
-            Some(installed) => installed.drafter.is_some(),
-            None => self.drafter,
-        }
+    /// The row of the list the drafter's row is about: the model set up, when the page is about it, or the one chosen.
+    fn drafter_entry(&self) -> Option<&CatalogEntry> {
+        self.installed_entry().map(|(_, entry)| entry).or_else(|| self.chosen_entry())
     }
 
-    /// What turning the row on gets for the model set up, and the folder it goes in: the drafter it had, turned off, while its file is there, or else the one on offer for it now.
-    fn drafter_to_turn_on(&self) -> Option<(PathBuf, drafter::DrafterKind)> {
-        let (installed, entry) = self.installed_entry()?;
-        let config = std::fs::read_to_string(engine::config_path(&self.folder)).unwrap_or_default();
-        Some(drafter::to_turn_on(&config, &installed, entry.drafter()?))
+    /// Whether the page has the drafter's row: not for a model the list names no drafter for (only the list says which have one).
+    fn drafter_row_shown(&self) -> bool {
+        !self.drafter_entry().is_some_and(|entry| entry.download_bytes.is_some() && entry.drafter().is_none())
     }
 
-    /// The drafter the row is about: the one in the settings of the model set up, or the one turning the row on would get it; for a model to come, the one on offer for it.
-    fn drafter_shown(&self) -> Option<drafter::DrafterKind> {
+    /// The choices the row offers, left to right: none and MTP's always, and DFlash2 where this Straydog fetches it for the model, or where the settings name it already.
+    fn drafter_choices(&self) -> Vec<HWND> {
+        let dflash2 = Some(drafter::DrafterKind::Dflash2);
+        let offered = self.drafter_entry().and_then(CatalogEntry::drafter) == dflash2 || self.drafter_selected() == dflash2;
+        self.drafter_segments[..if offered { 3 } else { 2 }].to_vec()
+    }
+
+    /// The drafter the row stands at: the one being fetched for the model set up, the one its settings name, or for a model to come the one chosen.
+    fn drafter_selected(&self) -> Option<drafter::DrafterKind> {
+        if let Some((_, kind)) = &self.drafter_fetch {
+            return Some(*kind);
+        }
         match self.drafter_for_installed() {
-            Some(installed) => installed.drafter_kind().or_else(|| self.drafter_to_turn_on().map(|(_, kind)| kind)),
-            None => self.chosen_entry().and_then(CatalogEntry::drafter),
+            Some(installed) => installed.drafter_kind(),
+            None => self.drafter_pick.drafter(self.chosen_entry().and_then(CatalogEntry::drafter)),
         }
     }
 
     /// What DFlash2 takes to download, as the list says it for the model the page is about, or the size of the tensors it is made from.
     fn dflash2_bytes(&self) -> u64 {
-        self.installed_entry().map(|(_, entry)| entry).or_else(|| self.chosen_entry()).filter(|entry| entry.drafter() == Some(drafter::DrafterKind::Dflash2))
-            .and_then(CatalogEntry::drafter_download).unwrap_or(drafter::DFLASH2_DOWNLOAD_BYTES)
+        self.drafter_entry().and_then(|entry| entry.drafter_download(drafter::DrafterKind::Dflash2)).unwrap_or(drafter::DFLASH2_DOWNLOAD_BYTES)
     }
 
-    /// What the row is called: with DFlash2's download where it is DFlash2's, and MTP's 5 GB otherwise, as it always said.
+    /// What the row is called: with the size of the drafter chosen, DFlash2's as the list says it and MTP's 5 GB, as it always said.
     fn drafter_row(&self) -> String {
-        match self.drafter_shown() {
+        match self.drafter_selected() {
             Some(drafter::DrafterKind::Dflash2) => tf("Faster-writing data ({0})", &[&engine::gb_file(self.dflash2_bytes())]),
-            _ => t("Faster-writing data (5 GB)").to_string(),
+            Some(drafter::DrafterKind::Mtp) => t("Faster-writing data (5 GB)").to_string(),
+            None => t("Faster-writing data").to_string(),
         }
     }
 
-    /// The row under it that offers DFlash2 in place of the MTP drafter the model set up uses, where this Straydog fetches it: what it says. None while a setup is under way, or where
-    /// there is nothing to switch.
-    fn drafter_switch_row(&self) -> Option<String> {
-        let (installed, entry) = self.installed_entry()?;
-        let offered = entry.drafter() == Some(drafter::DrafterKind::Dflash2);
-        (offered && !self.setting_up && installed.drafter_kind() == Some(drafter::DrafterKind::Mtp)).then(|| tf("Newer faster-writing data ({0})", &[&engine::gb_file(self.dflash2_bytes())]))
-    }
-
-    unsafe fn update_drafter_chip(&self) {
-        let on = self.drafter_is_on();
-        if self.modal_open {
-            set_button_style(self.drafter_chip, if on { ButtonKind::ToggleOn } else { ButtonKind::Toggle }, theme::background());
-        } else {
-            set_button_style(self.drafter_chip, ButtonKind::Select, theme::background());
-            let words = match (on, self.drafter_shown()) {
-                (false, _) => t("Leave it out").to_string(),
-                (true, Some(drafter::DrafterKind::Dflash2)) => tf("Build it too (about {0} more to download)", &[&engine::gb_file(self.dflash2_bytes())]),
-                (true, _) => t("Build it too (about 5 GB more to download)").to_string(),
-            };
-            set_text(self.drafter_chip, &words);
+    unsafe fn update_drafter_segments(&self) {
+        let chosen = drafter::Pick::of(self.drafter_selected());
+        for ((segment, pick), words) in self.drafter_segments.iter().zip(drafter::Pick::ALL).zip([t("None"), "MTP", t("DFlash2 (recommended)")]) {
+            set_text(*segment, words);
+            set_button_style(*segment, if pick == chosen { ButtonKind::SegmentOn } else { ButtonKind::Segment }, theme::surface());
         }
     }
 
-    /// The drafter a setup of `entry` asks for when the row is on: the one the model set up has, when the page is about it (a setup again keeps it), or else the one on offer for the
-    /// bundle, and MTP's, as always, where the list names none (another model's setup leaves it out by its own rule).
-    fn drafter_for_setup(&self, entry: &CatalogEntry) -> drafter::DrafterKind {
-        self.drafter_for_installed().and_then(|installed| installed.drafter_kind()).or_else(|| entry.drafter()).unwrap_or(drafter::DrafterKind::Mtp)
+    /// The drafter a setup of `entry` asks for: the one the model set up has, when the page is about it (a setup again keeps it), or else the one chosen for the bundle.
+    fn drafter_for_setup(&self, entry: &CatalogEntry) -> Option<drafter::DrafterKind> {
+        match self.drafter_for_installed() {
+            Some(installed) => installed.drafter_kind(),
+            None => self.drafter_pick.drafter(entry.drafter()),
+        }
     }
 
-    /// The row used: on the settings of the model set up, or only as a choice for one to come.
-    unsafe fn drafter_clicked(&mut self) {
-        let Some(installed) = self.drafter_for_installed() else {
-            self.drafter = !self.drafter;
-            self.update_drafter_chip();
+    /// A choice of the row. For the model set up it is done now: the drafter chosen is fetched beside the model while the engine goes on with what it has (a file that is there is checked
+    /// and kept, with no download), goes into the settings on the one line there is for it, and the engine starts again with it once no work is under way; none takes it out of the
+    /// settings, and its file stays. For a model to come it is only the choice.
+    unsafe fn drafter_chosen(&mut self, pick: drafter::Pick) {
+        let Some((installed, recommended)) = self.installed_entry().and_then(|(installed, entry)| Some((installed, entry.drafter()?))) else {
+            self.drafter_pick = pick;
+            self.update_drafter_segments();
             self.layout();
             return;
         };
         if self.setting_up {
             return;
         }
-        if installed.drafter.is_none() {
-            // (the engine goes on while it is fetched, and starts again once it has ended and no work is under way; the one that was turned off comes back with no download)
-            if let Some((folder, kind)) = self.drafter_to_turn_on() {
-                self.start_drafter_setup(folder, kind);
+        let wanted = pick.drafter(Some(recommended));
+        if wanted == installed.drafter_kind() {
+            return;
+        }
+        let Some(kind) = wanted else {
+            if self.engine_is_busy() {
+                let words = t("That can be done once the work under way has ended.");
+                if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
+                return;
             }
+            self.start_drafter_off(&installed);
             return;
-        }
-        if self.engine_is_busy() {
-            let words = t("That can be done once the work under way has ended.");
-            if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
-            return;
-        }
-        self.start_drafter_off(&installed);
-    }
-
-    /// DFlash2 in place of MTP's for the model set up: fetched beside it while the engine goes on with MTP's, then in the settings on MTP's line, and the engine starts again with it once
-    /// no work is under way. MTP's file stays where it is.
-    unsafe fn drafter_switch_clicked(&mut self) {
-        if self.setting_up || self.drafter_switch_row().is_none() {
-            return;
-        }
-        let Some(installed) = self.drafter_for_installed() else { return };
-        self.start_drafter_setup(drafter::directory(&installed, drafter::DrafterKind::Dflash2), drafter::DrafterKind::Dflash2);
+        };
+        let config = std::fs::read_to_string(engine::config_path(&self.folder)).unwrap_or_default();
+        self.start_drafter_setup(drafter::folder_for(&config, &installed, kind), kind);
     }
 
     /// Whether a setup under way keeps an engine from running (see `setup_holds_off_the_engine`).
@@ -11872,7 +11896,7 @@ impl App {
         let args = drafter::fetch_arguments(kind, &folder);
         self.drafter_fetch = Some((folder, kind));
         self.run_setup(straydog, args, t("Getting the faster-writing data...").to_string());
-        self.update_drafter_chip();
+        self.update_drafter_segments();
         if self.panel == Panel::Chat {
             self.layout();
         }
@@ -11905,12 +11929,12 @@ impl App {
         }
     }
 
-    /// The engine's next start has no drafter, and it starts again now. Its file stays where it is: setup never takes one away, and turning the row on again needs no download.
+    /// The engine's next start has no drafter, and it starts again now. Its file stays where it is: setup never takes one away, and choosing it again needs no download.
     unsafe fn start_drafter_off(&mut self, installed: &crate::vision::Installed) {
         match drafter::turn_off(&engine::config_path(&self.folder)) {
             Ok(_) => {
                 let folder = installed.drafter.clone().unwrap_or_else(|| drafter::directory(installed, drafter::DrafterKind::Mtp));
-                let words = tf("The faster-writing data is off. Its file stays in {0}, and turning it on again needs no download.", &[&shown_path(&folder)]);
+                let words = tf("The faster-writing data is off. Its file stays in {0}, and choosing it again needs no download.", &[&shown_path(&folder)]);
                 if self.panel == Panel::Chat { self.say(&words) } else { self.say_in_panel(&words) }
             }
             Err(error) => {
@@ -11918,7 +11942,7 @@ impl App {
                 return;
             }
         }
-        self.update_drafter_chip();
+        self.update_drafter_segments();
         self.layout();
         if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
             self.engine = None;
@@ -15112,7 +15136,7 @@ impl App {
                         self.offer_context(Some(0));
                         self.update_licence_link();
                         self.update_vision_chip();
-                        self.update_drafter_chip();
+                        self.update_drafter_segments();
                         if self.panel_log == t("Asking Straydog...") { self.panel_log.clear(); }
                     }
                     Err(error) => {
@@ -15322,7 +15346,7 @@ impl App {
             Note::DrafterMissed(words) => {
                 if self.panel == Panel::Chat { self.say(&words) } else { self.problem_in_panel(&words) }
                 if self.panel == Panel::Models {
-                    self.update_drafter_chip();
+                    self.update_drafter_segments();
                     self.layout();
                 }
             }
@@ -15351,7 +15375,7 @@ impl App {
                 }
                 if self.panel == Panel::Models {
                     self.update_vision_chip();
-                    self.update_drafter_chip();
+                    self.update_drafter_segments();
                 }
                 if self.panel == Panel::Chat {
                     self.layout();
@@ -15451,7 +15475,7 @@ impl App {
             }
         }
         let vision = if self.vision_for_installed().is_some() { self.vision_is_on() } else { self.vision_wanted };
-        let drafter = self.drafter_is_on().then(|| self.drafter_for_setup(&entry));
+        let drafter = self.drafter_for_setup(&entry);
         let mut args = engine::setup_arguments(entry.bundle.as_ref(), &folder, &engine::config_path(&self.folder), drafter, vision);
         // One short of graphics memory is set up only when chosen, and by a Straydog that is told so: it refuses otherwise.
         if !entry.runs {
@@ -15520,7 +15544,7 @@ impl App {
             };
             let result = if let Some(words) = driver_problem { Err(words) } else { attempt(&args) };
             // DFlash2 from a Straydog whose setup does not get it: the model is set up, and its drafter is fetched beside its bundles and put in the settings setup wrote, with the same
-            // progress, cancel and going on, before the engine starts with them. What does not come is said, and the model runs without it: turning the row on gets it later.
+            // progress, cancel and going on, before the engine starts with them. What does not come is said, and the model runs without it: choosing it in the row gets it later.
             let mut missed = None;
             if let (Ok(()), true) = (&result, dflash_after) {
                 if let Some(folder) = drafter::dflash2_after_setup(&config) {
@@ -15530,8 +15554,8 @@ impl App {
                     let fetched = attempt(&drafter::fetch_arguments(kind, &folder)).and_then(|()| drafter::turn_on(&config, &folder, kind).map(|_| ()));
                     missed = match fetched {
                         Ok(()) => None,
-                        Err(_) if cancel.load(Ordering::Relaxed) => Some(t("The model is set up, without the faster-writing data: turning it on in Settings > Models on this PC gets it.").to_string()),
-                        Err(error) => Some(tf("The model is set up, but its faster-writing data did not come ({0}). Turning it on in Settings > Models on this PC tries again.", &[&error])),
+                        Err(_) if cancel.load(Ordering::Relaxed) => Some(t("The model is set up, without the faster-writing data: choosing it in Settings > Models on this PC gets it.").to_string()),
+                        Err(error) => Some(tf("The model is set up, but its faster-writing data did not come ({0}). Choosing it in Settings > Models on this PC tries again.", &[&error])),
                     };
                 }
             }
@@ -15966,7 +15990,7 @@ impl App {
         self.terminal_words();
         self.update_chips();
         self.update_toggles();
-        self.update_drafter_chip();
+        self.update_drafter_segments();
         self.update_speed_chip();
         // (with an empty box from the start, not lit until the first thing is typed and taken back)
         self.update_send_enabled();
@@ -17622,8 +17646,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                         app.terminal_close(terminal);
                     }
                 }
-                ID_DRAFTER => app.drafter_clicked(),
-                ID_DRAFTER_SWITCH => app.drafter_switch_clicked(),
+                _ if (ID_DRAFTER_SEGMENT..ID_DRAFTER_SEGMENT + 3).contains(&id) => app.drafter_chosen(drafter::Pick::ALL[(id - ID_DRAFTER_SEGMENT) as usize]),
                 ID_SPEED_FIRST => {
                     app.settings.speed_first = !app.settings.speed_first;
                     app.save();
@@ -17854,7 +17877,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     app.offer_context(selected);
                     app.update_licence_link();
                     app.update_vision_chip();
-                    app.update_drafter_chip();
+                    app.update_drafter_segments();
                     app.layout();
                 }
                 ID_LIST if code == LBN_DBLCLK as usize && app.panel == Panel::Sessions => app.on_button(0),
@@ -19257,8 +19280,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             labels: std::array::from_fn(|_| String::new()),
             buttons: std::array::from_fn(|at| make_button(window, ID_BUTTONS + at as isize, "", ButtonKind::Secondary, theme::background())),
             kind_chip: make_button(window, ID_KIND_CHIP, "", ButtonKind::Select, theme::background()),
-            drafter_chip: make_button(window, ID_DRAFTER, "", ButtonKind::Chip, theme::background()),
-            drafter_switch: make_button(pane, ID_DRAFTER_SWITCH, "", ButtonKind::Secondary, theme::background()),
+            drafter_segments: std::array::from_fn(|at| make_button(window, ID_DRAFTER_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
             speed_chip: make_button(window, ID_SPEED_FIRST, "", ButtonKind::Chip, theme::background()),
             vision_chip: make_button(window, ID_VISION, "", ButtonKind::Chip, theme::background()),
             vision_delete: make_button(pane, ID_VISION_DELETE, "", ButtonKind::Secondary, theme::background()),
@@ -19273,7 +19295,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             panel_log: String::new(),
             progress: None,
             kind: Kind::Server,
-            drafter: true,
+            drafter_pick: drafter::Pick::Recommended,
             drafter_fetch: None,
             drafter_restart_waits: false,
             drafter_kept: None,
@@ -19718,6 +19740,18 @@ fn helper_client(provider: &ProviderConfig) -> Result<(Arc<dyn Provider>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Choices side by side fill the frame: each as wide as its words, with what is left shared out evenly, and narrower in proportion where they do not fit.
+    #[test]
+    fn choices_side_by_side_fill_their_frame_as_wide_as_their_words() {
+        assert_eq!(segment_widths(&[40, 40, 100], 300), [80, 80, 140]);
+        assert_eq!(segment_widths(&[100, 100, 200], 200), [50, 50, 100]);
+        assert_eq!(segment_widths(&[40, 60], 100), [40, 60]);
+        assert_eq!(segment_widths(&[0, 0], 100), [50, 50], "words not yet set");
+        assert!(segment_widths(&[], 100).is_empty());
+        let widths = segment_widths(&[37, 41, 113], 336);
+        assert!(widths.iter().sum::<i32>() <= 336 && widths.iter().sum::<i32>() > 330, "{widths:?}");
+    }
 
     #[test]
     fn mcp_working_directory_accepts_pasted_paths_and_can_be_cleared() {

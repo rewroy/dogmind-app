@@ -153,21 +153,41 @@ fn put_aside(config: &str) -> Option<PathBuf> {
     config.lines().filter(|line| is_key(line, true) && !is_key(line, false)).find_map(|line| crate::vision::value_of(line.trim_start().trim_start_matches('#'), KEY)).map(PathBuf::from)
 }
 
-/// Where turning the drafter of the model set up on gets it from: the one that was turned off, while its file is still there (no download, as the person was told), or else the one on offer
-/// now, in its own folder. A setup since then (the vision file's, or the model's again) writes the settings anew and keeps no line put aside: MTP's file in its own folder is then taken
-/// back, with no download, where the one on offer has not been built.
-pub fn to_turn_on(config: &str, installed: &Installed, offered: DrafterKind) -> (PathBuf, DrafterKind) {
-    if let Some(folder) = put_aside(config) {
-        let kind = DrafterKind::named_by(&folder);
-        if has_drafter(&folder, kind) {
-            return (folder, kind);
+/// One of the three choices of the row: no drafter, MTP's, or the one recommended for the model (DFlash2 where this Straydog fetches it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Off,
+    Mtp,
+    Recommended,
+}
+
+impl Pick {
+    /// The choices in the row's order, left to right.
+    pub const ALL: [Pick; 3] = [Pick::Off, Pick::Mtp, Pick::Recommended];
+
+    /// The drafter it means for a model whose recommended drafter is `recommended`: MTP's where there is none to recommend, as setup was always asked for.
+    pub fn drafter(self, recommended: Option<DrafterKind>) -> Option<DrafterKind> {
+        match self {
+            Pick::Off => None,
+            Pick::Mtp => Some(DrafterKind::Mtp),
+            Pick::Recommended => Some(recommended.unwrap_or(DrafterKind::Mtp)),
         }
     }
-    let (there, mtp) = (directory(installed, offered), directory(installed, DrafterKind::Mtp));
-    if !has_drafter(&there, offered) && has_drafter(&mtp, DrafterKind::Mtp) {
-        return (mtp, DrafterKind::Mtp);
+
+    /// The choice that stands for `drafter` in the row.
+    pub fn of(drafter: Option<DrafterKind>) -> Pick {
+        match drafter {
+            None => Pick::Off,
+            Some(DrafterKind::Mtp) => Pick::Mtp,
+            Some(DrafterKind::Dflash2) => Pick::Recommended,
+        }
     }
-    (there, offered)
+}
+
+/// Where the drafter chosen for the model set up comes from: the folder `turn_off` put aside, when it is that drafter's and its file is still there (no download, as the person was told),
+/// or else that drafter's own folder, where the fetch keeps a file that is there, after checking it.
+pub fn folder_for(config: &str, installed: &Installed, kind: DrafterKind) -> PathBuf {
+    put_aside(config).filter(|folder| DrafterKind::named_by(folder) == kind && has_drafter(folder, kind)).unwrap_or_else(|| directory(installed, kind))
 }
 
 /// After a setup that rewrote the settings for another file of the model that is there (its vision file), the DFlash2 drafter they named before is put back: setup keeps MTP's when it is
@@ -361,44 +381,38 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&config).unwrap(), after);
     }
 
-    /// The row turned on again takes back the drafter that was turned off, with no download, while its file is there; a drafter never fetched, or gone, is the one on offer.
+    /// None, MTP's, or the recommended one: DFlash2 where this Straydog fetches it for the model, and MTP's where it does not, or where the list names no drafter (setup decides then).
     #[test]
-    fn turning_it_on_again_takes_back_the_one_turned_off_while_its_file_is_there() {
+    fn each_choice_means_its_drafter_and_the_recommended_one_is_dflash2_where_it_is_offered() {
+        let (mtp, dflash2) = (Some(DrafterKind::Mtp), Some(DrafterKind::Dflash2));
+        assert_eq!(Pick::ALL.map(|pick| pick.drafter(dflash2)), [None, mtp, dflash2]);
+        assert_eq!(Pick::ALL.map(|pick| pick.drafter(mtp)), [None, mtp, mtp], "a Straydog that does not fetch DFlash2");
+        assert_eq!(Pick::ALL.map(|pick| pick.drafter(None)), [None, mtp, mtp], "a list that names no drafter: setup's own rule");
+        for drafter in [None, mtp, dflash2] {
+            assert_eq!(Pick::of(drafter).drafter(dflash2), drafter, "{drafter:?} stands where it is chosen");
+        }
+    }
+
+    /// A drafter chosen comes back from the folder it was turned off in, with no download, while its file is there; never fetched, gone, or the other one turned off, it is fetched into its
+    /// own folder. A setup writes the settings anew as TOML and keeps no line put aside: each is then its own folder, where the fetch keeps the file that is there.
+    #[test]
+    fn a_drafter_chosen_comes_from_the_folder_put_aside_while_its_file_is_there() {
         let dir = crate::in_container::tempdir().unwrap();
         let one = installed(&dir.path().join("Qwen").join("IQ2_XS").display().to_string());
         let (mtp, dflash2) = (directory(&one, DrafterKind::Mtp), directory(&one, DrafterKind::Dflash2));
         let fresh = "model = 'M'\nquant = \"X\"\n";
-        assert_eq!(to_turn_on(fresh, &one, DrafterKind::Dflash2), (dflash2.clone(), DrafterKind::Dflash2), "never fetched: the one on offer");
-        assert_eq!(to_turn_on(fresh, &one, DrafterKind::Mtp), (mtp.clone(), DrafterKind::Mtp));
-        let off = format!("model = 'M'\n# model_draft = '{}'\nquant = \"X\"\n", mtp.display());
-        assert_eq!(to_turn_on(&off, &one, DrafterKind::Dflash2), (dflash2.clone(), DrafterKind::Dflash2), "its file is gone: the one on offer");
-        std::fs::create_dir_all(&mtp).unwrap();
-        std::fs::write(mtp.join(DrafterKind::Mtp.file_name()), b"x").unwrap();
-        assert_eq!(to_turn_on(&off, &one, DrafterKind::Dflash2), (mtp.clone(), DrafterKind::Mtp), "MTP's, as it was, with no download");
-        let off = format!("model = 'M'\n# model_draft = '{}'\nquant = \"X\"\n", dflash2.display());
-        assert_eq!(to_turn_on(&off, &one, DrafterKind::Mtp), (mtp.clone(), DrafterKind::Mtp), "DFlash2's file is not there");
-        std::fs::create_dir_all(&dflash2).unwrap();
-        std::fs::write(dflash2.join(DrafterKind::Dflash2.file_name()), b"x").unwrap();
-        assert_eq!(to_turn_on(&off, &one, DrafterKind::Mtp), (dflash2, DrafterKind::Dflash2));
-    }
-
-    /// A setup writes the settings anew as TOML and keeps no line put aside: the row turned on after it takes MTP's file that is there, with no download, where DFlash2's has not been
-    /// built, and DFlash2's where it has.
-    #[test]
-    fn turning_it_on_after_a_setup_dropped_the_line_put_aside_takes_the_file_that_is_there() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let one = installed(&dir.path().join("Qwen").join("IQ2_XS").display().to_string());
-        let (mtp, dflash2) = (directory(&one, DrafterKind::Mtp), directory(&one, DrafterKind::Dflash2));
+        assert_eq!((folder_for(fresh, &one, DrafterKind::Mtp), folder_for(fresh, &one, DrafterKind::Dflash2)), (mtp.clone(), dflash2.clone()), "never fetched");
+        // put aside elsewhere, as a file edited by hand may have it
+        let elsewhere = dir.path().join("drafters").join("mtp");
+        let off = format!("model = 'M'\n# model_draft = '{}'\nquant = \"X\"\n", elsewhere.display());
+        assert_eq!(folder_for(&off, &one, DrafterKind::Mtp), mtp, "its file is gone");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join(DrafterKind::Mtp.file_name()), b"x").unwrap();
+        assert_eq!(folder_for(&off, &one, DrafterKind::Mtp), elsewhere, "as it was, with no download");
+        assert_eq!(folder_for(&off, &one, DrafterKind::Dflash2), dflash2, "the other one is not taken for it");
         let rewritten = "# Written by `straydog setup`\nmodel = 'M'\nquant = \"X\"\n";
         assert_eq!(put_aside(rewritten), None);
-        std::fs::create_dir_all(&mtp).unwrap();
-        std::fs::write(mtp.join(DrafterKind::Mtp.file_name()), b"x").unwrap();
-        assert_eq!(to_turn_on(rewritten, &one, DrafterKind::Dflash2), (mtp.clone(), DrafterKind::Mtp), "MTP's, as the person was told, and not a download of DFlash2");
-        assert_eq!(to_turn_on(rewritten, &one, DrafterKind::Mtp), (mtp.clone(), DrafterKind::Mtp));
-        std::fs::create_dir_all(&dflash2).unwrap();
-        std::fs::write(dflash2.join(DrafterKind::Dflash2.file_name()), b"x").unwrap();
-        assert_eq!(to_turn_on(rewritten, &one, DrafterKind::Dflash2), (dflash2, DrafterKind::Dflash2), "the one on offer, built already");
-        assert_eq!(to_turn_on(rewritten, &one, DrafterKind::Mtp), (mtp, DrafterKind::Mtp), "a Straydog that does not fetch DFlash2 keeps MTP's");
+        assert_eq!((folder_for(rewritten, &one, DrafterKind::Mtp), folder_for(rewritten, &one, DrafterKind::Dflash2)), (mtp, dflash2));
     }
 
     /// A setup for the vision file rewrites the settings with no DFlash2 in them (`--no-mtp`, as `engine::vision_arguments` asks for it): what they named before is put back, once.
