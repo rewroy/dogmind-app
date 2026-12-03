@@ -154,7 +154,8 @@ fn put_aside(config: &str) -> Option<PathBuf> {
 }
 
 /// Where turning the drafter of the model set up on gets it from: the one that was turned off, while its file is still there (no download, as the person was told), or else the one on offer
-/// now, in its own folder.
+/// now, in its own folder. A setup since then (the vision file's, or the model's again) writes the settings anew and keeps no line put aside: MTP's file in its own folder is then taken
+/// back, with no download, where the one on offer has not been built.
 pub fn to_turn_on(config: &str, installed: &Installed, offered: DrafterKind) -> (PathBuf, DrafterKind) {
     if let Some(folder) = put_aside(config) {
         let kind = DrafterKind::named_by(&folder);
@@ -162,7 +163,11 @@ pub fn to_turn_on(config: &str, installed: &Installed, offered: DrafterKind) -> 
             return (folder, kind);
         }
     }
-    (directory(installed, offered), offered)
+    let (there, mtp) = (directory(installed, offered), directory(installed, DrafterKind::Mtp));
+    if !has_drafter(&there, offered) && has_drafter(&mtp, DrafterKind::Mtp) {
+        return (mtp, DrafterKind::Mtp);
+    }
+    (there, offered)
 }
 
 /// After a setup that rewrote the settings for another file of the model that is there (its vision file), the DFlash2 drafter they named before is put back: setup keeps MTP's when it is
@@ -375,6 +380,25 @@ mod tests {
         std::fs::create_dir_all(&dflash2).unwrap();
         std::fs::write(dflash2.join(DrafterKind::Dflash2.file_name()), b"x").unwrap();
         assert_eq!(to_turn_on(&off, &one, DrafterKind::Mtp), (dflash2, DrafterKind::Dflash2));
+    }
+
+    /// A setup writes the settings anew as TOML and keeps no line put aside: the row turned on after it takes MTP's file that is there, with no download, where DFlash2's has not been
+    /// built, and DFlash2's where it has.
+    #[test]
+    fn turning_it_on_after_a_setup_dropped_the_line_put_aside_takes_the_file_that_is_there() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let one = installed(&dir.path().join("Qwen").join("IQ2_XS").display().to_string());
+        let (mtp, dflash2) = (directory(&one, DrafterKind::Mtp), directory(&one, DrafterKind::Dflash2));
+        let rewritten = "# Written by `straydog setup`\nmodel = 'M'\nquant = \"X\"\n";
+        assert_eq!(put_aside(rewritten), None);
+        std::fs::create_dir_all(&mtp).unwrap();
+        std::fs::write(mtp.join(DrafterKind::Mtp.file_name()), b"x").unwrap();
+        assert_eq!(to_turn_on(rewritten, &one, DrafterKind::Dflash2), (mtp.clone(), DrafterKind::Mtp), "MTP's, as the person was told, and not a download of DFlash2");
+        assert_eq!(to_turn_on(rewritten, &one, DrafterKind::Mtp), (mtp.clone(), DrafterKind::Mtp));
+        std::fs::create_dir_all(&dflash2).unwrap();
+        std::fs::write(dflash2.join(DrafterKind::Dflash2.file_name()), b"x").unwrap();
+        assert_eq!(to_turn_on(rewritten, &one, DrafterKind::Dflash2), (dflash2, DrafterKind::Dflash2), "the one on offer, built already");
+        assert_eq!(to_turn_on(rewritten, &one, DrafterKind::Mtp), (mtp, DrafterKind::Mtp), "a Straydog that does not fetch DFlash2 keeps MTP's");
     }
 
     /// A setup for the vision file rewrites the settings with no DFlash2 in them (`--no-mtp`, as `engine::vision_arguments` asks for it): what they named before is put back, once.
