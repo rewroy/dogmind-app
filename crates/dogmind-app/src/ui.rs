@@ -322,6 +322,7 @@ const ID_MCP_REMOVE: isize = 9625;
 const ID_MCP_CANCEL: isize = 9626;
 const ID_VISION: isize = 9903;
 const ID_VISION_DELETE: isize = 9904;
+const ID_DRAFTER_SWITCH: isize = 9916;
 const ID_VISION_OFFER: isize = 9905;
 const ID_UPDATE_OFFER: isize = 9906;
 const ID_RELEASE_OFFER: isize = 9907;
@@ -853,6 +854,8 @@ enum Note {
     Git(PathBuf, Option<GitInfo>),
     Setup(SetupLine),
     SetupDone(Result<(), String>),
+    /// The model was set up, and the drafter fetched after it did not come: what to tell the person. It comes after `SetupDone`.
+    DrafterMissed(String),
     /// A file has been looked over, to go with the next message.
     Attached { path: PathBuf, result: Result<dogmind_agent::images::Attachment, String> },
     /// A small copy of a picture, or why there is none.
@@ -2512,6 +2515,8 @@ struct App {
     buttons: [HWND; 5],
     kind_chip: HWND,
     drafter_chip: HWND,
+    /// DFlash2 in place of the MTP drafter the model set up uses: a button in a dialog, where this Straydog fetches it.
+    drafter_switch: HWND,
     /// Speed first for a PC short of memory: the engine's next start leaves the CPU's low-weight routes out.
     speed_chip: HWND,
     /// Whether the model reads pictures: a switch in a dialog, a choice on the first screens.
@@ -2533,10 +2538,12 @@ struct App {
     kind: Kind,
     /// For a model not yet there: whether to fetch its drafter with it. Of the model that is there, the settings say.
     drafter: bool,
-    /// The folder of a drafter being fetched on its own for the model that is there: this download is for it and no more.
-    drafter_fetch: Option<PathBuf>,
+    /// The folder of a drafter being fetched on its own for the model that is there, and which drafter: this download is for it and no more.
+    drafter_fetch: Option<(PathBuf, drafter::DrafterKind)>,
     /// The faster-writing data is in the settings, and the engine that is running began without it: it starts again once no work is under way.
     drafter_restart_waits: bool,
+    /// The model set up as it was before a setup of its vision file, which rewrites the settings: a DFlash2 drafter they named is put back when it ends (`drafter::keep`).
+    drafter_kept: Option<crate::vision::Installed>,
     // State.
     pending: Option<Approval>,
     tools_running: HashMap<String, (String, String)>,
@@ -7332,6 +7339,7 @@ impl App {
         show(self.speed_chip, self.panel == Panel::Models && !refused);
         show(self.vision_chip, self.panel == Panel::Models && !refused && self.vision_row().is_some());
         show(self.vision_delete, false);
+        show(self.drafter_switch, false);
         show(self.licence_link, self.panel == Panel::Models && !refused && !get_text(self.licence_link).is_empty());
         show(self.toggle_display, matches!(self.panel, Panel::Setup | Panel::Welcome));
         let field_count: usize = match self.panel {
@@ -7455,7 +7463,7 @@ impl App {
                     place(slider, field_left, top, field_width, row);
                     top += row + s(ds::space::M);
                 }
-                shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: t("Faster-writing data (5 GB)").into(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
+                shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: self.drafter_row(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
                 top += label_row;
                 place(self.drafter_chip, field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
                 top += row + s(ds::space::XS);
@@ -7544,6 +7552,7 @@ impl App {
         all.extend(self.skill_toggles.iter().copied());
         all.extend(self.memory_remove.iter().copied());
         all.push(self.vision_delete);
+        all.push(self.drafter_switch);
         all.extend(self.read_folder_remove.iter().copied());
         all.extend([self.read_folder_add, self.read_folder_stop]);
         all.extend([self.toggle_thinking, self.toggle_safe, self.toggle_web, self.toggle_code_mode, self.toggle_compact, self.toggle_updates, self.toggle_straydog_updates, self.toggle_remember, self.toggle_keep, self.toggle_language, self.mode_select, self.helper_select, self.key_replace, self.key_remove, self.advanced_button, self.variable_toggle, self.mcp_import, self.setup_again, self.remove_all]);
@@ -7908,7 +7917,10 @@ impl App {
                 form.field_with_button(t("Where models are kept"), self.fields[0], self.buttons[1]);
                 form.select(t("Graphics memory limit (GB)"), self.vram_slider);
                 form.select(t("Longest conversation (tokens)"), self.context_slider);
-                form.toggle(t("Faster-writing data (5 GB)"), self.drafter_chip);
+                form.toggle(&self.drafter_row(), self.drafter_chip);
+                if let Some(words) = self.drafter_switch_row() {
+                    form.button_row(&words, self.drafter_switch, "");
+                }
                 form.toggle(t("Speed first (for a PC short of memory)"), self.speed_chip);
                 if let Some(words) = self.vision_row() {
                     form.toggle(&words, self.vision_chip);
@@ -9798,6 +9810,7 @@ impl App {
                 self.update_speed_chip();
                 self.update_vision_chip();
                 set_text(self.vision_delete, t("Delete"));
+                set_text(self.drafter_switch, t("Switch to it"));
                 set_text(self.buttons[1], t("Browse..."));
                 set_text(self.buttons[2], if !self.onboarding { t("Connect again") } else if self.setting_up { t("Continue while it downloads") } else { t("Back") });
                 set_text(self.buttons[3], t("Engine's log"));
@@ -11611,14 +11624,7 @@ impl App {
         if self.vision_for_installed().is_some() {
             return None;
         }
-        let entry = unsafe { self.list_selection() }.and_then(|at| self.catalog.get(at))?;
-        let mut total = entry.download_bytes?;
-        if !self.vision_wanted {
-            total = total.saturating_sub(entry.vision_bytes.unwrap_or(0));
-        }
-        if !self.drafter {
-            total = total.saturating_sub(entry.drafter_bytes.unwrap_or(0));
-        }
+        let total = self.chosen_entry()?.download(self.vision_wanted, self.drafter)?;
         Some(tf("{0} to download in all", &[&engine::gb(total)]))
     }
 
@@ -11703,6 +11709,7 @@ impl App {
         };
         self.vision_fetch = true;
         let args = engine::vision_arguments(&installed, &engine::config_path(&self.folder));
+        self.drafter_kept = Some(installed);
         self.run_setup(straydog, args, t("Setting up the vision file...").to_string());
         self.update_vision_chip();
         if self.panel == Panel::Chat {
@@ -11726,11 +11733,22 @@ impl App {
         self.vision_fetch || self.drafter_fetch.is_some()
     }
 
+    /// The row of the list chosen.
+    fn chosen_entry(&self) -> Option<&CatalogEntry> {
+        unsafe { self.list_selection() }.and_then(|at| self.catalog.get(at))
+    }
+
+    /// The model set up and its row of the list, when the Models page is about it.
+    fn installed_entry(&self) -> Option<(crate::vision::Installed, &CatalogEntry)> {
+        let installed = self.vision_for_installed()?;
+        let entry = self.catalog.iter().find(|entry| entry.is(&installed.bundle))?;
+        Some((installed, entry))
+    }
+
     /// The model set up, when the Models page is about it and it has a drafter: its settings say what the row says. Another one chosen is still only a choice, and only the list says
     /// which models have a drafter.
     fn drafter_for_installed(&self) -> Option<crate::vision::Installed> {
-        let installed = self.vision_for_installed()?;
-        self.catalog.iter().find(|entry| entry.is(&installed.bundle)).filter(|entry| entry.drafter_bytes.is_some()).map(|_| installed)
+        self.installed_entry().filter(|(_, entry)| entry.drafter().is_some()).map(|(installed, _)| installed)
     }
 
     /// Whether the row stands on: as the settings of the model set up say, or the choice made.
@@ -11739,9 +11757,46 @@ impl App {
             return true;
         }
         match self.drafter_for_installed() {
-            Some(installed) => installed.drafter,
+            Some(installed) => installed.drafter.is_some(),
             None => self.drafter,
         }
+    }
+
+    /// What turning the row on gets for the model set up, and the folder it goes in: the drafter it had, turned off, while its file is there, or else the one on offer for it now.
+    fn drafter_to_turn_on(&self) -> Option<(PathBuf, drafter::DrafterKind)> {
+        let (installed, entry) = self.installed_entry()?;
+        let config = std::fs::read_to_string(engine::config_path(&self.folder)).unwrap_or_default();
+        Some(drafter::to_turn_on(&config, &installed, entry.drafter()?))
+    }
+
+    /// The drafter the row is about: the one in the settings of the model set up, or the one turning the row on would get it; for a model to come, the one on offer for it.
+    fn drafter_shown(&self) -> Option<drafter::DrafterKind> {
+        match self.drafter_for_installed() {
+            Some(installed) => installed.drafter_kind().or_else(|| self.drafter_to_turn_on().map(|(_, kind)| kind)),
+            None => self.chosen_entry().and_then(CatalogEntry::drafter),
+        }
+    }
+
+    /// What DFlash2 takes to download, as the list says it for the model the page is about, or the size of the tensors it is made from.
+    fn dflash2_bytes(&self) -> u64 {
+        self.installed_entry().map(|(_, entry)| entry).or_else(|| self.chosen_entry()).filter(|entry| entry.drafter() == Some(drafter::DrafterKind::Dflash2))
+            .and_then(CatalogEntry::drafter_download).unwrap_or(drafter::DFLASH2_DOWNLOAD_BYTES)
+    }
+
+    /// What the row is called: with DFlash2's download where it is DFlash2's, and MTP's 5 GB otherwise, as it always said.
+    fn drafter_row(&self) -> String {
+        match self.drafter_shown() {
+            Some(drafter::DrafterKind::Dflash2) => tf("Faster-writing data ({0})", &[&engine::gb_file(self.dflash2_bytes())]),
+            _ => t("Faster-writing data (5 GB)").to_string(),
+        }
+    }
+
+    /// The row under it that offers DFlash2 in place of the MTP drafter the model set up uses, where this Straydog fetches it: what it says. None while a setup is under way, or where
+    /// there is nothing to switch.
+    fn drafter_switch_row(&self) -> Option<String> {
+        let (installed, entry) = self.installed_entry()?;
+        let offered = entry.drafter() == Some(drafter::DrafterKind::Dflash2);
+        (offered && !self.setting_up && installed.drafter_kind() == Some(drafter::DrafterKind::Mtp)).then(|| tf("Newer faster-writing data ({0})", &[&engine::gb_file(self.dflash2_bytes())]))
     }
 
     unsafe fn update_drafter_chip(&self) {
@@ -11750,8 +11805,19 @@ impl App {
             set_button_style(self.drafter_chip, if on { ButtonKind::ToggleOn } else { ButtonKind::Toggle }, theme::background());
         } else {
             set_button_style(self.drafter_chip, ButtonKind::Select, theme::background());
-            set_text(self.drafter_chip, if on { t("Build it too (about 5 GB more to download)") } else { t("Leave it out") });
+            let words = match (on, self.drafter_shown()) {
+                (false, _) => t("Leave it out").to_string(),
+                (true, Some(drafter::DrafterKind::Dflash2)) => tf("Build it too (about {0} more to download)", &[&engine::gb_file(self.dflash2_bytes())]),
+                (true, _) => t("Build it too (about 5 GB more to download)").to_string(),
+            };
+            set_text(self.drafter_chip, &words);
         }
+    }
+
+    /// The drafter a setup of `entry` asks for when the row is on: the one the model set up has, when the page is about it (a setup again keeps it), or else the one on offer for the
+    /// bundle, and MTP's, as always, where the list names none (another model's setup leaves it out by its own rule).
+    fn drafter_for_setup(&self, entry: &CatalogEntry) -> drafter::DrafterKind {
+        self.drafter_for_installed().and_then(|installed| installed.drafter_kind()).or_else(|| entry.drafter()).unwrap_or(drafter::DrafterKind::Mtp)
     }
 
     /// The row used: on the settings of the model set up, or only as a choice for one to come.
@@ -11765,9 +11831,11 @@ impl App {
         if self.setting_up {
             return;
         }
-        if !installed.drafter {
-            // (the engine goes on while it is fetched, and starts again once it has ended and no work is under way)
-            self.start_drafter_setup(&installed);
+        if installed.drafter.is_none() {
+            // (the engine goes on while it is fetched, and starts again once it has ended and no work is under way; the one that was turned off comes back with no download)
+            if let Some((folder, kind)) = self.drafter_to_turn_on() {
+                self.start_drafter_setup(folder, kind);
+            }
             return;
         }
         if self.engine_is_busy() {
@@ -11778,6 +11846,16 @@ impl App {
         self.start_drafter_off(&installed);
     }
 
+    /// DFlash2 in place of MTP's for the model set up: fetched beside it while the engine goes on with MTP's, then in the settings on MTP's line, and the engine starts again with it once
+    /// no work is under way. MTP's file stays where it is.
+    unsafe fn drafter_switch_clicked(&mut self) {
+        if self.setting_up || self.drafter_switch_row().is_none() {
+            return;
+        }
+        let Some(installed) = self.drafter_for_installed() else { return };
+        self.start_drafter_setup(drafter::directory(&installed, drafter::DrafterKind::Dflash2), drafter::DrafterKind::Dflash2);
+    }
+
     /// Whether a setup under way keeps an engine from running (see `setup_holds_off_the_engine`).
     fn setup_holds_off_the_engine(&self) -> bool {
         setup_holds_off_the_engine(self.setting_up, self.drafter_fetch.is_some())
@@ -11785,15 +11863,14 @@ impl App {
 
     /// The drafter alone for the model that is there, with the progress, the cancel and the going on from where it stopped of the model's own download: its shards are not read again. The
     /// engine keeps running meanwhile. The settings take the drafter in when it is built (`Note::SetupDone`), and the engine starts again with it, when no work is under way.
-    unsafe fn start_drafter_setup(&mut self, installed: &crate::vision::Installed) {
+    unsafe fn start_drafter_setup(&mut self, folder: PathBuf, kind: drafter::DrafterKind) {
         let Some(straydog) = engine::find(&self.settings) else {
             let words = engine::not_found_words();
             if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
             return;
         };
-        let folder = drafter::directory(installed);
-        let args = drafter::fetch_arguments(&folder);
-        self.drafter_fetch = Some(folder);
+        let args = drafter::fetch_arguments(kind, &folder);
+        self.drafter_fetch = Some((folder, kind));
         self.run_setup(straydog, args, t("Getting the faster-writing data...").to_string());
         self.update_drafter_chip();
         if self.panel == Panel::Chat {
@@ -11832,7 +11909,8 @@ impl App {
     unsafe fn start_drafter_off(&mut self, installed: &crate::vision::Installed) {
         match drafter::turn_off(&engine::config_path(&self.folder)) {
             Ok(_) => {
-                let words = tf("The faster-writing data is off. Its file stays in {0}, and turning it on again needs no download.", &[&shown_path(&drafter::directory(installed))]);
+                let folder = installed.drafter.clone().unwrap_or_else(|| drafter::directory(installed, drafter::DrafterKind::Mtp));
+                let words = tf("The faster-writing data is off. Its file stays in {0}, and turning it on again needs no download.", &[&shown_path(&folder)]);
                 if self.panel == Panel::Chat { self.say(&words) } else { self.say_in_panel(&words) }
             }
             Err(error) => {
@@ -15241,21 +15319,36 @@ impl App {
                     self.connect();
                 }
             }
+            Note::DrafterMissed(words) => {
+                if self.panel == Panel::Chat { self.say(&words) } else { self.problem_in_panel(&words) }
+                if self.panel == Panel::Models {
+                    self.update_drafter_chip();
+                    self.layout();
+                }
+            }
             Note::SetupDone(result) => {
                 let cancelled = self.setup_cancel.swap(false, Ordering::Relaxed);
                 self.setting_up = false;
                 let was_vision = std::mem::take(&mut self.vision_fetch);
-                let drafter_folder = self.drafter_fetch.take();
-                let was_drafter = drafter_folder.is_some();
+                let drafter_fetched = self.drafter_fetch.take();
+                let was_drafter = drafter_fetched.is_some();
+                let kept = self.drafter_kept.take();
                 if was_vision && result.is_ok() {
                     self.vision_offer = None;
                     self.vision_told = false;
                 }
                 // The drafter that has been built goes into the settings, as setup would have put it, before the engine starts again.
-                let result = match (result, drafter_folder) {
-                    (Ok(()), Some(folder)) => drafter::turn_on(&engine::config_path(&self.folder), &folder).map(|_| ()),
+                let mut result = match (result, drafter_fetched) {
+                    (Ok(()), Some((folder, kind))) => drafter::turn_on(&engine::config_path(&self.folder), &folder, kind).map(|_| ()),
                     (result, _) => result,
                 };
+                // (setup rewrote the settings for the vision file, and has no word for DFlash2: the drafter they named is put back, however the setup ended)
+                if let Some(before) = kept {
+                    let put_back = drafter::keep(&engine::config_path(&self.folder), &before);
+                    if result.is_ok() {
+                        result = put_back.map(|_| ());
+                    }
+                }
                 if self.panel == Panel::Models {
                     self.update_vision_chip();
                     self.update_drafter_chip();
@@ -15358,7 +15451,8 @@ impl App {
             }
         }
         let vision = if self.vision_for_installed().is_some() { self.vision_is_on() } else { self.vision_wanted };
-        let mut args = engine::setup_arguments(entry.bundle.as_ref(), &folder, &engine::config_path(&self.folder), self.drafter_is_on(), vision);
+        let drafter = self.drafter_is_on().then(|| self.drafter_for_setup(&entry));
+        let mut args = engine::setup_arguments(entry.bundle.as_ref(), &folder, &engine::config_path(&self.folder), drafter, vision);
         // One short of graphics memory is set up only when chosen, and by a Straydog that is told so: it refuses otherwise.
         if !entry.runs {
             if !engine::setup_can_force(&straydog) {
@@ -15382,7 +15476,7 @@ impl App {
             self.engine = None;
         }
         self.show_setup_status(first_words);
-        let (poster, cancel) = (self.poster.clone(), self.setup_cancel.clone());
+        let (poster, cancel, config) = (self.poster.clone(), self.setup_cancel.clone(), engine::config_path(&self.folder));
         std::thread::spawn(move || {
             engine::wait_for_endings();
             let (lines, seen) = channel();
@@ -15399,31 +15493,54 @@ impl App {
             // the engine is not started. (The drafter's fetch uses no card. Looked at anew each time: a person who updated the driver presses the button again.)
             let driver_problem = if crate::drafter::is_fetch(&args) { None } else { engine::driver_problem(true) };
             // (a Straydog older than the app does not know every option: asked of its help, here and not on the window's thread)
+            let dflash_after = driver_problem.is_none() && engine::dflash_after_setup(&straydog, &args);
             let args = if driver_problem.is_some() { args } else { engine::for_this_straydog(&straydog, args) };
-            let mut tries = 0;
-            let result = if let Some(words) = driver_problem { Err(words) } else { loop {
-                let waker = waker.clone();
-                let result = engine::run_setup(&straydog, &args, &lines, &move || waker.wake(), &cancel);
-                // A network that drops goes on by itself: what has arrived stays, and a person may be asleep.
-                match &result {
-                    Err(error) if tries < SETUP_TRIES && engine::setup_may_recover(error) && !cancel.load(Ordering::Relaxed) => {
-                        tries += 1;
-                        let _ = lines.send(SetupLine::Text(tf("The connection dropped. Trying again in {0} seconds, from where it stopped ({1} of {2})...", &[&SETUP_RETRY_SECONDS, &tries, &SETUP_TRIES])));
-                        poster.wake();
-                        let began = std::time::Instant::now();
-                        while began.elapsed().as_secs() < SETUP_RETRY_SECONDS && !cancel.load(Ordering::Relaxed) {
-                            std::thread::sleep(std::time::Duration::from_millis(200));
+            let attempt = |args: &[String]| {
+                let mut tries = 0;
+                loop {
+                    let waker = waker.clone();
+                    let result = engine::run_setup(&straydog, args, &lines, &move || waker.wake(), &cancel);
+                    // A network that drops goes on by itself: what has arrived stays, and a person may be asleep.
+                    match &result {
+                        Err(error) if tries < SETUP_TRIES && engine::setup_may_recover(error) && !cancel.load(Ordering::Relaxed) => {
+                            tries += 1;
+                            let _ = lines.send(SetupLine::Text(tf("The connection dropped. Trying again in {0} seconds, from where it stopped ({1} of {2})...", &[&SETUP_RETRY_SECONDS, &tries, &SETUP_TRIES])));
+                            poster.wake();
+                            let began = std::time::Instant::now();
+                            while began.elapsed().as_secs() < SETUP_RETRY_SECONDS && !cancel.load(Ordering::Relaxed) {
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                            }
+                            if cancel.load(Ordering::Relaxed) {
+                                break Err("cancelled".to_string());
+                            }
                         }
-                        if cancel.load(Ordering::Relaxed) {
-                            break Err("cancelled".to_string());
-                        }
+                        _ => break result,
                     }
-                    _ => break result,
                 }
-            } };
+            };
+            let result = if let Some(words) = driver_problem { Err(words) } else { attempt(&args) };
+            // DFlash2 from a Straydog whose setup does not get it: the model is set up, and its drafter is fetched beside its bundles and put in the settings setup wrote, with the same
+            // progress, cancel and going on, before the engine starts with them. What does not come is said, and the model runs without it: turning the row on gets it later.
+            let mut missed = None;
+            if let (Ok(()), true) = (&result, dflash_after) {
+                if let Some(folder) = drafter::dflash2_after_setup(&config) {
+                    let kind = drafter::DrafterKind::Dflash2;
+                    let _ = lines.send(SetupLine::Text(t("Getting the faster-writing data...").to_string()));
+                    poster.wake();
+                    let fetched = attempt(&drafter::fetch_arguments(kind, &folder)).and_then(|()| drafter::turn_on(&config, &folder, kind).map(|_| ()));
+                    missed = match fetched {
+                        Ok(()) => None,
+                        Err(_) if cancel.load(Ordering::Relaxed) => Some(t("The model is set up, without the faster-writing data: turning it on in Settings > Models on this PC gets it.").to_string()),
+                        Err(error) => Some(tf("The model is set up, but its faster-writing data did not come ({0}). Turning it on in Settings > Models on this PC tries again.", &[&error])),
+                    };
+                }
+            }
             drop(lines);
             let _ = relay.join();
             poster.send(Note::SetupDone(result));
+            if let Some(words) = missed {
+                poster.send(Note::DrafterMissed(words));
+            }
         });
     }
 
@@ -17506,6 +17623,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     }
                 }
                 ID_DRAFTER => app.drafter_clicked(),
+                ID_DRAFTER_SWITCH => app.drafter_switch_clicked(),
                 ID_SPEED_FIRST => {
                     app.settings.speed_first = !app.settings.speed_first;
                     app.save();
@@ -19140,6 +19258,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             buttons: std::array::from_fn(|at| make_button(window, ID_BUTTONS + at as isize, "", ButtonKind::Secondary, theme::background())),
             kind_chip: make_button(window, ID_KIND_CHIP, "", ButtonKind::Select, theme::background()),
             drafter_chip: make_button(window, ID_DRAFTER, "", ButtonKind::Chip, theme::background()),
+            drafter_switch: make_button(pane, ID_DRAFTER_SWITCH, "", ButtonKind::Secondary, theme::background()),
             speed_chip: make_button(window, ID_SPEED_FIRST, "", ButtonKind::Chip, theme::background()),
             vision_chip: make_button(window, ID_VISION, "", ButtonKind::Chip, theme::background()),
             vision_delete: make_button(pane, ID_VISION_DELETE, "", ButtonKind::Secondary, theme::background()),
@@ -19157,6 +19276,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             drafter: true,
             drafter_fetch: None,
             drafter_restart_waits: false,
+            drafter_kept: None,
             pending: None,
             tools_running: HashMap::new(),
             running: false,

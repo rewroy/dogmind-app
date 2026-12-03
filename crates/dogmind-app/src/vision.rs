@@ -1,6 +1,7 @@
 //! Whether the model on this PC reads pictures, from its files: its vision file beside it, or set aside. The engine takes any such file it finds when it starts,
 //! and has no word for leaving one alone: a file set aside under another name is not found, is not a thing setup would fetch again while it is left out, and comes back by its own name.
 
+use crate::drafter::DrafterKind;
 use crate::engine::Bundle;
 use std::path::{Path, PathBuf};
 
@@ -12,10 +13,17 @@ pub struct Installed {
     pub model: PathBuf,
     /// The bundle, by `model_name`, `provider` and `quant`: settings an older setup wrote are read as Straydog reads them.
     pub bundle: Bundle,
-    /// It has an MTP drafter: setup is to keep it.
-    pub drafter: bool,
+    /// The folder of the drafter the engine takes, as `model_draft` names it: MTP's, which setup keeps when it is asked to, or DFlash2's, which it does not know (`drafter::keep`).
+    pub drafter: Option<PathBuf>,
     /// A file named by hand, in `model_vision`.
     pub named: Option<PathBuf>,
+}
+
+impl Installed {
+    /// Which drafter the settings name, by its folder's name (`DrafterKind::named_by`).
+    pub fn drafter_kind(&self) -> Option<DrafterKind> {
+        self.drafter.as_deref().map(DrafterKind::named_by)
+    }
 }
 
 /// What is on the disk now.
@@ -28,7 +36,7 @@ pub enum State {
 }
 
 /// The value of `key = "..."` or `key = '...'` on a line of its own.
-fn value_of(text: &str, key: &str) -> Option<String> {
+pub(crate) fn value_of(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let (name, value) = line.split_once('=')?;
         if name.trim() != key {
@@ -44,7 +52,7 @@ pub fn installed(config: &str) -> Option<Installed> {
     Some(Installed {
         model: PathBuf::from(value_of(config, "model")?),
         bundle: Bundle::from_settings(value_of(config, "model_name").as_deref(), value_of(config, "provider").as_deref(), &value_of(config, "quant")?),
-        drafter: value_of(config, "model_draft").is_some(),
+        drafter: value_of(config, "model_draft").map(PathBuf::from),
         named: value_of(config, "model_vision").map(PathBuf::from),
     })
 }
@@ -159,13 +167,28 @@ mod tests {
     fn the_settings_are_read_as_setup_writes_them() {
         // (settings of 0.1.3 and before have no model and no provider: the table read them)
         let read = installed("# Written by setup\nmodel = 'C:\\m\\IQ3_XXS'\nmodel_draft = 'C:\\m\\mtp'\nquant = \"IQ3_XXS\"\n").unwrap();
-        assert_eq!(read, Installed { model: PathBuf::from(r"C:\m\IQ3_XXS"), bundle: Bundle::new("Qwen3.8-Flash-Next", "ISTA-DASLab", "IQ3_XXS"), drafter: true, named: None });
+        assert_eq!(read, Installed { model: PathBuf::from(r"C:\m\IQ3_XXS"), bundle: Bundle::new("Qwen3.8-Flash-Next", "ISTA-DASLab", "IQ3_XXS"), drafter: Some(PathBuf::from(r"C:\m\mtp")), named: None });
+        assert_eq!(read.drafter_kind(), Some(DrafterKind::Mtp));
         assert_eq!(installed("port = 9000\n"), None, "no model set up");
         // (a newer setup says whose bundle it is, and who quantized it: two models may each have a UD-IQ1_M)
         let read = installed("model = 'C:\\m\\UD-IQ1_M'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_M\"\n").unwrap();
         assert_eq!(read.bundle, Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_M"));
         let old = installed("model = 'C:\\m\\GSQ-RCO-IQ2_XS'\nquant = \"GSQ-RCO-IQ2_XS\"\n").unwrap();
         assert_eq!(old.bundle, Bundle::new("DeepSeek-V4.1-Flash-1017", "ISTA-DASLab", "IQ2_XS"));
+        assert_eq!((old.drafter.clone(), old.drafter_kind()), (None, None));
+    }
+
+    /// The settings with DFlash2 in use: its folder, or its file named by hand, and one put aside by a `#` is none.
+    #[test]
+    fn the_settings_say_which_drafter_is_in_use() {
+        let read = installed("model = 'C:\\m\\Qwen3.8-Flash-Next\\UD-IQ1_S'\nmodel_draft = 'C:\\m\\Qwen3.8-Flash-Next\\dflash2'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_S\"\n").unwrap();
+        assert_eq!(read.drafter, Some(PathBuf::from(r"C:\m\Qwen3.8-Flash-Next\dflash2")));
+        assert_eq!(read.drafter_kind(), Some(DrafterKind::Dflash2));
+        assert_eq!(read.bundle, Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_S"));
+        let file = installed("model = 'C:\\m\\IQ2_XS'\nmodel_draft = \"C:\\\\d\\\\Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf\"\nquant = \"IQ2_XS\"\n").unwrap();
+        assert_eq!(file.drafter_kind(), Some(DrafterKind::Dflash2), "{:?}", file.drafter);
+        let aside = installed("model = 'C:\\m\\IQ2_XS'\n# model_draft = 'C:\\m\\dflash2'\nquant = \"IQ2_XS\"\n").unwrap();
+        assert_eq!((aside.drafter.clone(), aside.drafter_kind()), (None, None));
     }
 
     #[test]

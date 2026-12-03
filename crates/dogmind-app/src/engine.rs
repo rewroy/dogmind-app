@@ -13,6 +13,7 @@ use std::time::Duration;
 use dogmind_agent::llm::{Client, Health};
 use serde_json::Value;
 
+use crate::drafter::DrafterKind;
 use crate::settings::Settings;
 
 /// `straydog.exe`: the one the settings name, beside this executable, or on PATH.
@@ -59,6 +60,11 @@ impl Bundle {
     pub fn is(&self, set_up: &Bundle) -> bool {
         let same = |mine: &Option<String>, theirs: &Option<String>| mine.is_none() || theirs.is_none() || mine == theirs;
         self.quant == set_up.quant && same(&self.model, &set_up.model) && same(&self.provider, &set_up.provider)
+    }
+
+    /// Whether DFlash2 is made for this bundle's model: Qwen3.8-Flash-Next's, and no other.
+    pub fn has_dflash2(&self) -> bool {
+        self.model.as_deref() == Some(QWEN)
     }
 
     /// What a person reads as its name: the labels it has, in order.
@@ -125,10 +131,14 @@ pub struct CatalogEntry {
     pub disk_bytes: Option<u64>,
     /// `None` for Straydog's own choice, which is not yet a model.
     pub licence: Option<ModelLicence>,
-    /// What it all takes to download, and of that the vision file and the drafter, when Straydog says.
+    /// What it all takes to download, and of that the vision file and the MTP drafter, when Straydog says.
     pub download_bytes: Option<u64>,
     pub vision_bytes: Option<u64>,
     pub drafter_bytes: Option<u64>,
+    /// What DFlash2 takes to download, where the list names it (as `dflash2` or `dflash`): the total counts it then.
+    pub dflash_bytes: Option<u64>,
+    /// DFlash2 is this bundle's drafter here: this Straydog fetches it, and it is made for the bundle's model (`offer_dflash2`).
+    pub dflash: bool,
     /// Straydog says it runs on this PC as it is now. One that does not is short of graphics memory: shown greyed, and set up only when chosen.
     pub runs: bool,
 }
@@ -142,6 +152,33 @@ impl CatalogEntry {
     /// The line before a long download, as a link to the terms.
     pub fn licence_line(&self) -> Option<String> {
         self.licence.as_ref().map(|licence| tf("This model's licence: {0}. Read its terms", &[&licence.name]))
+    }
+
+    /// The drafter this app gets for the bundle: DFlash2 where this Straydog fetches it, or else MTP's where the list names it; none for a model that has neither.
+    pub fn drafter(&self) -> Option<DrafterKind> {
+        if self.dflash { Some(DrafterKind::Dflash2) } else { self.drafter_bytes.map(|_| DrafterKind::Mtp) }
+    }
+
+    /// What that drafter takes to download: DFlash2's as the list says it, or the size of the tensors it is made from.
+    pub fn drafter_download(&self) -> Option<u64> {
+        match self.drafter()? {
+            DrafterKind::Dflash2 => Some(self.dflash_bytes.unwrap_or(crate::drafter::DFLASH2_DOWNLOAD_BYTES)),
+            DrafterKind::Mtp => self.drafter_bytes,
+        }
+    }
+
+    /// What it all takes to download, with the vision file or without, and with the drafter or without. The list's total counts every extra it names: MTP's, which is not fetched where
+    /// DFlash2 is, and DFlash2's where the list names it. The drafter that is fetched is counted once.
+    pub fn download(&self, vision: bool, drafter: bool) -> Option<u64> {
+        let mut total = self.download_bytes?;
+        if !vision {
+            total = total.saturating_sub(self.vision_bytes.unwrap_or(0));
+        }
+        total = total.saturating_sub(self.drafter_bytes.unwrap_or(0)).saturating_sub(self.dflash_bytes.unwrap_or(0));
+        if drafter {
+            total += self.drafter_download().unwrap_or(0);
+        }
+        Some(total)
     }
 }
 
@@ -200,7 +237,7 @@ pub struct Catalog {
 /// quantization names of 0.1.3 and before, which `legacy_labels` reads. What it does not say or does not read is not offered, and Straydog's own choice
 /// always is. It says no creator and no licence of a bundle.
 pub fn parse_catalog(help: &str) -> Vec<CatalogEntry> {
-    let mut entries = vec![CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, bundle: None, name: t("The best for this PC").into(), origin: String::new(), detail: t("Straydog looks at this machine and chooses").into(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true }];
+    let mut entries = vec![CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, bundle: None, name: t("The best for this PC").into(), origin: String::new(), detail: t("Straydog looks at this machine and chooses").into(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true }];
     for line in help.lines().filter(|line| line.contains(" GB)")) {
         let line = line.split(". ").next().unwrap_or(line);
         for part in line.split(';') {
@@ -216,7 +253,7 @@ pub fn parse_catalog(help: &str) -> Vec<CatalogEntry> {
                 // (the model the help names is the table's, under the name it had then: `DeepSeek-V4.1-Flash` is `DeepSeek-V4.1-Flash-1017`'s start)
                 let Some((labelled, provider, quant)) = legacy_labels(quant).filter(|(labelled, ..)| labelled.starts_with(model)) else { continue };
                 let bundle = Bundle::new(labelled, provider, quant);
-                entries.push(CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, name: bundle.name(), bundle: Some(bundle), origin: origin("", provider), detail: size.to_string(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true });
+                entries.push(CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, name: bundle.name(), bundle: Some(bundle), origin: origin("", provider), detail: size.to_string(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true });
             }
         }
     }
@@ -431,6 +468,8 @@ pub fn parse_list(json: &str, driver_here: bool) -> Option<Catalog> {
             download_bytes: Some(download),
             vision_bytes: extra("vision"),
             drafter_bytes: extra("mtp"),
+            dflash_bytes: extra("dflash2").or_else(|| extra("dflash")),
+            dflash: false,
             name: named.name(),
             licence: licence_in(bundle),
             origin: origin(&word(bundle, "creator"), &provider),
@@ -556,14 +595,29 @@ pub fn load_catalog(straydog: &Path) -> Result<Catalog, String> {
         return Err(why);
     }
     if listed.status.success() {
-        if let Some(catalog) = parse_list(&String::from_utf8_lossy(&listed.stdout), nvidia_driver_is_here()) {
+        if let Some(mut catalog) = parse_list(&String::from_utf8_lossy(&listed.stdout), nvidia_driver_is_here()) {
             if !catalog.entries.is_empty() || catalog.refusal.is_some() {
+                if has_fetch_dflash(straydog) {
+                    offer_dflash2(&mut catalog);
+                }
                 return Ok(catalog);
             }
         }
     }
     let help = run(&["fetch", "--help"])?;
     Ok(Catalog { entries: parse_catalog(&String::from_utf8_lossy(&help.stdout)), ..Catalog::default() })
+}
+
+/// The catalog of a Straydog that fetches DFlash2: it is the drafter of Qwen3.8's bundles that have one (the list names MTP's for them), and of Straydog's own choice, which may be one of
+/// them (`dflash_after_setup` fetches it only for Qwen3.8). Another model's bundles are as the list has them.
+pub fn offer_dflash2(catalog: &mut Catalog) {
+    for entry in &mut catalog.entries {
+        let made_for_it = match &entry.bundle {
+            None => true,
+            Some(bundle) => bundle.has_dflash2() && (entry.drafter_bytes.is_some() || entry.dflash_bytes.is_some()),
+        };
+        entry.dflash |= made_for_it;
+    }
 }
 
 /// The engine's settings file, this app's own: a `straydog` server the person runs keeps its own.
@@ -603,8 +657,10 @@ pub fn engine_arguments(settings: &Settings, folder: &Path) -> Vec<String> {
 const SPEED_FIRST_FLOOR: &str = "0.04";
 
 /// For a model that is there and has no vision file: setup does not fetch again what it has, and checks it. The drafter stays as the settings have it, for setup rewrites them; a DeepSeek drafter that is not there is not wanted here.
+/// Setup keeps MTP's when asked to, and knows nothing of DFlash2's: that one is left out of setup's own rewrite (`--no-mtp`, which fetches nothing), and put back after it (`drafter::keep`).
 pub fn vision_arguments(installed: &crate::vision::Installed, config: &Path) -> Vec<String> {
-    let mut args = setup_arguments(Some(&installed.bundle), &installed.model, config, installed.drafter, true);
+    let drafter = installed.drafter_kind().filter(|kind| *kind == DrafterKind::Mtp);
+    let mut args = setup_arguments(Some(&installed.bundle), &installed.model, config, drafter, true);
     // (the model is there: without this its shards are all read again, for one small file)
     args.extend(["--no-dspark".to_string(), "--vision-only".to_string()]);
     args
@@ -647,28 +703,53 @@ pub fn server_takes(straydog: &Path, option: &str) -> bool {
     help_of(straydog, &["--help"]).is_some_and(|help| help_has(&help, option))
 }
 
+/// Whether this Straydog fetches DFlash2 alone (`straydog fetch-dflash`), by the commands its help lists: one older than DFlash2 fetches MTP's alone, and no other.
+pub fn has_fetch_dflash(straydog: &Path) -> bool {
+    help_of(straydog, &["--help"]).is_some_and(|help| help_has(&help, "fetch-dflash"))
+}
+
 /// Whether a help text lists `option` as an option of its own, at the start of a line (after a short form, if it has one): `--no-mtp` is not `--mtp`, and a sentence that names it is not its line.
 fn help_has(help: &str, option: &str) -> bool {
     help.lines().any(|line| line.split_whitespace().take(2).any(|word| word.trim_end_matches(',') == option))
 }
 
-/// The arguments of a setup as this Straydog takes them: `--mtp` is left out for one that does not know it, which then decides the drafter by its own rule, as every Straydog
-/// did before. Anything else is as it was given.
+/// The arguments of a setup as this Straydog takes them. `--dflash` stays for one whose setup lists it; one that fetches DFlash2 alone sets the model up with no drafter (`--no-mtp`), and
+/// DFlash2 is fetched after it (`dflash_after_setup`); one older than DFlash2 is asked for MTP's, as it was before. `--mtp` is left out for one that does not know it, which then decides
+/// the drafter by its own rule, as every Straydog did before. Anything else is as it was given.
 pub fn for_this_straydog(straydog: &Path, args: Vec<String>) -> Vec<String> {
-    if args.first().is_some_and(|first| first == "setup") && args.iter().any(|arg| arg == "--mtp") && !setup_takes(straydog, "--mtp") {
+    if !args.first().is_some_and(|first| first == "setup") {
+        return args;
+    }
+    let mut args = args;
+    if args.iter().any(|arg| arg == "--dflash") && !setup_takes(straydog, "--dflash") {
+        let instead = if has_fetch_dflash(straydog) { "--no-mtp" } else { "--mtp" };
+        args = args.into_iter().map(|arg| if arg == "--dflash" { instead.to_string() } else { arg }).collect();
+    }
+    if args.iter().any(|arg| arg == "--mtp") && !setup_takes(straydog, "--mtp") {
         return args.into_iter().filter(|arg| arg != "--mtp").collect();
     }
     args
 }
 
-/// `bundle` names the bundle by all three labels, or only those it has (settings an older setup wrote); `None` leaves the choice to Straydog. With `drafter` the drafter is asked for
-/// whatever the graphics memory (setup's own rule would leave it out on a small card, and the person has said they want it), and without, left out.
-pub fn setup_arguments(bundle: Option<&Bundle>, folder: &Path, config: &Path, drafter: bool, vision: bool) -> Vec<String> {
+/// Whether DFlash2 is fetched after this setup, by `straydog fetch-dflash`: it was asked for (`--dflash`), and this Straydog fetches it alone but its setup does not get it
+/// (`for_this_straydog`). The arguments are those asked for, before `for_this_straydog`.
+pub fn dflash_after_setup(straydog: &Path, args: &[String]) -> bool {
+    args.first().is_some_and(|first| first == "setup") && args.iter().any(|arg| arg == "--dflash") && !setup_takes(straydog, "--dflash") && has_fetch_dflash(straydog)
+}
+
+/// `bundle` names the bundle by all three labels, or only those it has (settings an older setup wrote); `None` leaves the choice to Straydog. With `drafter` that drafter is asked for
+/// whatever the graphics memory (setup's own rule would leave it out on a small card, and the person has said they want it), and without, left out. DFlash2 is `--dflash`, which
+/// `for_this_straydog` makes what this Straydog takes.
+pub fn setup_arguments(bundle: Option<&Bundle>, folder: &Path, config: &Path, drafter: Option<DrafterKind>, vision: bool) -> Vec<String> {
     let mut args: Vec<String> = vec!["setup".into(), "--yes".into(), "--dir".into(), folder.display().to_string(), "--config".into(), config.display().to_string()];
     if let Some(bundle) = bundle {
         args.extend(bundle.arguments());
     }
-    args.push(if drafter { "--mtp" } else { "--no-mtp" }.into());
+    args.push(match drafter {
+        Some(DrafterKind::Mtp) => "--mtp",
+        Some(DrafterKind::Dflash2) => "--dflash",
+        None => "--no-mtp",
+    }.into());
     if !vision {
         args.push("--no-vision".into());
     }
@@ -1142,11 +1223,19 @@ fn parse_setup_sizes(line: &str) -> Option<(f64, f64)> {
     Some((amount(total)?, 0.0))
 }
 
+/// The stage of `fetch-dflash` that converts DFlash2's tensors: `building DFlash2 drafter (Q8_0)`.
+const BUILDING_DFLASH2: &str = "building DFlash2 drafter";
+
+/// Whether a stage counts values and not bytes: the building of a drafter, MTP's or DFlash2's.
+fn counts_values(stage: &str) -> bool {
+    stage.starts_with("building the drafter") || stage.starts_with(BUILDING_DFLASH2)
+}
+
 /// The bar's place and the line under it for a line of progress: the whole where it is known, and always what is going on now.
 pub fn setup_progress(stage: &str, done: f64, total: f64, tally: &SetupTally) -> (f64, String) {
     let words = stage_words(stage);
-    // (the drafter counts values and not bytes)
-    let now = if stage.starts_with("building the drafter") { format!("{words}: {:.0}%", 100.0 * done / total.max(0.001)) } else { format!("{words}: {done:.1} / {total:.1} GB") };
+    // (a drafter counts values and not bytes)
+    let now = if counts_values(stage) { format!("{words}: {:.0}%", 100.0 * done / total.max(0.001)) } else { format!("{words}: {done:.1} / {total:.1} GB") };
     match tally.overall() {
         Some((here, whole)) => (here / whole, format!("{now}  ·  {}", tf("{0} of {1} GB in all ({2}%)", &[&format!("{here:.1}"), &format!("{whole:.1}"), &format!("{:.0}", 100.0 * here / whole)]))),
         None => (done / total.max(0.001), now),
@@ -1155,9 +1244,9 @@ pub fn setup_progress(stage: &str, done: f64, total: f64, tally: &SetupTally) ->
 
 /// A stage of `straydog setup` in the person's language: what is left is the name of a file.
 pub fn stage_words(stage: &str) -> String {
-    for (english, words) in [("downloading ", t("Downloading {0}")), ("checking the partial ", t("Checking what has arrived of {0}")), ("authenticating ", t("Checking {0}")), ("building the verity tree of ", t("Preparing {0}")), ("building the drafter", t("Building the faster-writing data {0}"))] {
+    for (english, words) in [("downloading ", t("Downloading {0}")), ("checking the partial ", t("Checking what has arrived of {0}")), ("authenticating ", t("Checking {0}")), ("building the verity tree of ", t("Preparing {0}")), ("building the drafter", t("Building the faster-writing data {0}")), (BUILDING_DFLASH2, t("Building the faster-writing data {0}"))] {
         if let Some(rest) = stage.strip_prefix(english) {
-            return words.replace("{0}", rest.trim());
+            return words.replace("{0}", rest.trim()).trim_end().to_string();
         }
     }
     stage.to_string()
@@ -1290,14 +1379,41 @@ mod tests {
 
     #[test]
     fn a_vision_file_alone_keeps_the_rest_as_the_settings_have_it() {
-        let installed = crate::vision::Installed { model: PathBuf::from(r"D:\models\Qwen\IQ2_XS"), bundle: Bundle::from_settings(None, None, "IQ2_XS"), drafter: true, named: None };
+        let installed = crate::vision::Installed { model: PathBuf::from(r"D:\models\Qwen\IQ2_XS"), bundle: Bundle::from_settings(None, None, "IQ2_XS"), drafter: Some(PathBuf::from(r"D:\models\Qwen\mtp")), named: None };
         let args = vision_arguments(&installed, Path::new("C"));
         let joined = args.join(" ");
         assert!(joined.contains(r"--dir D:\models\Qwen\IQ2_XS"), "the bundle's own folder, which setup then does not put a level down: {joined}");
         assert!(joined.contains("--model-name Qwen3.8-Flash-Next --provider ISTA-DASLab --quant IQ2_XS") && !joined.contains("--no-vision") && !joined.contains("--no-mtp") && joined.contains("--no-dspark"), "{joined}");
         assert!(args.contains(&"--vision-only".to_string()) && args.contains(&"--mtp".to_string()), "the drafter it has is kept whatever the graphics memory: {joined}");
-        let without = vision_arguments(&crate::vision::Installed { drafter: false, ..installed }, Path::new("C"));
+        let without = vision_arguments(&crate::vision::Installed { drafter: None, ..installed.clone() }, Path::new("C"));
         assert!(without.contains(&"--no-mtp".to_string()) && !without.contains(&"--mtp".to_string()), "a drafter it has not got is not fetched now");
+        // DFlash2's is setup's to know nothing of: it is not swapped for MTP's, and is put back after setup's rewrite (`drafter::keep`)
+        let dflash2 = vision_arguments(&crate::vision::Installed { drafter: Some(PathBuf::from(r"D:\models\Qwen\dflash2")), ..installed }, Path::new("C"));
+        assert!(dflash2.contains(&"--no-mtp".to_string()) && dflash2.contains(&"--vision-only".to_string()), "{dflash2:?}");
+        assert!(!dflash2.iter().any(|arg| arg == "--mtp" || arg == "--dflash"), "nothing fetched but the vision file: {dflash2:?}");
+    }
+
+    /// A model with DFlash2 in its settings gets its vision file, and keeps DFlash2: setup is asked for no drafter, its rewrite of the settings drops DFlash2's line, and that line
+    /// comes back as it was.
+    #[test]
+    fn a_vision_file_for_a_model_with_dflash2_leaves_dflash2_in_use() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let config = dir.path().join("engine.toml");
+        let model = dir.path().join("Qwen3.8-Flash-Next").join("Unsloth-UD-IQ1_S");
+        let dflash2 = dir.path().join("Qwen3.8-Flash-Next").join("dflash2");
+        std::fs::create_dir_all(&dflash2).unwrap();
+        std::fs::write(dflash2.join(DrafterKind::Dflash2.file_name()), b"x").unwrap();
+        let settings = format!("model = '{}'\nmodel_draft = '{}'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_S\"\n", model.display(), dflash2.display());
+        std::fs::write(&config, &settings).unwrap();
+        let before = crate::vision::installed(&settings).unwrap();
+        assert_eq!(before.drafter_kind(), Some(DrafterKind::Dflash2));
+        let args = vision_arguments(&before, &config);
+        assert!(args.contains(&"--no-mtp".to_string()) && !args.contains(&"--mtp".to_string()), "MTP is not fetched over it: {args:?}");
+        // what setup writes when it is told --no-mtp
+        std::fs::write(&config, format!("# Written by `straydog setup`\nmodel = '{}'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_S\"\n", model.display())).unwrap();
+        assert_eq!(crate::drafter::keep(&config, &before), Ok(true));
+        let after = crate::vision::installed(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!((after.drafter, after.bundle), (before.drafter, before.bundle));
     }
 
     #[test]
@@ -1624,7 +1740,7 @@ mod tests {
 
     #[test]
     fn setup_is_told_the_model_the_provider_and_the_quantization() {
-        let whole = |bundle: Option<&Bundle>| setup_arguments(bundle, Path::new("M"), Path::new("C"), true, true).join(" ");
+        let whole = |bundle: Option<&Bundle>| setup_arguments(bundle, Path::new("M"), Path::new("C"), Some(DrafterKind::Mtp), true).join(" ");
         let args = whole(Some(&Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_M")));
         assert!(args.contains("--model-name Qwen3.8-Flash-Next --provider Unsloth --quant UD-IQ1_M"), "{args}");
         // only the ones known, for a bundle an older setup wrote that no table knows
@@ -1634,7 +1750,7 @@ mod tests {
         let own = whole(None);
         assert!(!own.contains("--model-name") && !own.contains("--provider") && !own.contains("--quant"), "{own}");
         // the vision file of a model set up by 0.1.3 asks for it by the labels it has now
-        let installed = crate::vision::Installed { model: PathBuf::from(r"D:\m\GSQ-RCO-IQ2_XS"), bundle: Bundle::from_settings(None, None, "GSQ-RCO-IQ2_XS"), drafter: true, named: None };
+        let installed = crate::vision::Installed { model: PathBuf::from(r"D:\m\GSQ-RCO-IQ2_XS"), bundle: Bundle::from_settings(None, None, "GSQ-RCO-IQ2_XS"), drafter: Some(PathBuf::from(r"D:\m\mtp")), named: None };
         let vision = vision_arguments(&installed, Path::new("C")).join(" ");
         assert!(vision.contains("--model-name DeepSeek-V4.1-Flash-1017 --provider ISTA-DASLab --quant IQ2_XS"), "{vision}");
     }
@@ -1952,11 +2068,11 @@ mod tests {
 
     #[test]
     fn setup_asks_nothing_and_writes_this_apps_file() {
-        let args = setup_arguments(Some(&Bundle::new("Qwen3.8-Flash-Next", "ISTA-DASLab", "IQ2_XS")), Path::new("M"), Path::new("C"), false, true);
+        let args = setup_arguments(Some(&Bundle::new("Qwen3.8-Flash-Next", "ISTA-DASLab", "IQ2_XS")), Path::new("M"), Path::new("C"), None, true);
         assert_eq!(&args[..2], ["setup", "--yes"]);
         assert!(args.contains(&"--no-mtp".to_string()) && args.contains(&"IQ2_XS".to_string()));
         assert!(!args.contains(&"--mtp".to_string()), "left out: setup refuses both");
-        let chosen = setup_arguments(None, Path::new("M"), Path::new("C"), true, false);
+        let chosen = setup_arguments(None, Path::new("M"), Path::new("C"), Some(DrafterKind::Mtp), false);
         assert!(chosen.contains(&"--no-vision".to_string()), "left out when asked");
         assert!(!chosen.contains(&"--no-mtp".to_string()) && !chosen.contains(&"--quant".to_string()));
         assert!(!chosen.contains(&"--vision-only".to_string()), "only for a model already there");
@@ -1967,10 +2083,12 @@ mod tests {
     fn the_drafter_is_asked_for_when_it_is_wanted_and_left_out_when_it_is_not() {
         let count = |args: &[String], option: &str| args.iter().filter(|arg| *arg == option).count();
         for bundle in [Some(Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_S")), None] {
-            let on = setup_arguments(bundle.as_ref(), Path::new("M"), Path::new("C"), true, true);
-            assert_eq!((count(&on, "--mtp"), count(&on, "--no-mtp")), (1, 0), "{on:?}");
-            let off = setup_arguments(bundle.as_ref(), Path::new("M"), Path::new("C"), false, true);
-            assert_eq!((count(&off, "--mtp"), count(&off, "--no-mtp")), (0, 1), "{off:?}");
+            let on = setup_arguments(bundle.as_ref(), Path::new("M"), Path::new("C"), Some(DrafterKind::Mtp), true);
+            assert_eq!((count(&on, "--mtp"), count(&on, "--no-mtp"), count(&on, "--dflash")), (1, 0, 0), "{on:?}");
+            let dflash2 = setup_arguments(bundle.as_ref(), Path::new("M"), Path::new("C"), Some(DrafterKind::Dflash2), true);
+            assert_eq!((count(&dflash2, "--mtp"), count(&dflash2, "--no-mtp"), count(&dflash2, "--dflash")), (0, 0, 1), "{dflash2:?}");
+            let off = setup_arguments(bundle.as_ref(), Path::new("M"), Path::new("C"), None, true);
+            assert_eq!((count(&off, "--mtp"), count(&off, "--no-mtp"), count(&off, "--dflash")), (0, 1, 0), "{off:?}");
         }
     }
 
@@ -1997,7 +2115,7 @@ mod tests {
         };
         let old = program("old", &["Options:", "      --no-mtp    Leave out the MTP drafter", "      --force     With --quant"]);
         let new = program("new", &["Options:", "      --no-mtp    Leave out the MTP drafter", "      --mtp       Get the MTP drafter"]);
-        let args = |drafter| setup_arguments(Some(&Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_S")), Path::new("M"), Path::new("C"), drafter, true);
+        let args = |drafter: bool| setup_arguments(Some(&Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_S")), Path::new("M"), Path::new("C"), drafter.then_some(DrafterKind::Mtp), true);
         assert!(!setup_takes(&old, "--mtp") && setup_takes(&new, "--mtp") && setup_takes(&old, "--force"));
         let (for_old, for_new) = (for_this_straydog(&old, args(true)), for_this_straydog(&new, args(true)));
         assert!(!for_old.contains(&"--mtp".to_string()) && !for_old.contains(&"--no-mtp".to_string()), "setup's own rule: {for_old:?}");
@@ -2008,6 +2126,97 @@ mod tests {
         assert_eq!(for_this_straydog(&old, alone.clone()), alone, "not a setup: nothing to ask");
         // a program that cannot be run takes nothing
         assert!(!setup_takes(&dir.path().join("none.exe"), "--mtp"));
+        assert!(!has_fetch_dflash(&dir.path().join("none.exe")) && !has_fetch_dflash(&old) && !has_fetch_dflash(&new));
+    }
+
+    /// DFlash2 asked for, of each Straydog by what its help says: one whose setup lists `--dflash` gets it; one that fetches it alone sets the model up with no drafter and fetches it
+    /// after; one older than DFlash2 gets MTP's as it did, or setup's own rule where it does not know `--mtp` either.
+    #[test]
+    fn dflash2_is_asked_for_as_each_straydog_can_get_it() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let program = |name: &str, lines: &[&str]| {
+            let file = dir.path().join(format!("{name}.cmd"));
+            std::fs::write(&file, format!("@echo off\r\n{}\r\n", lines.iter().map(|line| format!("echo {line}")).collect::<Vec<_>>().join("\r\n"))).unwrap();
+            file
+        };
+        let oldest = program("oldest", &["Commands:", "  setup       Set up a model", "  fetch-mtp   Build the MTP drafter alone", "Options:", "      --no-mtp    Leave out the MTP drafter"]);
+        let mtp = program("mtp", &["Commands:", "  setup       Set up a model", "  fetch-mtp   Build the MTP drafter alone", "Options:", "      --no-mtp    Leave out the MTP drafter", "      --mtp       Get the MTP drafter"]);
+        let fetches = program("fetches", &["Commands:", "  setup         Set up a model", "  fetch-mtp     Build the MTP drafter alone", "  fetch-dflash  Build the DFlash2 drafter alone", "Options:", "      --no-mtp    Leave out the MTP drafter", "      --mtp       Get the MTP drafter"]);
+        let sets_up = program("sets-up", &["Commands:", "  setup         Set up a model", "  fetch-dflash  Build the DFlash2 drafter alone", "Options:", "      --no-mtp    Leave out the MTP drafter", "      --mtp       Get the MTP drafter", "      --dflash    Get the DFlash2 drafter"]);
+        assert!(!has_fetch_dflash(&oldest) && !has_fetch_dflash(&mtp) && has_fetch_dflash(&fetches) && has_fetch_dflash(&sets_up));
+        assert!(!setup_takes(&fetches, "--dflash") && setup_takes(&sets_up, "--dflash"));
+        let asked = setup_arguments(Some(&Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_S")), Path::new("M"), Path::new("C"), Some(DrafterKind::Dflash2), true);
+        let drafter_of = |args: &[String]| args.iter().filter(|arg| ["--mtp", "--no-mtp", "--dflash"].contains(&arg.as_str())).cloned().collect::<Vec<_>>();
+        let gets = |straydog: &Path| (drafter_of(&for_this_straydog(straydog, asked.clone())), dflash_after_setup(straydog, &asked));
+        assert_eq!(gets(&sets_up), (vec!["--dflash".to_string()], false), "setup gets it itself");
+        assert_eq!(gets(&fetches), (vec!["--no-mtp".to_string()], true), "the model with no drafter, and DFlash2 fetched after it");
+        assert_eq!(gets(&mtp), (vec!["--mtp".to_string()], false), "MTP's, as before");
+        assert_eq!(gets(&oldest), (Vec::<String>::new(), false), "setup's own rule, as before");
+        let asked_len = asked.len();
+        assert_eq!(for_this_straydog(&fetches, asked.clone()).len(), asked_len, "only the one is changed");
+        // MTP asked for of a Straydog that fetches DFlash2 is MTP still, and nothing comes after it
+        let mtp_asked = setup_arguments(None, Path::new("M"), Path::new("C"), Some(DrafterKind::Mtp), true);
+        assert_eq!((drafter_of(&for_this_straydog(&fetches, mtp_asked.clone())), dflash_after_setup(&fetches, &mtp_asked)), (vec!["--mtp".to_string()], false));
+        // nor after a setup with no drafter, or a run that is not a setup
+        let none = setup_arguments(None, Path::new("M"), Path::new("C"), None, true);
+        assert!(!dflash_after_setup(&fetches, &none));
+        let alone = crate::drafter::fetch_arguments(DrafterKind::Dflash2, Path::new("D"));
+        assert_eq!(for_this_straydog(&fetches, alone.clone()), alone);
+        assert!(!dflash_after_setup(&fetches, &alone));
+    }
+
+    /// The conversion of DFlash2 counts values, as MTP's building does: it is said in percent, in the person's words, and the bar of a file alone follows it.
+    #[test]
+    fn building_dflash2_is_said_in_percent() {
+        let alone = SetupTally::default();
+        assert_eq!(stage_words("building DFlash2 drafter (Q8_0)"), "Building the faster-writing data (Q8_0)");
+        let (fraction, words) = setup_progress("building DFlash2 drafter (Q8_0)", 0.25, 1.0, &alone);
+        assert_eq!((fraction, words.as_str()), (0.25, "Building the faster-writing data (Q8_0): 25%"));
+        let (_, words) = setup_progress("building the drafter", 3.0, 4.0, &alone);
+        assert_eq!(words, "Building the faster-writing data: 75%", "MTP's as before, with no space where its stage names nothing more");
+        // the download before it is in GB, as every download is
+        let (_, words) = setup_progress("downloading model.safetensors", 0.6, 1.2, &alone);
+        assert_eq!(words, "Downloading model.safetensors: 0.6 / 1.2 GB");
+        assert!(matches!(parse_setup_line("building DFlash2 drafter (Q8_0): 120.5/481.0 GB"), SetupLine::Progress { ref stage, .. } if stage == "building DFlash2 drafter (Q8_0)"));
+    }
+
+    /// Of a Straydog that fetches DFlash2, Qwen3.8's bundles get it in place of MTP's, with its size where the list does not say it; DeepSeek's are as they were. The total is what is
+    /// downloaded with the choices made.
+    #[test]
+    fn dflash2_is_offered_for_qwen_alone_with_what_it_takes_to_download() {
+        let list = r#"{"machine": {"gpus": [], "ram_bytes": 0}, "bundles": [
+            {"model": "Qwen3.8-Flash-Next", "provider": "Unsloth", "quant": "UD-IQ1_S", "runs": true, "recommended": true, "download_bytes": 20000000000,
+             "extras": [{"name": "mtp", "download_bytes": 5000000000}, {"name": "vision", "download_bytes": 1000000000}]},
+            {"model": "Qwen3.8-Flash-Next", "provider": "ISTA-DASLab", "quant": "IQ2_XS", "runs": true, "download_bytes": 21300000000,
+             "extras": [{"name": "mtp", "download_bytes": 5000000000}, {"name": "dflash2", "download_bytes": 1300000000}]},
+            {"model": "DeepSeek-V4.1-Flash-1017", "provider": "Unsloth", "quant": "UD-IQ1_M", "runs": true, "download_bytes": 50000000000, "extras": [{"name": "vision", "download_bytes": 2000000000}]}]}"#;
+        let mut catalog = parse_list(list, true).unwrap();
+        let of = |catalog: &Catalog, quant: &str| catalog.entries.iter().find(|entry| entry.bundle.as_ref().is_some_and(|bundle| bundle.quant == quant)).cloned().unwrap();
+        // as an older Straydog lists it: MTP's
+        let before = of(&catalog, "UD-IQ1_S");
+        assert_eq!((before.drafter(), before.drafter_download()), (Some(DrafterKind::Mtp), Some(5_000_000_000)));
+        assert_eq!(before.download(true, true), Some(20_000_000_000));
+        assert_eq!(before.download(true, false), Some(15_000_000_000), "as it was without the drafter");
+        assert_eq!(before.download(false, false), Some(14_000_000_000));
+        offer_dflash2(&mut catalog);
+        let qwen = of(&catalog, "UD-IQ1_S");
+        assert_eq!((qwen.drafter(), qwen.drafter_download()), (Some(DrafterKind::Dflash2), Some(crate::drafter::DFLASH2_DOWNLOAD_BYTES)), "its size where the list does not say it");
+        assert_eq!(gb_file(qwen.drafter_download().unwrap()), "1.2 GB");
+        assert_eq!(qwen.download(true, true), Some(15_000_000_000 + crate::drafter::DFLASH2_DOWNLOAD_BYTES), "MTP's is not fetched, DFlash2's is");
+        assert_eq!(qwen.download(true, false), Some(15_000_000_000));
+        let listed = of(&catalog, "IQ2_XS");
+        assert_eq!((listed.drafter(), listed.drafter_download()), (Some(DrafterKind::Dflash2), Some(1_300_000_000)), "as the list says it");
+        assert_eq!(listed.download(true, true), Some(16_300_000_000));
+        assert_eq!(listed.download(true, false), Some(15_000_000_000));
+        let deepseek = of(&catalog, "UD-IQ1_M");
+        assert_eq!((deepseek.drafter(), deepseek.dflash), (None, false), "no drafter for another model");
+        assert_eq!((deepseek.download(true, true), deepseek.download(false, true)), (Some(50_000_000_000), Some(48_000_000_000)));
+        // Straydog's own choice may be Qwen3.8: DFlash2 is fetched after it only then
+        let mut chosen = Catalog { entries: parse_catalog(""), ..Catalog::default() };
+        assert_eq!(chosen.entries[0].drafter(), None);
+        offer_dflash2(&mut chosen);
+        assert_eq!(chosen.entries[0].drafter(), Some(DrafterKind::Dflash2));
+        assert_eq!(chosen.entries[0].download(true, true), None, "it is not known what it takes");
     }
 
     #[test]

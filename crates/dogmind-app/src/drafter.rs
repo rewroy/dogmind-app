@@ -1,6 +1,8 @@
-//! The MTP drafter ("faster-writing data") of a model that is set up already. `straydog setup` has no way to fetch it alone: with `--mtp` it reads every shard of the model again,
-//! for a file of under a gigabyte. `straydog fetch-mtp` builds just that file (and keeps one that is there, after checking it), and this module puts it in the settings as setup
-//! would: `model_draft` is the folder the file is in. A model yet to be set up gets its drafter from setup itself (`--mtp`, in `engine::setup_arguments`).
+//! The drafter ("faster-writing data") of a model that is set up already: Qwen3.8's MTP drafter, or DFlash2, a block-diffusion drafter made for the same model. `straydog setup` has no way to
+//! fetch one alone: with `--mtp` it reads every shard of the model again, for a file of under a gigabyte. `straydog fetch-mtp` and `straydog fetch-dflash` build just that file (and keep one
+//! that is there, after checking it), and this module puts it in the settings as setup would: `model_draft` is the folder the file is in, and the engine tells the two apart by the file's
+//! name (DFlash2's first, where a folder has both). A model yet to be set up gets its drafter from setup itself (`engine::setup_arguments`), or, from a Straydog whose setup has no word for
+//! DFlash2, from its fetch right after the setup (`engine::dflash_after_setup`).
 
 use crate::lang::{t, tf};
 use crate::vision::Installed;
@@ -8,22 +10,76 @@ use std::path::{Path, PathBuf};
 
 const KEY: &str = "model_draft";
 
-/// Where setup puts the drafter of a model: `mtp`, beside the folders of the model's bundles, which all of them share.
-pub fn directory(installed: &Installed) -> PathBuf {
-    installed.model.parent().map_or_else(|| installed.model.join("mtp"), |parent| parent.join("mtp"))
+/// Which drafter: each has a file of its own name, in a folder of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrafterKind {
+    /// DFlash2, a block-diffusion drafter for Qwen3.8-Flash-Next: about 1.2 GB to download, and up to seven tokens drafted at a time.
+    Dflash2,
+    /// Qwen3.8's MTP drafter: about 5 GB to download, and up to three tokens drafted at a time.
+    Mtp,
 }
 
-const FETCH: &str = "fetch-mtp";
+/// What DFlash2's fetch downloads, where the list of bundles does not say: its tensors as they are published (`incoai/Qwen3.8-Flash-Next-DFlash2`, `model.safetensors`), which the fetch
+/// converts on the CPU into a file of 760,351,456 bytes.
+pub const DFLASH2_DOWNLOAD_BYTES: u64 = 1_206_140_008;
 
-/// `straydog fetch-mtp`, for the folder the drafter goes in.
-pub fn fetch_arguments(directory: &Path) -> Vec<String> {
-    vec![FETCH.into(), "--model-draft".into(), directory.display().to_string()]
+impl DrafterKind {
+    /// The folder it goes in, beside the folders of the model's bundles, which all of them share.
+    fn folder(self) -> &'static str {
+        match self {
+            DrafterKind::Dflash2 => "dflash2",
+            DrafterKind::Mtp => "mtp",
+        }
+    }
+
+    /// The name the engine looks for in the folder `model_draft` names.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            DrafterKind::Dflash2 => "Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf",
+            DrafterKind::Mtp => "Qwen3.8-Flash-Next-MTP-Q2_0.gguf",
+        }
+    }
+
+    /// The command of `straydog` that fetches it alone.
+    fn fetch(self) -> &'static str {
+        match self {
+            DrafterKind::Dflash2 => "fetch-dflash",
+            DrafterKind::Mtp => "fetch-mtp",
+        }
+    }
+
+    /// The drafter a `model_draft` names, by the last part of its path: DFlash2's folder or file is DFlash2, and any other MTP, as every drafter before DFlash2 was. Either way of writing a
+    /// folder is read, whichever system reads it.
+    pub fn named_by(path: &Path) -> DrafterKind {
+        let text = path.to_string_lossy().to_lowercase();
+        let last = text.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("");
+        if last.contains("dflash2") { DrafterKind::Dflash2 } else { DrafterKind::Mtp }
+    }
 }
 
-/// Whether a run of `straydog` is this fetch. It downloads and converts on the CPU: it reads no shard of the model and takes nothing of the card, so the engine that is running keeps
-/// running beside it, and the fetch is no second engine for one that starts.
+/// Where setup puts a drafter of the model: its own folder beside the folders of the model's bundles, which all of them share.
+pub fn directory(installed: &Installed, kind: DrafterKind) -> PathBuf {
+    installed.model.parent().map_or_else(|| installed.model.join(kind.folder()), |parent| parent.join(kind.folder()))
+}
+
+/// `straydog fetch-mtp` or `straydog fetch-dflash`, for the folder the drafter goes in.
+pub fn fetch_arguments(kind: DrafterKind, directory: &Path) -> Vec<String> {
+    vec![kind.fetch().into(), "--model-draft".into(), directory.display().to_string()]
+}
+
+/// Whether a run of `straydog` is one of these fetches. Each downloads and converts on the CPU: it reads no shard of the model and takes nothing of the card, so the engine that is running
+/// keeps running beside it, and the fetch is no second engine for one that starts.
 pub fn is_fetch(args: &[String]) -> bool {
-    args.first().is_some_and(|first| first == FETCH)
+    args.first().is_some_and(|first| [DrafterKind::Dflash2, DrafterKind::Mtp].iter().any(|kind| first == kind.fetch()))
+}
+
+/// Whether `directory` has the drafter the engine would take: DFlash2's file by the one name the engine looks for, and for MTP a `.gguf` of any name, as `fetch-mtp` has made it since it
+/// began. The tensors a drafter is built from are not one.
+pub fn has_drafter(directory: &Path, kind: DrafterKind) -> bool {
+    match kind {
+        DrafterKind::Dflash2 => directory.join(kind.file_name()).is_file(),
+        DrafterKind::Mtp => std::fs::read_dir(directory).into_iter().flatten().flatten().any(|entry| entry.path().extension().is_some_and(|extension| extension == "gguf")),
+    }
 }
 
 /// Whether a line of the settings is `model_draft`'s: one that sets it, or with `or_put_aside` one that a `#` has put aside too.
@@ -39,8 +95,8 @@ fn quoted(path: &Path) -> String {
     if text.contains(['\'', '\r', '\n']) { format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")) } else { format!("'{text}'") }
 }
 
-/// The settings with `model_draft` naming `directory`: the line there already, set or put aside, is replaced; with none, it goes after `model`, with the rest of what setup writes
-/// at the top of the file.
+/// The settings with `model_draft` naming `directory`: the line there already, set or put aside, is replaced, and so is one that names the other drafter (there is one line, whichever
+/// drafter it names); with none, it goes after `model`, with the rest of what setup writes at the top of the file.
 fn with_drafter(config: &str, directory: &Path) -> Option<String> {
     let line = format!("{KEY} = {}", quoted(directory));
     let mut lines: Vec<String> = Vec::new();
@@ -67,10 +123,10 @@ fn without_drafter(config: &str) -> String {
     config.lines().map(|line| if is_key(line, false) { format!("# {}", line.trim_start()) } else { line.to_string() }).collect::<Vec<_>>().join("\n") + "\n"
 }
 
-/// Puts the drafter that `fetch-mtp` has made in `directory` into the settings. Whether anything was changed.
-pub fn turn_on(config_file: &Path, directory: &Path) -> Result<bool, String> {
-    let has_the_file = std::fs::read_dir(directory).into_iter().flatten().flatten().any(|entry| entry.path().extension().is_some_and(|extension| extension == "gguf"));
-    if !has_the_file {
+/// Puts the drafter that the fetch has made in `directory` into the settings, in place of the one they named before, if any: MTP's gives way to DFlash2's on the same line. Whether
+/// anything was changed.
+pub fn turn_on(config_file: &Path, directory: &Path, kind: DrafterKind) -> Result<bool, String> {
+    if !has_drafter(directory, kind) {
         return Err(tf("The faster-writing data is not in {0}.", &[&directory.display()]));
     }
     let config = std::fs::read_to_string(config_file).map_err(|error| format!("{}: {error}", config_file.display()))?;
@@ -92,35 +148,94 @@ pub fn turn_off(config_file: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The folder a `model_draft` that `turn_off` put aside names.
+fn put_aside(config: &str) -> Option<PathBuf> {
+    config.lines().filter(|line| is_key(line, true) && !is_key(line, false)).find_map(|line| crate::vision::value_of(line.trim_start().trim_start_matches('#'), KEY)).map(PathBuf::from)
+}
+
+/// Where turning the drafter of the model set up on gets it from: the one that was turned off, while its file is still there (no download, as the person was told), or else the one on offer
+/// now, in its own folder.
+pub fn to_turn_on(config: &str, installed: &Installed, offered: DrafterKind) -> (PathBuf, DrafterKind) {
+    if let Some(folder) = put_aside(config) {
+        let kind = DrafterKind::named_by(&folder);
+        if has_drafter(&folder, kind) {
+            return (folder, kind);
+        }
+    }
+    (directory(installed, offered), offered)
+}
+
+/// After a setup that rewrote the settings for another file of the model that is there (its vision file), the DFlash2 drafter they named before is put back: setup keeps MTP's when it is
+/// asked to (`engine::vision_arguments`), and has no word for DFlash2's. Whether anything was changed; nothing is for MTP's, or where DFlash2's file has gone since.
+pub fn keep(config_file: &Path, before: &Installed) -> Result<bool, String> {
+    match (before.drafter.as_deref(), before.drafter_kind()) {
+        (Some(folder), Some(DrafterKind::Dflash2)) if has_drafter(folder, DrafterKind::Dflash2) => turn_on(config_file, folder, DrafterKind::Dflash2),
+        _ => Ok(false),
+    }
+}
+
+/// Where DFlash2 goes for the model whose settings a setup has just written, when it is the model DFlash2 is made for; none for another model, or where there are no settings.
+pub fn dflash2_after_setup(config_file: &Path) -> Option<PathBuf> {
+    let installed = crate::vision::installed(&std::fs::read_to_string(config_file).ok()?)?;
+    installed.bundle.has_dflash2().then(|| directory(&installed, DrafterKind::Dflash2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::Bundle;
 
     fn installed(model: &str) -> Installed {
-        Installed { model: PathBuf::from(model), bundle: Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_S"), drafter: false, named: None }
+        Installed { model: PathBuf::from(model), bundle: Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_S"), drafter: None, named: None }
     }
 
     #[test]
     fn the_drafter_is_fetched_alone_into_the_folder_setup_would_use() {
         let one = installed(r"D:\models\Qwen3.8-Flash-Next\Unsloth-UD-IQ1_S");
-        assert_eq!(directory(&one), PathBuf::from(r"D:\models\Qwen3.8-Flash-Next\mtp"));
-        assert_eq!(fetch_arguments(&directory(&one)), ["fetch-mtp", "--model-draft", r"D:\models\Qwen3.8-Flash-Next\mtp"]);
-        let args = fetch_arguments(&directory(&one)).join(" ");
+        assert_eq!(directory(&one, DrafterKind::Mtp), PathBuf::from(r"D:\models\Qwen3.8-Flash-Next\mtp"));
+        assert_eq!(fetch_arguments(DrafterKind::Mtp, &directory(&one, DrafterKind::Mtp)), ["fetch-mtp", "--model-draft", r"D:\models\Qwen3.8-Flash-Next\mtp"]);
+        let args = fetch_arguments(DrafterKind::Mtp, &directory(&one, DrafterKind::Mtp)).join(" ");
         assert!(!args.contains("setup") && !args.contains("--quant"), "no bundle is named, and none of its shards is read: {args}");
+    }
+
+    /// DFlash2 has a folder of its own beside MTP's, which every bundle of the model shares, and a fetch of its own.
+    #[test]
+    fn dflash2_is_fetched_alone_into_its_own_folder_beside_mtps() {
+        let one = installed(r"D:\models\Qwen3.8-Flash-Next\Unsloth-UD-IQ1_S");
+        let other = installed(r"D:\models\Qwen3.8-Flash-Next\ISTA-DASLab-IQ2_XS");
+        let folder = directory(&one, DrafterKind::Dflash2);
+        assert_eq!(folder, PathBuf::from(r"D:\models\Qwen3.8-Flash-Next\dflash2"));
+        assert_eq!(directory(&other, DrafterKind::Dflash2), folder, "shared by the model's bundles");
+        assert_ne!(folder, directory(&one, DrafterKind::Mtp));
+        assert_eq!(fetch_arguments(DrafterKind::Dflash2, &folder), ["fetch-dflash", "--model-draft", r"D:\models\Qwen3.8-Flash-Next\dflash2"]);
     }
 
     #[test]
     fn only_the_fetch_is_the_run_that_leaves_the_engine_alone() {
         let one = installed(r"D:\models\Qwen3.8-Flash-Next\Unsloth-UD-IQ1_S");
-        assert!(is_fetch(&fetch_arguments(&directory(&one))));
+        for kind in [DrafterKind::Mtp, DrafterKind::Dflash2] {
+            assert!(is_fetch(&fetch_arguments(kind, &directory(&one, kind))), "{kind:?}");
+        }
         let config = Path::new("C");
         let bundle = Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_S");
-        let setup = crate::engine::setup_arguments(Some(&bundle), Path::new(r"D:\models"), config, true, true);
-        assert!(!is_fetch(&setup), "the model's own setup reads its shards and probes the card: {setup:?}");
-        let vision = crate::engine::vision_arguments(&Installed { drafter: true, ..one }, config);
+        for drafter in [Some(DrafterKind::Mtp), Some(DrafterKind::Dflash2), None] {
+            let setup = crate::engine::setup_arguments(Some(&bundle), Path::new(r"D:\models"), config, drafter, true);
+            assert!(!is_fetch(&setup), "the model's own setup reads its shards and probes the card: {setup:?}");
+        }
+        let vision = crate::engine::vision_arguments(&Installed { drafter: Some(PathBuf::from(r"D:\models\Qwen3.8-Flash-Next\mtp")), ..one }, config);
         assert!(!is_fetch(&vision), "the vision file's setup too: {vision:?}");
         assert!(!is_fetch(&[]));
+        assert!(!is_fetch(&["fetch".to_string()]), "the model's own fetch");
+    }
+
+    #[test]
+    fn the_drafter_is_known_by_the_folder_or_the_file_the_settings_name() {
+        for path in [r"D:\models\Qwen3.8-Flash-Next\dflash2", r"D:\models\Qwen3.8-Flash-Next\dflash2\", r"D:\models\Qwen3.8-Flash-Next\DFlash2", r"D:\m\Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf", "/models/dflash2"] {
+            assert_eq!(DrafterKind::named_by(Path::new(path)), DrafterKind::Dflash2, "{path}");
+        }
+        for path in [r"D:\models\Qwen3.8-Flash-Next\mtp", r"D:\m\Qwen3.8-Flash-Next-MTP-Q2_0.gguf", r"D:\drafters", r"D:\dflash2\mtp"] {
+            assert_eq!(DrafterKind::named_by(Path::new(path)), DrafterKind::Mtp, "{path}");
+        }
     }
 
     #[test]
@@ -128,9 +243,10 @@ mod tests {
         let config = "# Written by `straydog setup`\nmodel = 'D:\\models\\Qwen3.8-Flash-Next\\Unsloth-UD-IQ1_S'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_S\"\nport = 9000\n";
         let dir = Path::new(r"D:\models\Qwen3.8-Flash-Next\mtp");
         let written = with_drafter(config, dir).unwrap();
-        assert_eq!(crate::vision::installed(config).unwrap().drafter, false);
+        assert_eq!(crate::vision::installed(config).unwrap().drafter, None);
         let read = crate::vision::installed(&written).unwrap();
-        assert!(read.drafter, "{written}");
+        assert_eq!(read.drafter.as_deref(), Some(dir), "{written}");
+        assert_eq!(read.drafter_kind(), Some(DrafterKind::Mtp));
         assert!(written.contains("model_draft = 'D:\\models\\Qwen3.8-Flash-Next\\mtp'\nmodel_name"), "{written}");
         assert!(written.contains("port = 9000") && written.contains("# Written by"), "the rest stays: {written}");
         // once, and the same again changes nothing
@@ -140,6 +256,27 @@ mod tests {
         assert_eq!(with_drafter("port = 9000\n", dir), None);
     }
 
+    /// MTP's line gives way to DFlash2's and back, set or put aside: one line all the while, in the same place, and the rest as it was.
+    #[test]
+    fn a_switch_between_the_drafters_rewrites_the_one_line() {
+        let (mtp, dflash2) = (Path::new(r"D:\m\Qwen3.8-Flash-Next\mtp"), Path::new(r"D:\m\Qwen3.8-Flash-Next\dflash2"));
+        let config = "model = 'D:\\m\\Qwen3.8-Flash-Next\\IQ2_XS'\nmodel_draft = 'D:\\m\\Qwen3.8-Flash-Next\\mtp'\nquant = \"IQ2_XS\"\nport = 9000\n";
+        let switched = with_drafter(config, dflash2).unwrap();
+        assert_eq!(switched, "model = 'D:\\m\\Qwen3.8-Flash-Next\\IQ2_XS'\nmodel_draft = 'D:\\m\\Qwen3.8-Flash-Next\\dflash2'\nquant = \"IQ2_XS\"\nport = 9000\n");
+        assert_eq!(crate::vision::installed(&switched).unwrap().drafter_kind(), Some(DrafterKind::Dflash2));
+        let back = with_drafter(&switched, mtp).unwrap();
+        assert_eq!(back, config, "and back as it was");
+        // one put aside and one set (a file edited by hand): the two become the one
+        let both = "model = 'M'\n# model_draft = 'D:\\m\\mtp'\nquant = \"X\"\nmodel_draft = 'D:\\m\\other'\n";
+        let one = with_drafter(both, dflash2).unwrap();
+        assert_eq!(one.matches("model_draft").count(), 1, "{one}");
+        assert!(one.starts_with("model = 'M'\nmodel_draft = 'D:\\m\\Qwen3.8-Flash-Next\\dflash2'\nquant"), "{one}");
+        // turned off, and on with the other: the line put aside is the one that is replaced
+        let off = without_drafter(config);
+        let on = with_drafter(&off, dflash2).unwrap();
+        assert_eq!(on, switched);
+    }
+
     #[test]
     fn a_line_put_aside_is_replaced_and_a_path_with_a_quote_is_written_as_toml_reads_it() {
         let aside = "model = 'M'\n# model_draft = 'D:\\old\\mtp'\nquant = \"X\"\n";
@@ -147,7 +284,7 @@ mod tests {
         assert_eq!(written, "model = 'M'\nmodel_draft = 'D:\\new\\mtp'\nquant = \"X\"\n");
         let odd = with_drafter("model = 'M'\n", Path::new(r"D:\it's\mtp")).unwrap();
         assert!(odd.contains(r#"model_draft = "D:\\it's\\mtp""#), "{odd}");
-        assert_eq!(crate::vision::installed(&format!("{odd}quant = \"X\"\n")).unwrap().drafter, true);
+        assert_eq!(crate::vision::installed(&format!("{odd}quant = \"X\"\n")).unwrap().drafter, Some(PathBuf::from(r"D:\it's\mtp")));
     }
 
     #[test]
@@ -155,8 +292,10 @@ mod tests {
         let config = "model = 'M'\nmodel_draft = 'D:\\m\\mtp'\nquant = \"X\"\n";
         let off = without_drafter(config);
         assert_eq!(off, "model = 'M'\n# model_draft = 'D:\\m\\mtp'\nquant = \"X\"\n");
-        assert!(!crate::vision::installed(&off).unwrap().drafter);
-        assert!(crate::vision::installed(config).unwrap().drafter);
+        assert_eq!(crate::vision::installed(&off).unwrap().drafter, None);
+        assert!(crate::vision::installed(config).unwrap().drafter.is_some());
+        assert_eq!(put_aside(&off), Some(PathBuf::from(r"D:\m\mtp")), "and its folder stays to read");
+        assert_eq!(put_aside(config), None, "one that is set is not put aside");
         // (and an earlier line that was put aside is not put aside twice)
         assert_eq!(without_drafter(&off), off);
     }
@@ -168,22 +307,122 @@ mod tests {
         let mtp = dir.path().join("Qwen").join("mtp");
         std::fs::write(&config, "model = 'M'\nquant = \"X\"\n").unwrap();
         // nothing built yet: the settings are not changed, whatever was asked
-        assert!(turn_on(&config, &mtp).unwrap_err().contains("mtp"));
+        assert!(turn_on(&config, &mtp, DrafterKind::Mtp).unwrap_err().contains("mtp"));
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "model = 'M'\nquant = \"X\"\n");
         std::fs::create_dir_all(&mtp).unwrap();
         std::fs::write(mtp.join("mtp-bf16.safetensors"), b"x").unwrap();
-        assert!(turn_on(&config, &mtp).is_err(), "the tensors it is built from are not the drafter");
-        let file = mtp.join("Qwen3.8-Flash-Next-MTP-Q2_0.gguf");
+        assert!(turn_on(&config, &mtp, DrafterKind::Mtp).is_err(), "the tensors it is built from are not the drafter");
+        let file = mtp.join(DrafterKind::Mtp.file_name());
         std::fs::write(&file, b"x").unwrap();
-        assert_eq!(turn_on(&config, &mtp), Ok(true));
-        assert_eq!(turn_on(&config, &mtp), Ok(false), "already so");
-        assert!(crate::vision::installed(&std::fs::read_to_string(&config).unwrap()).unwrap().drafter);
+        assert_eq!(turn_on(&config, &mtp, DrafterKind::Mtp), Ok(true));
+        assert_eq!(turn_on(&config, &mtp, DrafterKind::Mtp), Ok(false), "already so");
+        assert!(crate::vision::installed(&std::fs::read_to_string(&config).unwrap()).unwrap().drafter.is_some());
         assert_eq!(turn_off(&config), Ok(true));
         assert_eq!(turn_off(&config), Ok(false), "already so");
-        assert!(!crate::vision::installed(&std::fs::read_to_string(&config).unwrap()).unwrap().drafter);
+        assert_eq!(crate::vision::installed(&std::fs::read_to_string(&config).unwrap()).unwrap().drafter, None);
         assert!(file.is_file(), "its file is the person's disk to free, not this switch's");
         // and back on, with no second line
-        assert_eq!(turn_on(&config, &mtp), Ok(true));
+        assert_eq!(turn_on(&config, &mtp, DrafterKind::Mtp), Ok(true));
         assert_eq!(std::fs::read_to_string(&config).unwrap().matches("model_draft").count(), 1);
+    }
+
+    /// DFlash2 is turned on only with its own file, by the name the engine looks for: its tensors, an MTP file or a file by another name in its folder are not it.
+    #[test]
+    fn dflash2_is_turned_on_with_its_own_file_alone_and_takes_mtps_place() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let config = dir.path().join("engine.toml");
+        let (mtp, dflash2) = (dir.path().join("Qwen").join("mtp"), dir.path().join("Qwen").join("dflash2"));
+        std::fs::create_dir_all(&mtp).unwrap();
+        std::fs::write(mtp.join(DrafterKind::Mtp.file_name()), b"x").unwrap();
+        std::fs::write(&config, format!("model = 'M'\nmodel_draft = '{}'\nquant = \"X\"\n", mtp.display())).unwrap();
+        std::fs::create_dir_all(&dflash2).unwrap();
+        std::fs::write(dflash2.join("model.safetensors"), b"x").unwrap();
+        assert!(turn_on(&config, &dflash2, DrafterKind::Dflash2).unwrap_err().contains("dflash2"), "the tensors are kept with --keep-source, and are not the drafter");
+        std::fs::write(dflash2.join(DrafterKind::Mtp.file_name()), b"x").unwrap();
+        assert!(turn_on(&config, &dflash2, DrafterKind::Dflash2).is_err(), "nor is MTP's file");
+        assert!(!has_drafter(&dflash2, DrafterKind::Dflash2) && has_drafter(&dflash2, DrafterKind::Mtp));
+        let before = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(crate::vision::installed(&before).unwrap().drafter_kind(), Some(DrafterKind::Mtp), "MTP's stays in use");
+        std::fs::write(dflash2.join(DrafterKind::Dflash2.file_name()), b"x").unwrap();
+        assert_eq!(turn_on(&config, &dflash2, DrafterKind::Dflash2), Ok(true));
+        let after = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(after.matches("model_draft").count(), 1, "{after}");
+        let read = crate::vision::installed(&after).unwrap();
+        assert_eq!((read.drafter.as_deref(), read.drafter_kind()), (Some(dflash2.as_path()), Some(DrafterKind::Dflash2)));
+        assert!(mtp.join(DrafterKind::Mtp.file_name()).is_file(), "MTP's file stays where it is");
+        // off and on again keeps one line too
+        assert_eq!(turn_off(&config), Ok(true));
+        assert_eq!(turn_on(&config, &dflash2, DrafterKind::Dflash2), Ok(true));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), after);
+    }
+
+    /// The row turned on again takes back the drafter that was turned off, with no download, while its file is there; a drafter never fetched, or gone, is the one on offer.
+    #[test]
+    fn turning_it_on_again_takes_back_the_one_turned_off_while_its_file_is_there() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let one = installed(&dir.path().join("Qwen").join("IQ2_XS").display().to_string());
+        let (mtp, dflash2) = (directory(&one, DrafterKind::Mtp), directory(&one, DrafterKind::Dflash2));
+        let fresh = "model = 'M'\nquant = \"X\"\n";
+        assert_eq!(to_turn_on(fresh, &one, DrafterKind::Dflash2), (dflash2.clone(), DrafterKind::Dflash2), "never fetched: the one on offer");
+        assert_eq!(to_turn_on(fresh, &one, DrafterKind::Mtp), (mtp.clone(), DrafterKind::Mtp));
+        let off = format!("model = 'M'\n# model_draft = '{}'\nquant = \"X\"\n", mtp.display());
+        assert_eq!(to_turn_on(&off, &one, DrafterKind::Dflash2), (dflash2.clone(), DrafterKind::Dflash2), "its file is gone: the one on offer");
+        std::fs::create_dir_all(&mtp).unwrap();
+        std::fs::write(mtp.join(DrafterKind::Mtp.file_name()), b"x").unwrap();
+        assert_eq!(to_turn_on(&off, &one, DrafterKind::Dflash2), (mtp.clone(), DrafterKind::Mtp), "MTP's, as it was, with no download");
+        let off = format!("model = 'M'\n# model_draft = '{}'\nquant = \"X\"\n", dflash2.display());
+        assert_eq!(to_turn_on(&off, &one, DrafterKind::Mtp), (mtp.clone(), DrafterKind::Mtp), "DFlash2's file is not there");
+        std::fs::create_dir_all(&dflash2).unwrap();
+        std::fs::write(dflash2.join(DrafterKind::Dflash2.file_name()), b"x").unwrap();
+        assert_eq!(to_turn_on(&off, &one, DrafterKind::Mtp), (dflash2, DrafterKind::Dflash2));
+    }
+
+    /// A setup for the vision file rewrites the settings with no DFlash2 in them (`--no-mtp`, as `engine::vision_arguments` asks for it): what they named before is put back, once.
+    #[test]
+    fn dflash2_is_put_back_after_a_setup_of_the_vision_file_rewrote_the_settings() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let config = dir.path().join("engine.toml");
+        let model = dir.path().join("Qwen3.8-Flash-Next").join("UD-IQ1_S");
+        let dflash2 = dir.path().join("Qwen3.8-Flash-Next").join("dflash2");
+        std::fs::create_dir_all(&dflash2).unwrap();
+        std::fs::write(dflash2.join(DrafterKind::Dflash2.file_name()), b"x").unwrap();
+        let settings = format!("model = '{}'\nmodel_draft = '{}'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_S\"\n", model.display(), dflash2.display());
+        std::fs::write(&config, &settings).unwrap();
+        let before = crate::vision::installed(&settings).unwrap();
+        assert_eq!(keep(&config, &before), Ok(false), "nothing was lost");
+        // setup's own rewrite: no drafter, and the vision file named
+        std::fs::write(&config, format!("# Written by `straydog setup`\nmodel = '{}'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_S\"\n", model.display())).unwrap();
+        assert_eq!(keep(&config, &before), Ok(true));
+        let after = std::fs::read_to_string(&config).unwrap();
+        let read = crate::vision::installed(&after).unwrap();
+        assert_eq!((read.drafter.as_deref(), read.drafter_kind()), (Some(dflash2.as_path()), Some(DrafterKind::Dflash2)), "{after}");
+        assert_eq!(after.matches("model_draft").count(), 1);
+        assert!(after.starts_with("# Written by"), "the rest is setup's: {after}");
+        // a rewrite that named MTP's is put right too, on the same line
+        std::fs::write(&config, format!("model = '{}'\nmodel_draft = 'D:\\elsewhere\\mtp'\nquant = \"UD-IQ1_S\"\n", model.display())).unwrap();
+        assert_eq!(keep(&config, &before), Ok(true));
+        assert_eq!(crate::vision::installed(&std::fs::read_to_string(&config).unwrap()).unwrap().drafter.as_deref(), Some(dflash2.as_path()));
+        // MTP's is setup's own to keep, and a DFlash2 file that has gone is not named again
+        let with_mtp = Installed { drafter: Some(dir.path().join("mtp")), ..before.clone() };
+        assert_eq!(keep(&config, &with_mtp), Ok(false));
+        std::fs::remove_file(dflash2.join(DrafterKind::Dflash2.file_name())).unwrap();
+        std::fs::write(&config, format!("model = '{}'\nquant = \"UD-IQ1_S\"\n", model.display())).unwrap();
+        assert_eq!(keep(&config, &before), Ok(false));
+        assert_eq!(crate::vision::installed(&std::fs::read_to_string(&config).unwrap()).unwrap().drafter, None);
+    }
+
+    /// DFlash2 is fetched after a setup of Qwen3.8 only: the folder is where the settings setup wrote put the model, and a DeepSeek has none.
+    #[test]
+    fn dflash2_follows_the_setup_of_the_model_it_is_made_for_alone() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let config = dir.path().join("engine.toml");
+        assert_eq!(dflash2_after_setup(&config), None, "no settings");
+        std::fs::write(&config, "model = 'D:\\models\\Qwen3.8-Flash-Next\\Unsloth-UD-IQ1_S'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_S\"\n").unwrap();
+        assert_eq!(dflash2_after_setup(&config), Some(PathBuf::from(r"D:\models\Qwen3.8-Flash-Next\dflash2")));
+        std::fs::write(&config, "model = 'D:\\models\\DeepSeek-V4.1-Flash-1017\\Unsloth-UD-IQ1_M'\nmodel_name = \"DeepSeek-V4.1-Flash-1017\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_M\"\n").unwrap();
+        assert_eq!(dflash2_after_setup(&config), None);
+        // (settings of 0.1.3 and before name Qwen3.8 by its quantization alone)
+        std::fs::write(&config, "model = 'D:\\m\\Qwen\\IQ2_XS'\nquant = \"IQ2_XS\"\n").unwrap();
+        assert_eq!(dflash2_after_setup(&config), Some(PathBuf::from(r"D:\m\Qwen\dflash2")));
     }
 }
