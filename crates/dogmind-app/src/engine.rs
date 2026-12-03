@@ -135,7 +135,7 @@ pub struct CatalogEntry {
     pub download_bytes: Option<u64>,
     pub vision_bytes: Option<u64>,
     pub drafter_bytes: Option<u64>,
-    /// What DFlash2 takes to download, where the list names it (as `dflash2` or `dflash`): the total counts it then.
+    /// What DFlash2 takes to download, where the list names it (as `dflash2` or `dflash`). The total does not count it: it is had in MTP's place, when it is asked for.
     pub dflash_bytes: Option<u64>,
     /// DFlash2 is this bundle's drafter here: this Straydog fetches it, and it is made for the bundle's model (`offer_dflash2`).
     pub dflash: bool,
@@ -167,14 +167,14 @@ impl CatalogEntry {
         }
     }
 
-    /// What it all takes to download, with the vision file or without, and with the drafter or without. The list's total counts every extra it names: MTP's, which is not fetched where
-    /// DFlash2 is, and DFlash2's where the list names it. The drafter that is fetched is counted once.
+    /// What it all takes to download, with the vision file or without, and with the drafter or without. The list's total counts the extras setup adds unless it is told not to, MTP's
+    /// among them, and not DFlash2's, which setup gets only when asked for it in MTP's place (`setup --dflash`): MTP's is taken out, and the drafter that is fetched is counted once.
     pub fn download(&self, vision: bool, drafter: bool) -> Option<u64> {
         let mut total = self.download_bytes?;
         if !vision {
             total = total.saturating_sub(self.vision_bytes.unwrap_or(0));
         }
-        total = total.saturating_sub(self.drafter_bytes.unwrap_or(0)).saturating_sub(self.dflash_bytes.unwrap_or(0));
+        total = total.saturating_sub(self.drafter_bytes.unwrap_or(0));
         if drafter {
             total += self.drafter_download().unwrap_or(0);
         }
@@ -2187,8 +2187,8 @@ mod tests {
         let list = r#"{"machine": {"gpus": [], "ram_bytes": 0}, "bundles": [
             {"model": "Qwen3.8-Flash-Next", "provider": "Unsloth", "quant": "UD-IQ1_S", "runs": true, "recommended": true, "download_bytes": 20000000000,
              "extras": [{"name": "mtp", "download_bytes": 5000000000}, {"name": "vision", "download_bytes": 1000000000}]},
-            {"model": "Qwen3.8-Flash-Next", "provider": "ISTA-DASLab", "quant": "IQ2_XS", "runs": true, "download_bytes": 21300000000,
-             "extras": [{"name": "mtp", "download_bytes": 5000000000}, {"name": "dflash2", "download_bytes": 1300000000}]},
+            {"model": "Qwen3.8-Flash-Next", "provider": "ISTA-DASLab", "quant": "IQ2_XS", "runs": true, "download_bytes": 20000000000,
+             "extras": [{"name": "mtp", "download_bytes": 5000000000}, {"name": "dflash", "download_bytes": 1300000000}]},
             {"model": "DeepSeek-V4.1-Flash-1017", "provider": "Unsloth", "quant": "UD-IQ1_M", "runs": true, "download_bytes": 50000000000, "extras": [{"name": "vision", "download_bytes": 2000000000}]}]}"#;
         let mut catalog = parse_list(list, true).unwrap();
         let of = |catalog: &Catalog, quant: &str| catalog.entries.iter().find(|entry| entry.bundle.as_ref().is_some_and(|bundle| bundle.quant == quant)).cloned().unwrap();
@@ -2204,10 +2204,11 @@ mod tests {
         assert_eq!(gb_file(qwen.drafter_download().unwrap()), "1.2 GB");
         assert_eq!(qwen.download(true, true), Some(15_000_000_000 + crate::drafter::DFLASH2_DOWNLOAD_BYTES), "MTP's is not fetched, DFlash2's is");
         assert_eq!(qwen.download(true, false), Some(15_000_000_000));
+        // (the list's total counts the extras setup adds by default, MTP's and the vision file's, and not DFlash2's, as `setup --list` writes it)
         let listed = of(&catalog, "IQ2_XS");
         assert_eq!((listed.drafter(), listed.drafter_download()), (Some(DrafterKind::Dflash2), Some(1_300_000_000)), "as the list says it");
-        assert_eq!(listed.download(true, true), Some(16_300_000_000));
-        assert_eq!(listed.download(true, false), Some(15_000_000_000));
+        assert_eq!(listed.download(true, true), Some(16_300_000_000), "MTP's taken out of the total, and DFlash2's added");
+        assert_eq!(listed.download(true, false), Some(15_000_000_000), "neither");
         let deepseek = of(&catalog, "UD-IQ1_M");
         assert_eq!((deepseek.drafter(), deepseek.dflash), (None, false), "no drafter for another model");
         assert_eq!((deepseek.download(true, true), deepseek.download(false, true)), (Some(50_000_000_000), Some(48_000_000_000)));
