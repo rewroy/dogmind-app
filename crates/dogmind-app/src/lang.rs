@@ -554,6 +554,7 @@ const JA: &[(&str, &str)] = &[
     ("Automatic", "自動"),
     ("Longest conversation (tokens)", "会話の長さの上限 (トークン)"),
     ("Faster-writing data (5 GB)", "高速化データ (5 GB)"),
+    ("Faster-writing data (built in)", "高速化データ (内蔵)"),
     ("Faster-writing data ({0})", "高速化データ ({0})"),
     ("Faster-writing data", "高速化データ"),
     ("DFlash2 (recommended)", "DFlash2 (推奨)"),

@@ -720,17 +720,29 @@ fn is_deepseek(model: &str) -> bool {
     model.to_ascii_lowercase().contains("deepseek")
 }
 
-/// The efforts as a model's own words name them: for DeepSeek the highest is Max, for the rest Extra high.
+/// Whether a model is one of Qwen4's, told by its name: its template's levels are off, low, high and xhigh, and Straydog takes medium as its high.
+fn is_qwen4(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("qwen4")
+}
+
+/// The efforts as a model's own words name them: for DeepSeek the highest is Max, for the rest Extra high; for Qwen4, which has no medium, a medium
+/// set before is the High it thinks at.
 fn efforts_for(model: &str) -> [(Option<&'static str>, &'static str); 6] {
     let mut efforts = EFFORTS;
-    if is_deepseek(model) {
-        for (known, name) in efforts.iter_mut() {
-            if *known == Some("xhigh") {
-                *name = DEEPSEEK_HIGHEST;
-            }
+    for (known, name) in efforts.iter_mut() {
+        if *known == Some("xhigh") && is_deepseek(model) {
+            *name = DEEPSEEK_HIGHEST;
+        }
+        if *known == Some("medium") && is_qwen4(model) {
+            *name = "High";
         }
     }
     efforts
+}
+
+/// Whether the effort menu offers `known` for `model`: all of them, but Qwen4's medium, which would be its High a second time.
+fn effort_offered(model: &str, known: Option<&str>) -> bool {
+    !(is_qwen4(model) && known == Some("medium"))
 }
 
 /// The model the efforts are named for: the active provider's setting, or, where that is empty, the one the connection settled on.
@@ -11825,10 +11837,12 @@ impl App {
         self.drafter_entry().and_then(|entry| entry.drafter_download(drafter::DrafterKind::Dflash2)).unwrap_or(drafter::DFLASH2_DOWNLOAD_BYTES)
     }
 
-    /// What the row is called: with the size of the drafter chosen, DFlash2's as the list says it and MTP's 5 GB, as it always said.
+    /// What the row is called: with the size of the drafter chosen, DFlash2's as the list says it and MTP's 5 GB, as it always said; MTP's of a model whose own file holds it
+    /// (Qwen4's) is built in.
     fn drafter_row(&self) -> String {
         match self.drafter_selected() {
             Some(drafter::DrafterKind::Dflash2) => tf("Faster-writing data ({0})", &[&engine::gb_file(self.dflash2_bytes())]),
+            Some(drafter::DrafterKind::Mtp) if self.drafter_entry().is_some_and(|entry| entry.mtp_in_model) => t("Faster-writing data (built in)").to_string(),
             Some(drafter::DrafterKind::Mtp) => t("Faster-writing data (5 GB)").to_string(),
             None => t("Faster-writing data").to_string(),
         }
@@ -11854,7 +11868,7 @@ impl App {
     /// and kept, with no download), goes into the settings on the one line there is for it, and the engine starts again with it once no work is under way; none takes it out of the
     /// settings, and its file stays. For a model to come it is only the choice.
     unsafe fn drafter_chosen(&mut self, pick: drafter::Pick) {
-        let Some((installed, recommended)) = self.installed_entry().and_then(|(installed, entry)| Some((installed, entry.drafter()?))) else {
+        let Some((installed, recommended, in_model)) = self.installed_entry().and_then(|(installed, entry)| Some((installed, entry.drafter()?, entry.mtp_in_model))) else {
             self.drafter_pick = pick;
             self.update_drafter_segments();
             self.layout();
@@ -11876,6 +11890,18 @@ impl App {
             self.start_drafter_off(&installed);
             return;
         };
+        // (an MTP layer in the model's own file: nothing to fetch, the settings name the model's folder and the engine starts again with it)
+        if in_model {
+            match drafter::turn_on(&engine::config_path(&self.folder), &installed.model, kind) {
+                Ok(_) => {
+                    self.update_drafter_segments();
+                    self.layout();
+                    self.restart_for_drafter();
+                }
+                Err(error) => if self.panel == Panel::Chat { self.say(&error) } else { self.problem_in_panel(&error) },
+            }
+            return;
+        }
         let config = std::fs::read_to_string(engine::config_path(&self.folder)).unwrap_or_default();
         self.start_drafter_setup(drafter::folder_for(&config, &installed, kind), kind);
     }
@@ -16134,7 +16160,9 @@ impl App {
                 self.popup(self.mode_chip, &items);
             }
             ID_EFFORT_CHIP => {
-                let mut items: Vec<(usize, String, bool)> = self.efforts().iter().enumerate().map(|(at, (known, name))| (M_EFFORT + at, t(name).to_string(), *known == self.settings.effort.as_deref())).collect();
+                let model = model_of_effort(&self.settings, &self.model).to_string();
+                let mut items: Vec<(usize, String, bool)> = self.efforts().iter().enumerate().filter(|(_, (known, _))| effort_offered(&model, *known))
+                    .map(|(at, (known, name))| (M_EFFORT + at, t(name).to_string(), *known == self.settings.effort.as_deref())).collect();
                 items.push((0, String::new(), false));
                 items.push((M_THINKING, t("Show the thinking").into(), self.settings.show_thinking));
                 self.popup(self.effort_chip, &items);
@@ -20065,6 +20093,10 @@ mod tests {
         // What is sent does not change with the name.
         assert_eq!(efforts_for("deepseek-v4.1").map(|(known, _)| known), EFFORTS.map(|(known, _)| known));
         assert_eq!(efforts_for("deepseek-v4.1")[5].0, Some("xhigh"));
+        // (Qwen4 has no medium: a medium set before reads as the High it thinks at, and the menu offers it once)
+        assert_eq!(efforts_for("Qwen4-35B-A3B-UD-Q4_K_XL").map(|(_, name)| name), ["Default", "None", "Low", "High", "High", "Extra high"]);
+        assert!(!effort_offered("Qwen4-35B-A3B-UD-Q4_K_XL", Some("medium")) && effort_offered("Qwen4-35B-A3B-UD-Q4_K_XL", Some("high")));
+        assert!(effort_offered("Qwen3.8-Flash-Next-UD-IQ2_XS", Some("medium")));
     }
 
     #[test]
