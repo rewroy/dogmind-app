@@ -857,7 +857,8 @@ enum Note {
     /// The explore helper's own connection is made ([`App::connect_helper`]), or why not.
     HelperConnected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, ms: u64 },
     HelperFailed { generation: u64, name: String, error: String, ms: u64 },
-    Catalog(Result<Catalog, String>),
+    /// What a Straydog said it can run here, and which Straydog it was.
+    Catalog(PathBuf, Result<Catalog, String>),
     /// The report is written, or why not.
     Report(Result<PathBuf, String>),
     /// What was left on this PC is gone, but for what this says.
@@ -2477,6 +2478,12 @@ struct App {
     preview_file: Option<PathBuf>,
     /// The address the person gave to browse to (`/browse`), shown in its place in a browser of its own: a dashboard, a server they run.
     preview_url: Option<String>,
+    /// What a Straydog said it can run here, the last time it was asked (at the app's start, or as the models page opened), and which Straydog it was.
+    kept_catalog: Option<(PathBuf, engine::Catalog)>,
+    /// The models page shows what was kept, and the engine is being asked again behind it.
+    catalog_from_kept: bool,
+    /// The models list was filled and its row chosen: the next layout, which gives the list its size, brings that row into view.
+    list_to_choice: bool,
     /// The lines of it a link named, to be shown at: for a browser that is still starting too.
     preview_lines: Option<(usize, usize)>,
     preview_written: Option<std::time::SystemTime>,
@@ -7516,6 +7523,13 @@ impl App {
                 let list_height = if self.panel == Panel::Setup { self.list_rows.len() as i32 * s(47) + s(ds::space::M) } else { (height - top - self.panel_scroll - below - s(ds::space::L)).max(s(100)) };
                 shapes.push(Shape::Round { area: rect(left, top, column, list_height), radius: s(ds::radius::CARD), fill: Some(theme::surface()), border: Some(theme::line()) });
                 place(self.list, left + s(6), top + s(6), column - s(ds::space::M), list_height - s(ds::space::M));
+                // (a list filled before it had its size, as one shown at once from what was kept: the row chosen in it is brought into view now that it has one)
+                if std::mem::take(&mut self.list_to_choice) {
+                    let chosen = SendMessageW(self.list, LB_GETCURSEL, 0, 0);
+                    if chosen >= 0 {
+                        SendMessageW(self.list, LB_SETCURSEL, chosen as WPARAM, 0);
+                    }
+                }
                 top += list_height + s(14);
                 if self.panel == Panel::Models && !refused && !get_text(self.licence_link).is_empty() {
                     place(self.licence_link, left, top - s(ds::space::S), column, s(ds::size::LINK));
@@ -8523,6 +8537,51 @@ impl App {
     /// Shows a file of the workspace beside the conversation. The first takes a moment: the browser is made now, not before.
     unsafe fn open_preview(&mut self, wanted: &str) {
         self.open_preview_at(wanted, None);
+    }
+
+    /// What a Straydog said it can run here, in the models page: its list, what it says of this PC and what it refuses, and the row of the model set up.
+    unsafe fn show_catalog(&mut self, catalog: engine::Catalog) {
+        if let Some(bytes) = catalog.gpu_vram_bytes {
+            self.vram_max_steps = vram_steps_for_bytes(bytes);
+            self.vram_steps = self.vram_steps.min(self.vram_max_steps);
+        }
+        InvalidateRect(self.vram_slider, std::ptr::null(), 0);
+        self.catalog = catalog.entries;
+        self.machine_line = catalog.machine;
+        self.refusal = catalog.refusal;
+        self.show_setup_button();
+        self.list_rows = self.catalog.iter().map(|entry| ListRow {
+            title: if entry.origin.is_empty() { entry.name.clone() } else { format!("{}  ·  {}", entry.name, entry.origin) },
+            detail: entry.detail.clone(),
+            active: false,
+        }).collect();
+        self.fill_list();
+        let at = opening_row(&self.catalog, self.vision_installed().as_ref().map(|installed| &installed.bundle));
+        SendMessageW(self.list, LB_SETCURSEL, at, 0);
+        self.list_to_choice = true;
+        self.offer_context(Some(at));
+        self.update_licence_link();
+        self.update_vision_chip();
+        self.update_drafter_segments();
+        if self.panel_log == t("Asking Straydog...") {
+            self.panel_log.clear();
+        }
+    }
+
+    /// Keeps what a Straydog said, for the models page to show at once the next time it opens; a failure keeps nothing. Whether it said what was kept already.
+    fn keep_catalog(&mut self, said_by: PathBuf, result: &Result<engine::Catalog, String>) -> bool {
+        match result {
+            Ok(catalog) => {
+                // (the same list and refusal: what it says of the machine, its free memory above all, moves between two asks and is no reason to fill the list again)
+                let same = self.kept_catalog.as_ref().is_some_and(|(by, kept)| *by == said_by && kept.entries == catalog.entries && kept.refusal == catalog.refusal);
+                self.kept_catalog = Some((said_by, catalog.clone()));
+                same
+            }
+            Err(_) => {
+                self.kept_catalog = None;
+                false
+            }
+        }
     }
 
     /// Whether the panel on the right shows a file of the workspace or an address the person gave, in place of its own views.
@@ -9612,7 +9671,7 @@ impl App {
                 // Whether it can, which takes a look at the GPU: the row changes when that has been done.
                 if let Some(straydog) = straydog.clone().filter(|_| !model_ready) {
                     let poster = self.poster.clone();
-                    std::thread::spawn(move || poster.send(Note::Catalog(engine::load_catalog(&straydog))));
+                    std::thread::spawn(move || { let said = engine::load_catalog(&straydog); poster.send(Note::Catalog(straydog, said)) });
                 }
                 self.list_rows = vec![
                     ListRow { title: t("On this PC, with Straydog").into(), detail: this_pc.into(), active: false },
@@ -9980,9 +10039,21 @@ impl App {
                 }
                 match engine::find(&self.settings) {
                     Some(straydog) => {
-                        if !self.setting_up { self.panel_log = t("Asking Straydog...").into(); }
+                        // (what this Straydog said last, at once, and asked again behind it: asking takes 0.3 to 1 s, and a few more the first time Windows sees a new engine)
+                        let kept = self.kept_catalog.as_ref().filter(|(said_by, _)| *said_by == straydog).map(|(_, catalog)| catalog.clone());
+                        self.catalog_from_kept = kept.is_some();
+                        match kept {
+                            Some(catalog) => {
+                                self.show_catalog(catalog);
+                                if let Some(words) = self.refusal.as_ref().map(Refusal::words) {
+                                    self.problem_in_panel(&words);
+                                }
+                            }
+                            None if !self.setting_up => self.panel_log = t("Asking Straydog...").into(),
+                            None => {}
+                        }
                         let poster = self.poster.clone();
-                        std::thread::spawn(move || poster.send(Note::Catalog(engine::load_catalog(&straydog))));
+                        std::thread::spawn(move || { let said = engine::load_catalog(&straydog); poster.send(Note::Catalog(straydog, said)) });
                     }
                     None => self.panel_log = engine::not_found_words().into(),
                 }
@@ -15230,7 +15301,8 @@ impl App {
                     self.set_panel(Panel::Permissions);
                 }
             }
-            Note::Catalog(result) if self.panel == Panel::Setup => {
+            Note::Catalog(said_by, result) if self.panel == Panel::Setup => {
+                self.keep_catalog(said_by, &result);
                 // The first screen's first row, and it is not offered first if it cannot run.
                 let said = match &result {
                     Ok(catalog) => catalog.refusal.as_ref().map(|refusal| refusal.short().to_string()),
@@ -15244,34 +15316,37 @@ impl App {
                     InvalidateRect(self.list, std::ptr::null(), 1);
                 }
             }
-            Note::Catalog(result) => {
+            Note::Catalog(said_by, result) => {
+                let same = self.keep_catalog(said_by, &result);
                 if self.panel != Panel::Models {
                     return;
                 }
-                match result {
-                    Ok(catalog) => {
+                // (the list shown from what was kept, and the engine says the same again: what the person has chosen in it stays, and only what it says of the machine is new)
+                if same && self.catalog_from_kept {
+                    if let Ok(catalog) = result {
                         if let Some(bytes) = catalog.gpu_vram_bytes {
                             self.vram_max_steps = vram_steps_for_bytes(bytes);
                             self.vram_steps = self.vram_steps.min(self.vram_max_steps);
                         }
-                        InvalidateRect(self.vram_slider, std::ptr::null(), 0);
-                        self.catalog = catalog.entries;
                         self.machine_line = catalog.machine;
-                        self.refusal = catalog.refusal;
-                        self.show_setup_button();
-                        self.list_rows = self.catalog.iter().map(|entry| ListRow {
-                            title: if entry.origin.is_empty() { entry.name.clone() } else { format!("{}  ·  {}", entry.name, entry.origin) },
-                            detail: entry.detail.clone(),
-                            active: false,
-                        }).collect();
-                        self.fill_list();
-                        let at = opening_row(&self.catalog, self.vision_installed().as_ref().map(|installed| &installed.bundle));
-                        SendMessageW(self.list, LB_SETCURSEL, at, 0);
-                        self.offer_context(Some(at));
-                        self.update_licence_link();
-                        self.update_vision_chip();
-                        self.update_drafter_segments();
-                        if self.panel_log == t("Asking Straydog...") { self.panel_log.clear(); }
+                        self.layout();
+                        InvalidateRect(if self.modal_open { self.pane } else { self.window }, std::ptr::null(), 0);
+                    }
+                    return;
+                }
+                // (shown from what was kept, and the engine says otherwise now, as what it recommends follows the free memory: the model chosen in the list stays chosen)
+                let chosen = if self.catalog_from_kept { self.list_selection().and_then(|at| self.catalog.get(at)).map(|entry| entry.bundle.clone()) } else { None };
+                self.catalog_from_kept = false;
+                match result {
+                    Ok(catalog) => {
+                        self.show_catalog(catalog);
+                        if let Some(at) = chosen.and_then(|bundle| self.catalog.iter().position(|entry| entry.bundle == bundle)) {
+                            SendMessageW(self.list, LB_SETCURSEL, at, 0);
+                            self.offer_context(Some(at));
+                            self.update_licence_link();
+                            self.update_vision_chip();
+                            self.update_drafter_segments();
+                        }
                     }
                     Err(error) => {
                         self.catalog.clear();
@@ -19376,6 +19451,9 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             preview: None,
             preview_file: None,
             preview_url: None,
+            kept_catalog: None,
+            catalog_from_kept: false,
+            list_to_choice: false,
             preview_lines: None,
             preview_written: None,
             preview_loaded: 0,
@@ -19635,6 +19713,11 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         engine_updates::prefer_bundled_if_newer(&app.folder);
         // What this copy runs, to see a new build come in over it.
         app.builds = std::env::current_exe().ok().into_iter().chain(engine::find(&app.settings)).map(|path| { let now = stamp(&path); (path, now) }).collect();
+        // (asked once behind the start, for the models page to open on it: the first run of a new engine takes Windows' look at it, a second or more)
+        if let Some(straydog) = engine::find(&app.settings) {
+            let poster = app.poster.clone();
+            std::thread::spawn(move || { let said = engine::load_catalog(&straydog); poster.send(Note::Catalog(straydog, said)) });
+        }
         SetTimer(window, TIMER_UPDATE, 5000, None);
         SetTimer(window, TIMER_RELEASES, FIRST_RELEASE_LOOK_MS, None);
         app.tidy_updates();
