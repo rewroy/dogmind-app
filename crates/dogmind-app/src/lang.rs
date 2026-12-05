@@ -1134,6 +1134,7 @@ const JA: &[(&str, &str)] = &[
     ("Downloaded", "ダウンロード済み"),
     ("In use: this PC's Straydog runs it", "使用中: この PC の Straydog で動いています"),
     ("New", "新規"),
+    ("New connection", "新しい接続先"),
     ("Where shall we work?", "どのフォルダーで作業しますか？"),
     ("Start here", "ここで始める"),
     ("Cancelling...", "キャンセル中..."),

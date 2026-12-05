@@ -8005,46 +8005,69 @@ impl App {
                 form.toggle(t("Group tool calls into one line"), self.toggle_compact);
             }
             Panel::Providers => {
-                let rows = self.list_rows.len().clamp(1, 3) as i32;
-                form.list(self.list, rows * s(ds::size::LIST_ROW) + s(ds::space::S));
+                // Three panes, with the pages', as the models page has: the connections, in the order they are offered, with what the page as a whole
+                // sets under them; and the one chosen, with how it is reached.
+                let top = form.y;
+                let gap = s(ds::space::XL);
+                let list_width = (form.width * 42 / 100).clamp(s(280), s(440));
+                let mut connections = Form::column(0, list_width, top, form.fonts, form.dpi);
+                // (as tall as its rows, four at the least, and never more than about half the page)
+                let rows = self.list_rows.len().max(4) as i32;
+                connections.list(self.list, (rows * s(ds::size::LIST_ROW) + s(ds::space::S)).min((view * 55 / 100).max(4 * s(ds::size::LIST_ROW))));
                 if self.list_rows.len() > 1 {
                     let arrows = s(ds::size::ICON_BUTTON);
-                    let middle = form.y + (s(ds::size::CONTROL) - arrows) / 2;
-                    place(self.provider_up, form.width - 2 * arrows - s(ds::space::HAIR), middle, arrows, arrows);
-                    place(self.provider_down, form.width - arrows, middle, arrows, arrows);
-                    form.used.extend([self.provider_up, self.provider_down]);
+                    let middle = connections.y + (s(ds::size::CONTROL) - arrows) / 2;
+                    connections.put(self.provider_up, connections.width - 2 * arrows - s(ds::space::HAIR), middle, arrows, arrows);
+                    connections.put(self.provider_down, connections.width - arrows, middle, arrows, arrows);
+                    connections.used.extend([self.provider_up, self.provider_down]);
                 }
-                form.buttons(0, &[self.buttons[2]]);
-                form.y += s(ds::space::S);
-                form.select(t("How it runs"), self.kind_chip);
-                form.field(t("Name"), self.fields[0]);
-                let setting = self.selected_provider.and_then(|at| self.settings.providers.get(at)).map_or(String::new(), |provider| provider.api_key.clone());
+                connections.buttons(0, &[self.buttons[2]]);
+                connections.section(t("Looking across files"));
+                connections.select(t("Model for explore"), self.helper_select);
+                let (said, problem) = self.helper_said.clone();
+                let words = if said.is_empty() { t(HELPER_WORDS).to_string() } else { said };
+                connections.note(&words, if problem { theme::bad() } else { theme::muted() });
+
+                let chosen_x = list_width + gap;
+                let mut chosen = Form::column(chosen_x, form.width - chosen_x, top, form.fonts, form.dpi);
+                let provider = self.selected_provider.and_then(|at| self.settings.providers.get(at));
+                let in_use = provider.is_some_and(|provider| provider.name == self.settings.active);
+                let heading = provider.map_or_else(|| t("New connection").to_string(), |provider| provider.name.clone());
+                let tall = text_height(chosen.fonts.strong, &heading, chosen.width);
+                chosen.shapes.push(Shape::Text { area: rect(0, chosen.y, chosen.width, tall + s(ds::space::HAIR)), text: heading, font: FontKind::Strong, color: theme::text(), flags: DT_WORDBREAK });
+                chosen.y += tall + s(ds::space::XS);
+                if in_use {
+                    chosen.note(t("In use"), theme::muted());
+                } else {
+                    chosen.y += s(ds::space::S);
+                }
+                chosen.select(t("How it runs"), self.kind_chip);
+                chosen.field(t("Name"), self.fields[0]);
+                let setting = provider.map_or(String::new(), |provider| provider.api_key.clone());
                 match self.kind {
                     Kind::Embedded | Kind::Codex => {}
                     Kind::Server => {
-                        form.field(t("Address"), self.fields[1]);
-                        form.field(t("Model"), self.fields[2]);
-                        self.key_rows(form, &setting, t("API key"));
+                        chosen.field(t("Address"), self.fields[1]);
+                        chosen.field(t("Model"), self.fields[2]);
+                        self.key_rows(&mut chosen, &setting, t("API key"));
                     }
                     Kind::Anthropic => {
-                        form.field(t("Model"), self.fields[2]);
-                        self.key_rows(form, &setting, t("API key"));
-                        form.field(t("Address"), self.fields[1]);
+                        chosen.field(t("Model"), self.fields[2]);
+                        self.key_rows(&mut chosen, &setting, t("API key"));
+                        chosen.field(t("Address"), self.fields[1]);
                     }
                 }
-                form.y += s(ds::space::XS);
-                let in_use = self.selected_provider.and_then(|at| self.settings.providers.get(at)).is_some_and(|provider| provider.name == self.settings.active);
+                chosen.y += s(ds::space::XS);
                 if in_use {
-                    form.buttons(0, &[self.buttons[1], self.buttons[3]]);
+                    chosen.buttons(0, &[self.buttons[1], self.buttons[3]]);
                 } else {
-                    form.buttons(0, &[self.buttons[0], self.buttons[1], self.buttons[3]]);
+                    chosen.buttons(0, &[self.buttons[0], self.buttons[1], self.buttons[3]]);
                 }
-                form.note(&log, log_color);
-                form.section(t("Looking across files"));
-                form.select(t("Model for explore"), self.helper_select);
-                let (said, problem) = self.helper_said.clone();
-                let words = if said.is_empty() { t(HELPER_WORDS).to_string() } else { said };
-                form.note(&words, if problem { theme::bad() } else { theme::muted() });
+                chosen.note(&log, log_color);
+                form.adopt(connections);
+                form.adopt(chosen);
+                // (the line between the two)
+                form.shapes.push(Shape::Fill { area: rect(list_width + gap / 2, top, s(ds::space::PIXEL).max(1), (form.y - top).max(view - s(ds::space::M))), color: theme::line() });
             }
             Panel::Models => {
                 let about = self.about_this_pc();
