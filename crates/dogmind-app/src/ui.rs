@@ -2805,6 +2805,14 @@ struct App {
     catalog: Vec<CatalogEntry>,
     /// What of each model of `catalog` is on this PC, in its order.
     catalog_have: Vec<Have>,
+    /// The rows of the models list ([`model_rows`]), the list's own rows in their order.
+    model_rows: Vec<ModelRow>,
+    /// The models whose bundles the person unfolded in the list.
+    models_open: HashSet<String>,
+    /// What the models list is searched for: empty for all of it.
+    model_query: String,
+    /// The bundle of the catalog chosen in the models list last: a press on a model's row or on words keeps it.
+    model_chosen: Option<usize>,
     /// This PC, as Straydog sees it, for who is choosing a model.
     machine_line: String,
     /// When this PC cannot run a model of its own.
@@ -7904,7 +7912,7 @@ impl App {
                     _ => {}
                 }
             }
-            Panel::Models => {}
+            Panel::Models => field_cue(self.fields[1], t("Search models")),
             Panel::Tools => {
                 field_cue(self.fields[KEY_FIELD], t("Optional. Kept in Credential Manager"));
                 field_cue(self.fields[1], t("A program, or the URL of a server"));
@@ -8045,6 +8053,8 @@ impl App {
                 let list_width = (form.width * 42 / 100).clamp(s(280), s(440));
                 let mut models = Form::new(list_width, top, form.fonts, form.dpi);
                 models.note(&about, theme::muted());
+                models.frame(0, models.width, self.fields[1]);
+                models.end_row(s(ds::size::CONTROL));
                 if !self.list_rows.is_empty() {
                     // (as tall as the page leaves it above where models are kept)
                     let kept = s(ds::size::CONTROL) + s(ds::space::XL) + s(ds::space::M);
@@ -8054,7 +8064,7 @@ impl App {
                 models.field_with_button(t("Where models are kept"), self.fields[0], self.buttons[1]);
                 let chosen_x = list_width + gap;
                 let mut chosen = Form::new(form.width - chosen_x, top, form.fonts, form.dpi);
-                if let Some((entry, have)) = self.list_selection().and_then(|at| Some((self.catalog.get(at)?, self.catalog_have.get(at).copied().unwrap_or(Have::None)))) {
+                if let Some((entry, have)) = self.chosen_model().and_then(|at| Some((self.catalog.get(at)?, self.catalog_have.get(at).copied().unwrap_or(Have::None)))) {
                     let tall = text_height(chosen.fonts.strong, &entry.name, chosen.width);
                     chosen.shapes.push(Shape::Text { area: rect(0, chosen.y, chosen.width, tall + s(ds::space::HAIR)), text: entry.name.clone(), font: FontKind::Strong, color: theme::text(), flags: DT_WORDBREAK });
                     chosen.y += tall + s(ds::space::XS);
@@ -8626,17 +8636,10 @@ impl App {
         self.machine_line = catalog.machine;
         self.refusal = catalog.refusal;
         self.show_setup_button();
-        // (a row is the model, and under it its quantization and who quantized it: whose model it is goes beside the list, with the model chosen in it)
-        self.list_rows = self.catalog.iter().zip(&self.catalog_have).map(|(entry, have)| {
-            let (title, detail) = match entry.bundle.as_ref().and_then(|bundle| Some((bundle.model.as_deref()?, bundle.provider.as_deref()?, bundle.quant.as_str()))) {
-                Some((model, provider, quant)) => (model.to_string(), if entry.detail.is_empty() { format!("{quant} · {provider}") } else { format!("{quant} · {provider} · {}", entry.detail) }),
-                None => (entry.name.clone(), entry.detail.clone()),
-            };
-            ListRow { title, detail, active: *have == Have::InUse }
-        }).collect();
-        self.fill_list();
         let at = opening_row(&self.catalog, self.vision_installed().as_ref().map(|installed| &installed.bundle));
-        SendMessageW(self.list, LB_SETCURSEL, at, 0);
+        self.fill_models(Some(at));
+        // (its words are the chosen model's: "Verify" for the one in use)
+        self.show_setup_button();
         self.list_to_choice = true;
         self.offer_context(Some(at));
         self.update_licence_link();
@@ -8644,6 +8647,45 @@ impl App {
         self.update_drafter_segments();
         if self.panel_log == t("Asking Straydog...") {
             self.panel_log.clear();
+        }
+    }
+
+    /// The models list from the catalog, as [`model_rows`] lays it out, and the bundle `chosen` chosen in it.
+    unsafe fn fill_models(&mut self, chosen: Option<usize>) {
+        self.model_rows = model_rows(&self.catalog, &self.catalog_have, &self.models_open, &self.model_query, chosen);
+        self.list_rows = self.model_rows.iter().map(|row| match row {
+            ModelRow::Heading(words) => ListRow { title: t(words).to_string(), detail: String::new(), active: false },
+            ModelRow::Family { model, bundles, least, most, .. } => ListRow {
+                title: model.clone(),
+                detail: if least == most { tf("{0} kinds · {1}", &[&bundles.to_string(), &engine::gb(*least)]) } else { tf("{0} kinds · {1} to {2}", &[&bundles.to_string(), &engine::gb(*least), &engine::gb(*most)]) },
+                active: false,
+            },
+            // (a bundle is its model, and under it its quantization and who quantized it; under its model's row, the quantization stands for both)
+            ModelRow::Bundle { at, under } => {
+                let entry = &self.catalog[*at];
+                let parts = entry.bundle.as_ref().and_then(|bundle| Some((bundle.model.as_deref()?, bundle.provider.as_deref()?, bundle.quant.as_str())));
+                let with = |head: String| if entry.detail.is_empty() { head } else { format!("{head} · {}", entry.detail) };
+                let (title, detail) = match parts {
+                    Some((_, provider, quant)) if *under => (quant.to_string(), with(provider.to_string())),
+                    Some((model, provider, quant)) => (model.to_string(), with(format!("{quant} · {provider}"))),
+                    None => (entry.name.clone(), entry.detail.clone()),
+                };
+                ListRow { title, detail, active: self.catalog_have.get(*at) == Some(&Have::InUse) }
+            }
+        }).collect();
+        self.fill_list();
+        self.model_chosen = chosen;
+        if let Some(row) = chosen.and_then(|chosen| self.model_rows.iter().position(|row| matches!(row, ModelRow::Bundle { at, .. } if *at == chosen))) {
+            SendMessageW(self.list, LB_SETCURSEL, row, 0);
+        }
+    }
+
+    /// The bundle of the catalog chosen in the models list, or the one chosen last while the list shows no bundle chosen (a search that left it out,
+    /// a model's row pressed): the pane beside the list stays on it.
+    unsafe fn chosen_model(&self) -> Option<usize> {
+        match self.list_selection().and_then(|row| self.model_rows.get(row)) {
+            Some(ModelRow::Bundle { at, .. }) => Some(*at),
+            _ => self.model_chosen,
         }
     }
 
@@ -10098,6 +10140,9 @@ impl App {
                 self.labels = [t("Where models are kept").into(), t("Graphics memory limit (GB)").into(), t("Longest conversation (tokens)").into(), String::new()];
                 let folder = self.settings.models_folder.clone().map_or(String::new(), |folder| folder.display().to_string());
                 set_text(self.fields[0], &folder);
+                // (each opening shows the whole list: a search is for the moment it was typed in)
+                self.model_query.clear();
+                set_text(self.fields[1], "");
                 self.context_follows_model = self.settings.context.is_none();
                 self.vram_steps = self.settings.vram.map_or(0, |gib| (gib * 100.0).round() as i32);
                 self.vram_max_steps = 0;
@@ -10615,7 +10660,7 @@ impl App {
     unsafe fn show_setup_button(&self) {
         let cancelling = self.setup_cancel.load(Ordering::Relaxed);
         // (what pressing it does to the model chosen: checks the one in use, switches to one on this PC, fetches another first)
-        let idle = match (self.panel, self.list_selection().and_then(|at| self.catalog_have.get(at))) {
+        let idle = match (self.panel, self.chosen_model().and_then(|at| self.catalog_have.get(at))) {
             (Panel::Models, Some(Have::InUse)) => t("Verify"),
             (Panel::Models, Some(Have::Here)) => t("Use this"),
             (Panel::Models, Some(Have::None)) => t("Download and use"),
@@ -10642,7 +10687,7 @@ impl App {
 
     /// The words of the chosen model's licence on its link, before its download is asked for.
     unsafe fn update_licence_link(&self) {
-        let line = self.list_selection().and_then(|at| self.catalog.get(at)).and_then(engine::CatalogEntry::licence_line);
+        let line = self.chosen_model().and_then(|at| self.catalog.get(at)).and_then(engine::CatalogEntry::licence_line);
         set_text(self.licence_link, line.as_deref().unwrap_or(""));
     }
 
@@ -11902,7 +11947,7 @@ impl App {
     /// The model the Models page is about is the one set up: its files say what the row says. Another one chosen is still only a choice.
     fn vision_for_installed(&self) -> Option<crate::vision::Installed> {
         let installed = self.vision_installed()?;
-        match unsafe { self.list_selection() }.and_then(|at| self.catalog.get(at)) {
+        match unsafe { self.chosen_model() }.and_then(|at| self.catalog.get(at)) {
             Some(entry) if entry.bundle.is_some() && !entry.is(&installed.bundle) => None,
             _ => Some(installed),
         }
@@ -11910,7 +11955,7 @@ impl App {
 
     /// What the row says, with the file's size; none for a model that has no such file.
     fn vision_row(&self) -> Option<String> {
-        let chosen = unsafe { self.list_selection() }.and_then(|at| self.catalog.get(at));
+        let chosen = unsafe { self.chosen_model() }.and_then(|at| self.catalog.get(at));
         // (only the list says what a model has)
         if chosen.is_some_and(|entry| entry.download_bytes.is_some() && entry.vision_bytes.is_none()) {
             return None;
@@ -12056,7 +12101,7 @@ impl App {
 
     /// The row of the list chosen.
     fn chosen_entry(&self) -> Option<&CatalogEntry> {
-        unsafe { self.list_selection() }.and_then(|at| self.catalog.get(at))
+        unsafe { self.chosen_model() }.and_then(|at| self.catalog.get(at))
     }
 
     /// The model set up and its row of the list, when the Models page is about it.
@@ -13302,10 +13347,32 @@ impl App {
             draw_text(device, name, RECT { left: area.left + s(ds::space::M), right, ..area }, self.fonts.body, if selected { theme::text() } else { theme::soft() }, ONE_LINE);
             return;
         }
+        // The models list's own rows: words over a part of it, low in their row, and a model whose bundles fold under it.
+        let model_row = if self.panel == Panel::Models { self.model_rows.get(item.itemID as usize) } else { None };
+        if let Some(ModelRow::Heading(_)) = model_row {
+            draw_text(device, &row.title, RECT { left: area.left + s(ds::space::M), right: area.right - s(ds::space::M), top: area.top + s(ds::space::M), bottom: area.bottom - s(ds::space::XS) }, self.fonts.small, theme::faint(), ONE_LINE | DT_BOTTOM);
+            return;
+        }
         if selected || self.list_hover == Some(item.itemID as usize) {
             rounded(device, RECT { left: area.left + s(ds::space::HAIR), right: area.right - s(ds::space::HAIR), top: area.top + s(ds::space::PIXEL), bottom: area.bottom - s(ds::space::PIXEL) }, s(ds::radius::CONTROL), Some(theme::raised()), None);
         }
         let mut left = area.left + s(ds::space::M);
+        let bundle_at = match model_row {
+            Some(ModelRow::Bundle { at, under }) => {
+                if *under {
+                    left += s(ds::space::XL);
+                }
+                Some(*at)
+            }
+            Some(ModelRow::Family { open, .. }) => {
+                let mark = if *open { "\u{25be}" } else { "\u{25b8}" };
+                let across = s(ds::space::L);
+                draw_text(device, mark, RECT { left, right: left + across, ..area }, self.fonts.body, theme::muted(), ONE_LINE);
+                left += across;
+                None
+            }
+            _ => Some(item.itemID as usize),
+        };
         if row.active {
             let dot = s(ds::space::S);
             rounded(device, rect(left, (area.top + area.bottom - dot) / 2, dot, dot), dot / 2, Some(theme::accent()), None);
@@ -13315,7 +13382,7 @@ impl App {
         // (a model on this PC says so at the row's end: the one in use, and those whose files are here)
         let mut right = area.right - s(ds::space::M);
         if self.panel == Panel::Models {
-            let chip = match self.catalog_have.get(item.itemID as usize) {
+            let chip = match bundle_at.and_then(|at| self.catalog_have.get(at)) {
                 Some(Have::InUse) => Some((t("In use"), Some(theme::accent()), None, theme::on_accent())),
                 Some(Have::Here) => Some((t("Downloaded"), Some(theme::surface()), Some(theme::good()), theme::good())),
                 _ => None,
@@ -13330,7 +13397,7 @@ impl App {
             }
         }
         // (a model short of graphics memory here: greyed, and there to choose)
-        let short = self.panel == Panel::Models && self.catalog.get(item.itemID as usize).is_some_and(|entry| !entry.runs);
+        let short = self.panel == Panel::Models && bundle_at.and_then(|at| self.catalog.get(at)).is_some_and(|entry| !entry.runs);
         let (title_color, detail_color) = if short { (theme::faint(), theme::faint()) } else { (theme::text(), theme::muted()) };
         if row.detail.is_empty() {
             draw_text(device, &row.title, RECT { left, right, ..area }, self.fonts.body, title_color, ONE_LINE);
@@ -15444,13 +15511,13 @@ impl App {
                     return;
                 }
                 // (shown from what was kept, and the engine says otherwise now, as what it recommends follows the free memory: the model chosen in the list stays chosen)
-                let chosen = if self.catalog_from_kept { self.list_selection().and_then(|at| self.catalog.get(at)).map(|entry| entry.bundle.clone()) } else { None };
+                let chosen = if self.catalog_from_kept { self.chosen_model().and_then(|at| self.catalog.get(at)).map(|entry| entry.bundle.clone()) } else { None };
                 self.catalog_from_kept = false;
                 match result {
                     Ok(catalog) => {
                         self.show_catalog(catalog);
                         if let Some(at) = chosen.and_then(|bundle| self.catalog.iter().position(|entry| entry.bundle == bundle)) {
-                            SendMessageW(self.list, LB_SETCURSEL, at, 0);
+                            self.fill_models(Some(at));
                             self.offer_context(Some(at));
                             self.update_licence_link();
                             self.update_vision_chip();
@@ -15768,7 +15835,7 @@ impl App {
             self.problem_in_panel(&error);
             return;
         }
-        let Some(entry) = self.list_selection().and_then(|at| self.catalog.get(at)).cloned() else {
+        let Some(entry) = self.chosen_model().and_then(|at| self.catalog.get(at)).cloned() else {
             self.problem_in_panel(t("Choose a model from the list."));
             return;
         };
@@ -17200,6 +17267,61 @@ fn have_of(entry: &CatalogEntry, set_up: Option<&engine::Bundle>, root: Option<&
     if here { Have::Here } else { Have::None }
 }
 
+/// A row of the models list: words over a part of it, a model whose bundles are folded under it (or open), or a bundle of the catalog (`under` its model's row).
+#[derive(Clone, Debug, PartialEq)]
+enum ModelRow {
+    Heading(&'static str),
+    Family { model: String, open: bool, bundles: usize, least: u64, most: u64 },
+    Bundle { at: usize, under: bool },
+}
+
+/// The models list: what is on this PC first, under its words, the model in use at the top; then the rest by model, each folded unless it is `open` or holds the
+/// bundle `chosen`, and a model of one bundle as that bundle. A search shows every bundle whose words have it, as they come.
+fn model_rows(catalog: &[CatalogEntry], have: &[Have], open: &HashSet<String>, query: &str, chosen: Option<usize>) -> Vec<ModelRow> {
+    let query = query.trim().to_lowercase();
+    if !query.is_empty() {
+        return catalog.iter().enumerate().filter(|(_, entry)| [&entry.name, &entry.origin, &entry.detail].iter().any(|words| words.to_lowercase().contains(&query))).map(|(at, _)| ModelRow::Bundle { at, under: false }).collect();
+    }
+    let have_at = |at: usize| have.get(at).copied().unwrap_or(Have::None);
+    let mut rows = Vec::new();
+    let mut here: Vec<usize> = (0..catalog.len()).filter(|at| have_at(*at) != Have::None).collect();
+    here.sort_by_key(|at| have_at(*at));
+    if !here.is_empty() {
+        rows.push(ModelRow::Heading("On this PC"));
+        rows.extend(here.iter().map(|at| ModelRow::Bundle { at: *at, under: false }));
+    }
+    let rest: Vec<usize> = (0..catalog.len()).filter(|at| have_at(*at) == Have::None).collect();
+    if rest.is_empty() {
+        return rows;
+    }
+    rows.push(ModelRow::Heading("To download"));
+    // (by model, in the order their first bundles come)
+    let mut families: Vec<(String, Vec<usize>)> = Vec::new();
+    for at in rest {
+        let Some(model) = catalog[at].bundle.as_ref().and_then(|bundle| bundle.model.clone()) else {
+            rows.push(ModelRow::Bundle { at, under: false });
+            continue;
+        };
+        match families.iter_mut().find(|(known, _)| *known == model) {
+            Some((_, bundles)) => bundles.push(at),
+            None => families.push((model, vec![at])),
+        }
+    }
+    for (model, bundles) in families {
+        if let [only] = bundles[..] {
+            rows.push(ModelRow::Bundle { at: only, under: false });
+            continue;
+        }
+        let sizes: Vec<u64> = bundles.iter().filter_map(|at| catalog[*at].download_bytes).collect();
+        let is_open = open.contains(&model) || chosen.is_some_and(|chosen| bundles.contains(&chosen));
+        rows.push(ModelRow::Family { model, open: is_open, bundles: bundles.len(), least: sizes.iter().copied().min().unwrap_or(0), most: sizes.iter().copied().max().unwrap_or(0) });
+        if is_open {
+            rows.extend(bundles.iter().map(|at| ModelRow::Bundle { at: *at, under: true }));
+        }
+    }
+    rows
+}
+
 fn opening_row(catalog: &[CatalogEntry], set_up: Option<&engine::Bundle>) -> usize {
     set_up.and_then(|bundle| catalog.iter().position(|entry| entry.is(bundle))).unwrap_or(0)
 }
@@ -17921,6 +18043,17 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 if code == EN_CHANGE as usize && lparam as HWND == app.fields[1] && app.panel == Panel::Tools && app.mcp_form.is_some() {
                     app.mcp_kind_changed();
                 }
+                // (the models list, searched as it is typed)
+                if code == EN_CHANGE as usize && lparam as HWND == app.fields[1] && app.panel == Panel::Models {
+                    let typed = get_text(app.fields[1]);
+                    if typed != app.model_query {
+                        app.model_query = typed;
+                        let chosen = app.model_chosen;
+                        app.fill_models(chosen);
+                        app.show_setup_button();
+                        app.layout();
+                    }
+                }
                 return 0;
             }
             if lparam as HWND == app.card_field {
@@ -18166,7 +18299,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 }
                 ID_REMOVE_ALL => app.set_panel(Panel::ConfirmRemove),
                 ID_MODEL_LICENCE => {
-                    if let Some(licence) = app.list_selection().and_then(|at| app.catalog.get(at)).and_then(|entry| entry.licence.clone()) {
+                    if let Some(licence) = app.chosen_model().and_then(|at| app.catalog.get(at)).and_then(|entry| entry.licence.clone()) {
                         open_in_browser(&licence.terms);
                     }
                 }
@@ -18233,7 +18366,24 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     }
                 }
                 ID_LIST if code == LBN_SELCHANGE as usize && app.panel == Panel::Models => {
-                    let selected = app.list_selection();
+                    // (a model's row opens or folds its bundles, and words choose nothing: the bundle chosen before stays chosen)
+                    match app.list_selection().and_then(|row| app.model_rows.get(row).cloned()) {
+                        Some(ModelRow::Family { model, open, .. }) => {
+                            if open { app.models_open.remove(&model); } else { app.models_open.insert(model); }
+                            let chosen = app.model_chosen;
+                            app.fill_models(chosen);
+                            if chosen.is_none() {
+                                SendMessageW(app.list, LB_SETCURSEL, usize::MAX, 0);
+                            }
+                        }
+                        Some(ModelRow::Heading(_)) => {
+                            let chosen = app.model_chosen;
+                            app.fill_models(chosen);
+                        }
+                        Some(ModelRow::Bundle { at, .. }) => app.model_chosen = Some(at),
+                        None => {}
+                    }
+                    let selected = app.chosen_model();
                     app.show_setup_button();
                     app.offer_context(selected);
                     app.update_licence_link();
@@ -19781,6 +19931,10 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             rate: None,
             catalog: Vec::new(),
             catalog_have: Vec::new(),
+            model_rows: Vec::new(),
+            models_open: HashSet::new(),
+            model_query: String::new(),
+            model_chosen: None,
             machine_line: String::new(),
             refusal: None,
             leaving: Leaving::No,
@@ -20261,6 +20415,49 @@ mod tests {
         assert_eq!(default_context_steps(Some(deepseek), 1024), 256);
         assert_eq!(model_slider_step_at(-100, 340, 800, 8), 0);
         assert_eq!(model_slider_step_at(340, 340, 800, 8), 800);
+    }
+
+    /// The models list: what is on this PC first under its words, then the rest by model, a model of several bundles folded unless it is open or holds the
+    /// bundle chosen, one of one bundle as that bundle; a search lists what has the words, with nothing folded and no words over it. And a bundle's files are
+    /// found where setup puts them.
+    #[test]
+    fn the_models_list_has_what_is_here_first_and_the_rest_folded_by_model() {
+        let list = r#"{"machine":{"gpus":[{"name":"A","total_bytes":17179869184}]},"bundles":[
+            {"model":"Qwen3.8-Flash-Next","provider":"Unsloth","quant":"UD-IQ1_S","runs":true,"recommended":true,"download_bytes":72000000000},
+            {"model":"DeepSeek-V4.1-Flash-1017","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"download_bytes":275000000000},
+            {"model":"Qwen3.8-Flash-Next","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"download_bytes":74000000000},
+            {"model":"Qwen3.8-Flash-Next","provider":"ISTA-DASLab","quant":"IQ3_S","runs":true,"download_bytes":90000000000},
+            {"model":"Qwen4-35B-A3B","provider":"Unsloth","quant":"UD-Q4_K_XL","runs":true,"download_bytes":37000000000}]}"#;
+        let catalog = engine::parse_list(list, true).unwrap().entries;
+        // (by model and quantization: IQ2_XS is DeepSeek's as well as Qwen3.8's)
+        let at = |quant: &str| catalog.iter().position(|entry| entry.bundle.as_ref().is_some_and(|bundle| bundle.quant == quant && bundle.model.as_deref() != Some("DeepSeek-V4.1-Flash-1017"))).unwrap();
+        let mut have = vec![Have::None; catalog.len()];
+        have[at("IQ2_XS")] = Have::InUse;
+        have[at("UD-Q4_K_XL")] = Have::Here;
+        let rows = model_rows(&catalog, &have, &HashSet::new(), "", None);
+        assert_eq!(rows[..3], [ModelRow::Heading("On this PC"), ModelRow::Bundle { at: at("IQ2_XS"), under: false }, ModelRow::Bundle { at: at("UD-Q4_K_XL"), under: false }][..]);
+        assert_eq!(rows[3], ModelRow::Heading("To download"));
+        // (Qwen3.8's other two folded under it, DeepSeek's one as itself)
+        assert!(rows[4..].contains(&ModelRow::Family { model: "Qwen3.8-Flash-Next".into(), open: false, bundles: 2, least: 72_000_000_000, most: 90_000_000_000 }), "{rows:?}");
+        assert!(rows.contains(&ModelRow::Bundle { at: catalog.iter().position(|entry| entry.name.starts_with("DeepSeek")).unwrap(), under: false }));
+        assert!(!rows.contains(&ModelRow::Bundle { at: at("IQ3_S"), under: true }), "folded");
+        // (unfolded by the person, or holding the bundle chosen)
+        let open: HashSet<String> = ["Qwen3.8-Flash-Next".to_string()].into();
+        assert!(model_rows(&catalog, &have, &open, "", None).contains(&ModelRow::Bundle { at: at("IQ3_S"), under: true }));
+        assert!(model_rows(&catalog, &have, &HashSet::new(), "", Some(at("IQ3_S"))).contains(&ModelRow::Bundle { at: at("IQ3_S"), under: true }));
+        // (a search: the bundles with the words, nothing over them)
+        assert_eq!(model_rows(&catalog, &have, &HashSet::new(), " iq3 ", None), [ModelRow::Bundle { at: at("IQ3_S"), under: false }]);
+        assert!(model_rows(&catalog, &have, &HashSet::new(), "nothing like it", None).is_empty());
+        // Where setup puts a bundle: DIR/<model>/<provider>-<quant>, a .gguf in it.
+        let dir = crate::in_container::tempdir().unwrap();
+        let qwen4 = &catalog[at("UD-Q4_K_XL")];
+        assert_eq!(have_of(qwen4, None, Some(dir.path())), Have::None);
+        let folder = dir.path().join("Qwen4-35B-A3B").join("Unsloth-UD-Q4_K_XL");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(have_of(qwen4, None, Some(dir.path())), Have::None, "a folder with no model file in it");
+        std::fs::write(folder.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"), b"x").unwrap();
+        assert_eq!(have_of(qwen4, None, Some(dir.path())), Have::Here);
+        assert_eq!(have_of(qwen4, qwen4.bundle.as_ref(), Some(dir.path())), Have::InUse);
     }
 
     /// The Models page opens on the model set up, not on the first row: the faster-writing data chosen there acts on the model only while its row
