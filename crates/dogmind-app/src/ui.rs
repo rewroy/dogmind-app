@@ -746,8 +746,17 @@ fn effort_offered(model: &str, known: Option<&str>) -> bool {
     !(is_qwen4(model) && known == Some("medium"))
 }
 
-/// The model the efforts are named for: the active provider's setting, or, where that is empty, the one the connection settled on.
-fn model_of_effort<'a>(settings: &'a Settings, connected: &'a str) -> &'a str {
+/// Whether a model's name is one of those whose efforts are named their own way (Qwen4, DeepSeek) or Qwen3.8, which Straydog runs.
+fn known_model(model: &str) -> bool {
+    is_qwen4(model) || is_deepseek(model) || model.to_ascii_lowercase().contains("qwen3")
+}
+
+/// The model the efforts are named for: what a Straydog server says it runs, where that is a model known here (a connection set to the name "Straydog"
+/// showed Qwen4 a Medium it has not); else the active provider's setting, or, where that is empty, the one the connection settled on.
+fn model_of_effort<'a>(settings: &'a Settings, connected: &'a str, served: Option<&'a str>) -> &'a str {
+    if let Some(served) = served.filter(|served| known_model(served)) {
+        return served;
+    }
     settings.active_provider().map(|provider| provider.model.as_str()).filter(|model| !model.is_empty()).unwrap_or(connected)
 }
 
@@ -842,7 +851,8 @@ enum Note {
     /// The models the provider just connected to offers.
     Models(u64, Vec<String>),
     EngineStarted(u64, Engine),
-    Connected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool> },
+    /// `served`: what a Straydog server says it runs (its /v1/models id), whatever name the connection asks for.
+    Connected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool>, served: Option<String> },
     ConnectFailed(u64, String),
     /// The explore helper's own connection is made ([`App::connect_helper`]), or why not.
     HelperConnected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, ms: u64 },
@@ -2225,6 +2235,8 @@ struct App {
     composing: bool,
     composer_procedure: isize,
     straydog: bool,
+    /// What a Straydog server says it runs, by its /v1/models id: the effort menu is named for it ([`model_of_effort`]).
+    served_model: Option<String>,
     toggle_language: HWND,
     toggle_display: HWND,
     folder_chip: HWND,
@@ -9488,7 +9500,7 @@ impl App {
     }
 
     fn efforts(&self) -> [(Option<&'static str>, &'static str); 6] {
-        efforts_for(model_of_effort(&self.settings, &self.model))
+        efforts_for(model_of_effort(&self.settings, &self.model, self.served_model.as_deref()))
     }
 
     unsafe fn send_effort(&self) {
@@ -13667,6 +13679,7 @@ impl App {
         self.straydog = false;
         self.connecting_engine = None;
         self.model.clear();
+        self.served_model = None;
         self.provider_models.clear();
         self.rate = None;
         self.window_tokens = 0;
@@ -13691,7 +13704,7 @@ impl App {
                 std::thread::spawn(move || {
                     let result = anthropic_client(&provider);
                     poster.send(match result {
-                        Ok((client, model, window)) => Note::Connected { generation, model, window, straydog: false, vision: None, provider: Arc::new(client) },
+                        Ok((client, model, window)) => Note::Connected { generation, model, window, straydog: false, vision: None, provider: Arc::new(client), served: None },
                         Err(error) => Note::ConnectFailed(generation, error),
                     });
                 });
@@ -13762,7 +13775,7 @@ impl App {
                         client.vision = info.vision;
                     }
                     poster.send(match result {
-                        Ok(info) => Note::Connected { generation, model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
+                        Ok(info) => Note::Connected { generation, served: info.straydog.then(|| info.model.clone()), model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
                         Err(error) => Note::ConnectFailed(generation, engine::in_plain_words(&error)),
                     });
                 });
@@ -13779,7 +13792,7 @@ impl App {
                         described(client)
                     })();
                     poster.send(match result {
-                        Ok((client, info)) => Note::Connected { generation, model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
+                        Ok((client, info)) => Note::Connected { generation, served: info.straydog.then(|| info.model.clone()), model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
                         Err(error) => Note::ConnectFailed(generation, error),
                     });
                 });
@@ -13799,7 +13812,7 @@ impl App {
                         Ok(provider.model)
                     };
                     poster.send(match model {
-                        Ok(model) => Note::Connected { generation, model, window: codex::context_fallback(), straydog: false, vision: None, provider: Arc::new(client) },
+                        Ok(model) => Note::Connected { generation, model, window: codex::context_fallback(), straydog: false, vision: None, provider: Arc::new(client), served: None },
                         Err(error) => Note::ConnectFailed(generation, error),
                     });
                 });
@@ -14991,7 +15004,7 @@ impl App {
                 self.connection = text;
                 self.update_status();
             }
-            Note::Connected { generation, provider, model, window, straydog, vision } if generation == current => {
+            Note::Connected { generation, provider, model, window, straydog, vision, served } if generation == current => {
                 if straydog && self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
                     if let Some(started) = self.connecting_engine.as_deref() { engine_updates::mark_ready(&self.folder, started); }
                 }
@@ -15002,6 +15015,7 @@ impl App {
                 self.vision = vision;
                 self.connection = if straydog { "ready · Straydog".into() } else { "ready".into() };
                 self.model = model.clone();
+                self.served_model = served;
                 self.window_tokens = window;
                 self.straydog = straydog;
                 for parked in &self.parked {
@@ -16256,7 +16270,7 @@ impl App {
                 self.popup(self.mode_chip, &items);
             }
             ID_EFFORT_CHIP => {
-                let model = model_of_effort(&self.settings, &self.model).to_string();
+                let model = model_of_effort(&self.settings, &self.model, self.served_model.as_deref()).to_string();
                 let mut items: Vec<(usize, String, bool)> = self.efforts().iter().enumerate().filter(|(_, (known, _))| effort_offered(&model, *known))
                     .map(|(at, (known, name))| (M_EFFORT + at, t(name).to_string(), *known == self.settings.effort.as_deref())).collect();
                 items.push((0, String::new(), false));
@@ -19196,6 +19210,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             composing: false,
             composer_procedure: 0,
             straydog: false,
+            served_model: None,
             modal,
             pane,
             modal_close: make_button(modal, ID_MODAL_CLOSE, "x", ButtonKind::Icon, theme::background()),
@@ -20210,12 +20225,20 @@ mod tests {
         let mut settings = Settings::default();
         settings.providers = vec![provider("a", "deepseek-v4.1"), provider("b", ""), provider("c", "gpt-5")];
         settings.active = "a".into();
-        assert_eq!(model_of_effort(&settings, "gpt-5"), "deepseek-v4.1", "what the provider is set to");
+        assert_eq!(model_of_effort(&settings, "gpt-5", None), "deepseek-v4.1", "what the provider is set to");
         settings.active = "b".into();
-        assert_eq!(model_of_effort(&settings, "DeepSeek-V4.1"), "DeepSeek-V4.1", "set to none: what the connection settled on");
-        assert_eq!(efforts_for(model_of_effort(&settings, "DeepSeek-V4.1"))[5].1, "Max");
+        assert_eq!(model_of_effort(&settings, "DeepSeek-V4.1", None), "DeepSeek-V4.1", "set to none: what the connection settled on");
+        assert_eq!(efforts_for(model_of_effort(&settings, "DeepSeek-V4.1", None))[5].1, "Max");
         settings.active = "c".into();
-        assert_eq!(efforts_for(model_of_effort(&settings, "DeepSeek-V4.1"))[5].1, "Extra high");
+        assert_eq!(efforts_for(model_of_effort(&settings, "DeepSeek-V4.1", None))[5].1, "Extra high");
+        // a Straydog server set to the name "Straydog": what it says it runs, where that is a model known here, and the provider's name where it is not
+        settings.providers.push(provider("lan", "Straydog"));
+        settings.active = "lan".into();
+        assert_eq!(model_of_effort(&settings, "Straydog", Some("Qwen4-35B-A3B-Straydog")), "Qwen4-35B-A3B-Straydog");
+        assert!(!effort_offered(model_of_effort(&settings, "Straydog", Some("Qwen4-35B-A3B-Straydog")), Some("medium")), "no Medium for Qwen4");
+        assert_eq!(efforts_for(model_of_effort(&settings, "Straydog", Some("DeepSeek-V4.1-Flash-Straydog")))[5].1, "Max");
+        assert_eq!(model_of_effort(&settings, "Straydog", Some("some-other-model")), "Straydog", "a model not known here: as before");
+        assert_eq!(model_of_effort(&settings, "Straydog", None), "Straydog");
     }
 
     #[test]
