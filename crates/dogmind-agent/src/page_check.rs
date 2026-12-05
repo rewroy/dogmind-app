@@ -1458,7 +1458,14 @@ fn report(page_name: &str, browser_name: &str, finished: bool, needs: Option<&Ne
     let from_the_page = |text: String| if served { format!("{}
 ", crate::web::envelope(crate::web::SERVED_PAGE, &text)) } else { text };
     if console.is_empty() {
-        out.push_str(&if needs.remote.is_empty() && finished { format!("{head}: nothing, so no errors.\n") } else { format!("{head}: nothing, which says little with that not loaded.\n") });
+        // (a server's page is not read beforehand: what it would load from a CDN does not load, and the browser says nothing of it, so its silence is no word on errors)
+        out.push_str(&if served && finished {
+            format!("{head}: nothing. A server's page reaches no network here: what it loads from elsewhere, as a CDN, does not load, and nothing says so. If it does, a script that needs it has not run: check its file with path instead, where the app fetches well-known CDN files.\n")
+        } else if needs.remote.is_empty() && finished {
+            format!("{head}: nothing, so no errors.\n")
+        } else {
+            format!("{head}: nothing, which says little with that not loaded.\n")
+        });
     } else {
         out.push_str(&format!("{head}:\n"));
         let lines = counted(console);
@@ -1510,9 +1517,19 @@ pub(crate) fn served_url(arguments: &Value) -> Option<&str> {
 
 fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<String, String> {
     let steps = arguments.get("steps").and_then(Value::as_str).filter(|steps| !steps.trim().is_empty());
-    let served = served_url(arguments);
+    let mut served = served_url(arguments);
     let plain = |path: &Path| path.display().to_string().trim_start_matches("\\\\?\\").to_string();
     let root = std::fs::canonicalize(workspace).map_err(|error| format!("{}: {error}", workspace.display()))?;
+    // A server's page that is a file of the workspace and loads from a CDN is opened from its file, where the app fetches the CDN files: a server's page
+    // here reaches no network, and a three.js page through python's http.server sat there with nothing in its console, which read as no errors.
+    let mut from_its_file = None;
+    if let (Some(url), None) = (served, steps) {
+        if let Some(file) = page_of_address(url, workspace).filter(|file| !needs_of(file).remote.is_empty()) {
+            let shown = file.strip_prefix(workspace).unwrap_or(&file).display().to_string();
+            from_its_file = Some((file, format!("{url} is {shown} of the workspace, which loads from CDNs, and a server's page reaches no network here: it was opened from its file, as with path, the CDN files fetched by the app.\n")));
+            served = None;
+        }
+    }
     let (page, name, mut needs) = match served {
         Some(url) => {
             let address = served_address(url)?;
@@ -1526,7 +1543,11 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
             (None, address, None)
         }
         None => {
-            let given = arguments.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()).ok_or("path is required: the page, under the workspace, or url: a server's on this machine")?;
+            let given_file = from_its_file.as_ref().map(|(file, _)| file.display().to_string());
+            let given = match given_file.as_deref() {
+                Some(file) => file,
+                None => arguments.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()).ok_or("path is required: the page, under the workspace, or url: a server's on this machine")?,
+            };
             let path = if Path::new(given).is_absolute() { PathBuf::from(given) } else { workspace.join(given) };
             let page = if path.is_dir() { path.join("index.html") } else { path };
             if !page.is_file() {
@@ -1988,7 +2009,8 @@ fn check(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<Str
         let seen = copy_name.as_ref().filter(|_| steps.is_none() || steps_left(&err).is_none()).and_then(|_| steps_text(&err));
         let cdn = fetched.map(|fetched| CdnWords { loaded: fetched.loaded, files: fetched.files, refused: fetched.refused });
         let reading = Reading { not_loaded, steps_lost, read_view_note: if read_view.is_some() { None } else { read_view_note(&views, virtual_screen) }, seen, timed_out: how == "timed out", cdn, on_gpu: on_gpu.load(Ordering::Relaxed) };
-        let said = format!("{}{wait_cut}{shortened}{steps_said}", report(&name, browser_name, finished, needs.as_ref(), &console, &dom, &reading));
+        let opened_so = from_its_file.as_ref().map_or("", |(_, words)| words.as_str());
+        let said = format!("{opened_so}{}{wait_cut}{shortened}{steps_said}", report(&name, browser_name, finished, needs.as_ref(), &console, &dom, &reading));
         if !finished {
             ended(pictures, true);
             return Ok(format!("{said}The browser's end: {how}.\n"));
@@ -2849,6 +2871,29 @@ mod tests {
         }
     }
 
+    /// With the real browser and a real server in the real sandbox: a server's page of three.js from a CDN is opened from its file, with the CDN files the app
+    /// fetched, and runs. Through the server it reached no network, ran nothing, and was said to have no errors.
+    #[test]
+    #[ignore = "starts a server and Edge in the sandbox, and fetches three.js from a CDN"]
+    fn a_page_a_local_server_gives_that_needs_a_cdn_runs_from_its_file() {
+        python_for_the_sandbox();
+        let (dir, _) = page(&[(
+            "site/index.html",
+            r#"<!DOCTYPE html><title>cdn</title><script type="importmap">{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script><script type="module">import * as THREE from "three"; console.log("three " + THREE.REVISION);</script>"#,
+        )]);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (folder, halt) = (dir.path().to_path_buf(), stop.clone());
+        let server = std::thread::spawn(move || crate::sandbox::run("python -m http.server 8767 --bind 127.0.0.1", &folder, &folder, false, Duration::from_secs(90), &halt));
+        std::thread::sleep(Duration::from_secs(8));
+        let said = check_page(&serde_json::json!({"url": "http://127.0.0.1:8767/site/"}), dir.path(), &AtomicBool::new(false));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = server.join();
+        let said = said.unwrap();
+        println!("{said}");
+        assert!(said.starts_with("http://127.0.0.1:8767/site/ is site") && said.contains("opened from its file"), "{said}");
+        assert!(said.contains("three 160") && !said.contains("no errors"), "{said}");
+    }
+
     /// With the real browser, in the real sandbox: a page a server gives runs its animation frames too, by the extension, as no copy of it is made.
     #[test]
     #[ignore = "starts Edge and a server in the sandbox"]
@@ -3249,6 +3294,25 @@ mod tests {
         assert!(said(&labelled, &lines).contains("Console (as read at 1280x800):\n- a.js:1: scrollW: 1248\n"), "{}", said(&labelled, &lines));
         assert!(said(&Reading::default(), &[]).contains("Console: nothing, so no errors.\n"));
         assert!(said(&labelled, &[]).contains("Console (as read at 1280x800): nothing, so no errors.\n"));
+        // a server's page is not read beforehand: its silence is no word on errors (a page of three.js from a CDN through python's http.server ran nothing, and was
+        // said to have none)
+        let served = report("localhost:8765/", "Edge", true, None, &[], "<html><body>loading</body></html>", &Reading::default());
+        assert!(!served.contains("no errors") && served.contains("Console: nothing. A server's page reaches no network here") && served.contains("check its file with path"), "{served}");
+    }
+
+    /// A server's page that is a file of the workspace, and loads from a CDN, is opened from its file, where the app fetches the CDN files; one that loads
+    /// from none is the server's still.
+    #[test]
+    fn a_servers_page_that_needs_a_cdn_is_opened_from_its_file() {
+        let (dir, _) = page(&[
+            ("site/index.html", r#"<script type="importmap">{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script><script type="module">import * as THREE from "three";</script>"#),
+            ("plain/index.html", "<p>hi</p>"),
+        ]);
+        let root = dir.path();
+        let needs_cdn = page_of_address("http://localhost:8765/site/", root).expect("the served page's file");
+        assert!(!needs_of(&needs_cdn).remote.is_empty());
+        let plain = page_of_address("http://localhost:8765/plain/", root).expect("the served page's file");
+        assert!(needs_of(&plain).remote.is_empty());
     }
 
     #[test]
