@@ -1684,6 +1684,21 @@ struct Form {
 }
 
 impl Form {
+    /// A column built on its own, put `by` to the right in this page: its shapes and the controls it placed move with it, and the page is as tall as the
+    /// taller of the two.
+    unsafe fn adopt(&mut self, column: Form, by: i32) {
+        self.shapes.extend(column.shapes.into_iter().map(|shape| shape.moved(by)));
+        for window in &column.used {
+            let mut area: RECT = std::mem::zeroed();
+            GetWindowRect(*window, &mut area);
+            MapWindowPoints(std::ptr::null_mut(), GetParent(*window), &mut area as *mut RECT as *mut POINT, 2);
+            SetWindowPos(*window, std::ptr::null_mut(), area.left + by, area.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        self.used.extend(column.used);
+        self.end_toggles.extend(column.end_toggles.into_iter().map(|(window, area)| (window, RECT { left: area.left + by, right: area.right + by, ..area })));
+        self.y = self.y.max(column.y);
+    }
+
     fn new(width: i32, top: i32, fonts: Fonts, dpi: u32) -> Form {
         let stacked = width < scale(dpi, ds::size::STACK_BELOW);
         let label = scale(dpi, ds::size::LABEL_WIDTH).min(width * 42 / 100);
@@ -2027,6 +2042,23 @@ enum Shape {
 }
 
 impl Shape {
+    /// The same, `by` to the right: a column of a page built on its own, put beside another ([`Form::adopt`]).
+    fn moved(mut self, by: i32) -> Shape {
+        let across = |area: &mut RECT| {
+            area.left += by;
+            area.right += by;
+        };
+        match &mut self {
+            Shape::Round { area, .. } | Shape::Text { area, .. } | Shape::Fill { area, .. } | Shape::Icon { area, .. } => across(area),
+            Shape::Logo { x, .. } | Shape::TitleMark { x, .. } => *x += by,
+            Shape::Bubble { area, tip, .. } => {
+                across(area);
+                tip.0 += by;
+            }
+        }
+        self
+    }
+
     /// All it can touch, for a paint of a part of the window to know whether to draw it.
     fn bounds(&self) -> RECT {
         let (outer, margin) = match self {
@@ -2771,6 +2803,8 @@ struct App {
     session_slow: HashMap<PathBuf, String>,
     rate: Option<f64>,
     catalog: Vec<CatalogEntry>,
+    /// What of each model of `catalog` is on this PC, in its order.
+    catalog_have: Vec<Have>,
     /// This PC, as Straydog sees it, for who is choosing a model.
     machine_line: String,
     /// When this PC cannot run a model of its own.
@@ -7755,6 +7789,8 @@ impl App {
             Panel::Rename | Panel::ConfirmDelete | Panel::RemoveRemaining | Panel::ConfirmRemove | Panel::CryptoPassphrase | Panel::CryptoCode | Panel::CryptoOff => (s(ds::size::SHORT_DIALOG).min(width - 2 * margin), 0),
             Panel::Sessions | Panel::Rewind => (s(ds::size::LIST_DIALOG).min(width - 2 * margin), 0),
             Panel::Help => ds::dialog_size((width, height), 80, (s(640), s(420)), (s(800), s(640)), margin),
+            // (three panes: the pages, the list of models and the one chosen in it)
+            Panel::Models => ds::dialog_size((width, height), 90, (s(900), s(560)), (s(1240), s(820)), margin),
             _ => ds::dialog_size((width, height), 80, (s(720), s(460)), (s(900), s(640)), margin),
         };
         let nav = if rows.is_empty() { 0 } else if card_width < s(800) { s(ds::size::DIALOG_NAV_SMALL) } else { s(ds::size::DIALOG_NAV) };
@@ -7771,6 +7807,13 @@ impl App {
         let top = if self.panel == Panel::Skills { 0 } else { -self.panel_scroll };
         let mut form = Form::new(content, top, self.fonts, dpi);
         self.build_page(&mut form, view);
+        // (a list filled before it had its size: the row chosen in it is brought into view now that it has one)
+        if std::mem::take(&mut self.list_to_choice) {
+            let chosen = SendMessageW(self.list, LB_GETCURSEL, 0, 0);
+            if chosen >= 0 {
+                SendMessageW(self.list, LB_SETCURSEL, chosen as WPARAM, 0);
+            }
+        }
         let extent = form.y - top + s(ds::space::XS);
         let card_height = if wanted_height > 0 { wanted_height } else { (extent + head + foot).min(height - 2 * margin) };
         let view = (card_height - head - foot).max(0);
@@ -7988,50 +8031,77 @@ impl App {
             }
             Panel::Models => {
                 let about = self.about_this_pc();
-                if !about.is_empty() {
-                    form.note(&about, theme::muted());
-                }
                 if self.refusal.is_some() {
+                    form.note(&about, theme::muted());
                     form.note(&log, log_color);
                     form.y += s(ds::space::S);
                     form.buttons(0, &[self.buttons[2], self.buttons[3], self.buttons[4]]);
                     return;
                 }
+                // Three panes, with the pages': the models, what is on this PC first, and where they are kept; and the one chosen, with how it runs. A list of every
+                // bundle over a column of settings buried the model in use, and the settings did not say which model they were for.
+                let top = form.y;
+                let gap = s(ds::space::XL);
+                let list_width = (form.width * 42 / 100).clamp(s(280), s(440));
+                let mut models = Form::new(list_width, top, form.fonts, form.dpi);
+                models.note(&about, theme::muted());
                 if !self.list_rows.is_empty() {
-                    let rows = self.list_rows.len().clamp(1, 4) as i32;
-                    form.list(self.list, rows * s(ds::size::LIST_ROW) + s(ds::space::S));
+                    // (as tall as the page leaves it above where models are kept)
+                    let kept = s(ds::size::CONTROL) + s(ds::space::XL) + s(ds::space::M);
+                    let tall = (view - (models.y - top) - kept - s(ds::space::M)).max(4 * s(ds::size::LIST_ROW) + s(ds::space::S));
+                    models.list(self.list, tall);
                 }
-                if !get_text(self.licence_link).is_empty() {
-                    place(self.licence_link, 0, form.y - s(ds::space::XS), form.width, s(ds::size::LINK));
-                    form.used.push(self.licence_link);
-                    form.y += s(ds::size::LINK);
+                models.field_with_button(t("Where models are kept"), self.fields[0], self.buttons[1]);
+                let chosen_x = list_width + gap;
+                let mut chosen = Form::new(form.width - chosen_x, top, form.fonts, form.dpi);
+                if let Some((entry, have)) = self.list_selection().and_then(|at| Some((self.catalog.get(at)?, self.catalog_have.get(at).copied().unwrap_or(Have::None)))) {
+                    let tall = text_height(chosen.fonts.strong, &entry.name, chosen.width);
+                    chosen.shapes.push(Shape::Text { area: rect(0, chosen.y, chosen.width, tall + s(ds::space::HAIR)), text: entry.name.clone(), font: FontKind::Strong, color: theme::text(), flags: DT_WORDBREAK });
+                    chosen.y += tall + s(ds::space::XS);
+                    chosen.note(&entry.origin, theme::muted());
+                    if !get_text(self.licence_link).is_empty() {
+                        place(self.licence_link, 0, chosen.y - s(ds::space::S), chosen.width, s(ds::size::LINK));
+                        chosen.used.push(self.licence_link);
+                        chosen.y += s(ds::size::LINK);
+                    }
+                    let state = match have {
+                        Have::InUse => t("In use: this PC's Straydog runs it"),
+                        Have::Here => t("Downloaded"),
+                        Have::None => "",
+                    };
+                    chosen.note_with_button(state, self.buttons[0]);
+                    chosen.note(&entry.detail, theme::soft());
+                } else {
+                    chosen.buttons(0, &[self.buttons[0]]);
                 }
-                form.field_with_button(t("Where models are kept"), self.fields[0], self.buttons[1]);
-                form.select(t("Graphics memory limit (GB)"), self.vram_slider);
-                form.select(t("Longest conversation (tokens)"), self.context_slider);
+                chosen.select(t("Graphics memory limit (GB)"), self.vram_slider);
+                chosen.select(t("Longest conversation (tokens)"), self.context_slider);
                 if self.drafter_row_shown() {
-                    form.segments(&self.drafter_row(), &self.drafter_choices());
+                    chosen.segments(&self.drafter_row(), &self.drafter_choices());
                 }
-                form.toggle(t("Speed first (for a PC short of memory)"), self.speed_chip);
+                chosen.toggle(t("Speed first (for a PC short of memory)"), self.speed_chip);
                 if let Some(words) = self.vision_row() {
-                    form.toggle(&words, self.vision_chip);
+                    chosen.toggle(&words, self.vision_chip);
                 }
                 // Set aside, it can go, when asked.
                 if let Some(bytes) = self.vision_set_aside() {
-                    form.button_row(&tf("Its file: {0}", &[&engine::gb_file(bytes)]), self.vision_delete, "");
+                    chosen.button_row(&tf("Its file: {0}", &[&engine::gb_file(bytes)]), self.vision_delete, "");
                 }
                 if let Some(total) = self.download_total() {
-                    form.note(&total, theme::muted());
+                    chosen.note(&total, theme::muted());
                 }
-                form.buttons(0, &[self.buttons[0]]);
                 if let Some(done) = self.progress {
-                    form.shapes.push(Shape::Round { area: rect(0, form.y, form.width, s(ds::size::THUMB)), radius: s(ds::size::THUMB) / 2, fill: Some(theme::raised()), border: None });
-                    form.shapes.push(Shape::Round { area: rect(0, form.y, ((form.width as f64) * done.clamp(0.02, 1.0)) as i32, s(ds::size::THUMB)), radius: s(ds::size::THUMB) / 2, fill: Some(theme::accent()), border: None });
-                    form.y += s(ds::space::L);
+                    chosen.shapes.push(Shape::Round { area: rect(0, chosen.y, chosen.width, s(ds::size::THUMB)), radius: s(ds::size::THUMB) / 2, fill: Some(theme::raised()), border: None });
+                    chosen.shapes.push(Shape::Round { area: rect(0, chosen.y, ((chosen.width as f64) * done.clamp(0.02, 1.0)) as i32, s(ds::size::THUMB)), radius: s(ds::size::THUMB) / 2, fill: Some(theme::accent()), border: None });
+                    chosen.y += s(ds::space::L);
                 }
-                form.note(&log, log_color);
-                form.y += s(ds::space::S);
-                form.buttons(0, &[self.buttons[2], self.buttons[3], self.buttons[4]]);
+                chosen.note(&log, log_color);
+                chosen.y += s(ds::space::S);
+                chosen.buttons(0, &[self.buttons[2], self.buttons[3], self.buttons[4]]);
+                form.adopt(models, 0);
+                form.adopt(chosen, chosen_x);
+                // (the line between the two)
+                form.shapes.push(Shape::Fill { area: rect(list_width + gap / 2, top, s(ds::space::PIXEL).max(1), (form.y - top).max(view - s(ds::space::M))), color: theme::line() });
             }
             Panel::Permissions => {
                 form.select(t("When to ask"), self.mode_select);
@@ -8546,14 +8616,23 @@ impl App {
             self.vram_steps = self.vram_steps.min(self.vram_max_steps);
         }
         InvalidateRect(self.vram_slider, std::ptr::null(), 0);
-        self.catalog = catalog.entries;
+        // (what is on this PC first, the model in use at the top: the models page is where one is switched to, and a list of every bundle buried it)
+        let installed = self.vision_installed().map(|installed| installed.bundle);
+        let root = self.settings.models_folder.clone();
+        let mut ranked: Vec<(Have, CatalogEntry)> = catalog.entries.into_iter().map(|entry| (have_of(&entry, installed.as_ref(), root.as_deref()), entry)).collect();
+        ranked.sort_by_key(|(have, _)| *have);
+        self.catalog_have = ranked.iter().map(|(have, _)| *have).collect();
+        self.catalog = ranked.into_iter().map(|(_, entry)| entry).collect();
         self.machine_line = catalog.machine;
         self.refusal = catalog.refusal;
         self.show_setup_button();
-        self.list_rows = self.catalog.iter().map(|entry| ListRow {
-            title: if entry.origin.is_empty() { entry.name.clone() } else { format!("{}  ·  {}", entry.name, entry.origin) },
-            detail: entry.detail.clone(),
-            active: false,
+        // (a row is the model, and under it its quantization and who quantized it: whose model it is goes beside the list, with the model chosen in it)
+        self.list_rows = self.catalog.iter().zip(&self.catalog_have).map(|(entry, have)| {
+            let (title, detail) = match entry.bundle.as_ref().and_then(|bundle| Some((bundle.model.as_deref()?, bundle.provider.as_deref()?, bundle.quant.as_str()))) {
+                Some((model, provider, quant)) => (model.to_string(), if entry.detail.is_empty() { format!("{quant} · {provider}") } else { format!("{quant} · {provider} · {}", entry.detail) }),
+                None => (entry.name.clone(), entry.detail.clone()),
+            };
+            ListRow { title, detail, active: *have == Have::InUse }
         }).collect();
         self.fill_list();
         let at = opening_row(&self.catalog, self.vision_installed().as_ref().map(|installed| &installed.bundle));
@@ -10094,7 +10173,13 @@ impl App {
             }
         }
         if !matches!(panel, Panel::Providers | Panel::Setup) {
+            // (the models page, shown at once from what was kept, keeps the row chosen in it: filling the list again drops it)
+            let chosen = if panel == Panel::Models { self.list_selection() } else { None };
             self.fill_list();
+            if let Some(at) = chosen {
+                SendMessageW(self.list, LB_SETCURSEL, at, 0);
+                self.list_to_choice = true;
+            }
         }
         if (panel == Panel::Start && !self.start_folders.is_empty()) || (panel == Panel::Permissions && !self.shown_rules.is_empty()) || (panel == Panel::Sessions && !self.list_rows.is_empty()) {
             SendMessageW(self.list, LB_SETCURSEL, 0, 0);
@@ -10529,7 +10614,14 @@ impl App {
     /// The first button of the models panel: to start a setup, or to end the one that is running.
     unsafe fn show_setup_button(&self) {
         let cancelling = self.setup_cancel.load(Ordering::Relaxed);
-        set_text(self.buttons[0], if cancelling && self.setting_up { t("Cancelling...") } else if self.setting_up { t("Cancel download") } else { t("Download / verify") });
+        // (what pressing it does to the model chosen: checks the one in use, switches to one on this PC, fetches another first)
+        let idle = match (self.panel, self.list_selection().and_then(|at| self.catalog_have.get(at))) {
+            (Panel::Models, Some(Have::InUse)) => t("Verify"),
+            (Panel::Models, Some(Have::Here)) => t("Use this"),
+            (Panel::Models, Some(Have::None)) => t("Download and use"),
+            _ => t("Download / verify"),
+        };
+        set_text(self.buttons[0], if cancelling && self.setting_up { t("Cancelling...") } else if self.setting_up { t("Cancel download") } else { idle });
         self.set_button_kinds(&[if self.setting_up { ButtonKind::Secondary } else { ButtonKind::Primary }, ButtonKind::Secondary, ButtonKind::Secondary]);
         EnableWindow(self.buttons[0], i32::from(!(cancelling && self.setting_up) && self.refusal.is_none() && engine::find(&self.settings).is_some()));
     }
@@ -13220,14 +13312,31 @@ impl App {
             left += dot + s(ds::space::S);
         }
         let middle = (area.top + area.bottom) / 2;
+        // (a model on this PC says so at the row's end: the one in use, and those whose files are here)
+        let mut right = area.right - s(ds::space::M);
+        if self.panel == Panel::Models {
+            let chip = match self.catalog_have.get(item.itemID as usize) {
+                Some(Have::InUse) => Some((t("In use"), Some(theme::accent()), None, theme::on_accent())),
+                Some(Have::Here) => Some((t("Downloaded"), Some(theme::surface()), Some(theme::good()), theme::good())),
+                _ => None,
+            };
+            if let Some((words, fill, border, color)) = chip {
+                let across = text_width(self.fonts.small, words) + 2 * s(ds::space::S);
+                let tall = s(ds::size::TEXT_LINE);
+                let pill = rect(right - across, middle - tall / 2, across, tall);
+                rounded(device, pill, tall / 2, fill, border);
+                draw_text(device, words, pill, self.fonts.small, color, DT_CENTER | ONE_LINE);
+                right = pill.left - s(ds::space::S);
+            }
+        }
         // (a model short of graphics memory here: greyed, and there to choose)
         let short = self.panel == Panel::Models && self.catalog.get(item.itemID as usize).is_some_and(|entry| !entry.runs);
         let (title_color, detail_color) = if short { (theme::faint(), theme::faint()) } else { (theme::text(), theme::muted()) };
         if row.detail.is_empty() {
-            draw_text(device, &row.title, RECT { left, right: area.right - s(ds::space::M), ..area }, self.fonts.body, title_color, ONE_LINE);
+            draw_text(device, &row.title, RECT { left, right, ..area }, self.fonts.body, title_color, ONE_LINE);
         } else {
-            draw_text(device, &row.title, RECT { left, right: area.right - s(ds::space::M), top: area.top + s(ds::space::XS), bottom: middle + s(ds::space::PIXEL) }, self.fonts.body, title_color, ONE_LINE);
-            draw_text(device, &row.detail, RECT { left, right: area.right - s(ds::space::M), top: middle, bottom: area.bottom - s(ds::space::XS) }, self.fonts.small, detail_color, ONE_LINE);
+            draw_text(device, &row.title, RECT { left, right, top: area.top + s(ds::space::XS), bottom: middle + s(ds::space::PIXEL) }, self.fonts.body, title_color, ONE_LINE);
+            draw_text(device, &row.detail, RECT { left, right, top: middle, bottom: area.bottom - s(ds::space::XS) }, self.fonts.small, detail_color, ONE_LINE);
         }
     }
 
@@ -15350,6 +15459,7 @@ impl App {
                     }
                     Err(error) => {
                         self.catalog.clear();
+                        self.catalog_have.clear();
                         self.list_rows.clear();
                         self.fill_list();
                         self.refusal = Some(Refusal::DoesNotStart(error));
@@ -17068,6 +17178,28 @@ fn vram_steps_for_bytes(bytes: u64) -> i32 {
 
 /// The row the Models page opens on: the model set up, when the list has it, so that what the page offers for it (its faster-writing data, its
 /// pictures, its context) acts on it from the start; the first row, the one Straydog recommends, when none is set up or the list does not have it.
+/// What of a model of the catalog is on this PC, in the order the models page lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Have {
+    /// The model set up: what this PC's Straydog runs.
+    InUse,
+    /// Its files are where setup puts them.
+    Here,
+    None,
+}
+
+/// What of `entry` is on this PC: the bundle set up, or one whose files are where setup puts it (`DIR/<model>/<provider>-<quant>`, a `.gguf` in it).
+fn have_of(entry: &CatalogEntry, set_up: Option<&engine::Bundle>, root: Option<&Path>) -> Have {
+    let Some(bundle) = entry.bundle.as_ref() else { return Have::None };
+    if set_up.is_some_and(|set_up| entry.is(set_up)) {
+        return Have::InUse;
+    }
+    let (Some(root), Some(model), Some(provider)) = (root, bundle.model.as_deref(), bundle.provider.as_deref()) else { return Have::None };
+    let folder = root.join(model).join(format!("{provider}-{}", bundle.quant));
+    let here = std::fs::read_dir(folder).is_ok_and(|files| files.flatten().any(|file| file.path().extension().is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))));
+    if here { Have::Here } else { Have::None }
+}
+
 fn opening_row(catalog: &[CatalogEntry], set_up: Option<&engine::Bundle>) -> usize {
     set_up.and_then(|bundle| catalog.iter().position(|entry| entry.is(bundle))).unwrap_or(0)
 }
@@ -18102,6 +18234,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 }
                 ID_LIST if code == LBN_SELCHANGE as usize && app.panel == Panel::Models => {
                     let selected = app.list_selection();
+                    app.show_setup_button();
                     app.offer_context(selected);
                     app.update_licence_link();
                     app.update_vision_chip();
@@ -19647,6 +19780,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             session_slow: HashMap::new(),
             rate: None,
             catalog: Vec::new(),
+            catalog_have: Vec::new(),
             machine_line: String::new(),
             refusal: None,
             leaving: Leaving::No,
