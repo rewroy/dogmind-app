@@ -18015,6 +18015,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 draw_text(item.hDC, &get_text(app.composer_cue), item.rcItem, app.fonts.body, theme::faint(), DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
                 return 1;
             }
+            // A list drawn in a bitmap is drawn there only. A row its list box drew on the screen by itself, for the focus or a selection, was erased and
+            // drawn again where it stood, and blinked: the sidebar's top row (the list box's focus after each refill) at each press of a session. A selection
+            // is drawn in the next paint; no row shows the focus.
+            if (item.hwndItem == app.side || item.hwndItem == app.list) && item.itemAction & ODA_DRAWENTIRE == 0 {
+                if item.itemAction & ODA_SELECT != 0 {
+                    InvalidateRect(item.hwndItem, &item.rcItem, 0);
+                }
+                return 1;
+            }
             if item.itemID != u32::MAX {
                 if item.hwndItem == app.side {
                     app.draw_side_row(item);
