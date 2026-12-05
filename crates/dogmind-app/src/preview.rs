@@ -3,7 +3,7 @@
 //!
 //! What it shows was written by a model, perhaps after reading a stranger's page, so it is held like one: it sees the workspace
 //! under a made-up host name and nothing else on this machine, and it cannot reach the network, leave that host, open a window,
-//! download or ask for a permission. "Open in browser" is there for a page that needs more, and that is the person's own step.
+//! download or ask for a permission. The one way out is a well-known CDN's file, which the app fetches for it as `check_page` does. "Open in browser" is there for a page that needs more, and that is the person's own step.
 //! Markdown and source files are written as a page here, with every character of the file escaped.
 
 use std::cell::{Cell, RefCell};
@@ -393,11 +393,62 @@ pub struct Preview {
     /// The page coming has lines a link named: once it has loaded, the view goes to them.
     to_lines: Rc<Cell<bool>>,
     environment: Rc<RefCell<Option<ICoreWebView2Environment>>>,
+    /// The browser of an address the person gave ([`make`] with `browsing`), not of a file of the workspace.
+    pub browsing: bool,
 }
 
 // What has been made so far, for the window to pick up on `done`: a browser starts on its own time.
 thread_local! {
     static MADE: RefCell<Option<Result<Preview, String>>> = const { RefCell::new(None) };
+    /// Requests for a CDN's file that wait for the app to fetch it, by number: answered on this thread, where the browser lives ([`Preview::cdn_arrived`]).
+    static WAITING: RefCell<std::collections::HashMap<u64, (ICoreWebView2WebResourceRequestedEventArgs, ICoreWebView2Deferral)>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// The message the window is sent when a CDN's file the preview asked for has been fetched (or could not be).
+pub const WM_PREVIEW_CDN: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 10;
+
+/// CDN files fetched, by number, for the window's thread to answer with.
+static ARRIVED: std::sync::Mutex<Vec<(u64, String, Result<std::sync::Arc<dogmind_agent::page_check::CdnAnswer>, String>)>> = std::sync::Mutex::new(Vec::new());
+/// CDN files kept by address, and their bytes in all: a page shown again, and every reload (the browser keeps no cache here, to show what was just written),
+/// fetches nothing.
+static KEPT: std::sync::Mutex<(Vec<(String, std::sync::Arc<dogmind_agent::page_check::CdnAnswer>)>, usize)> = std::sync::Mutex::new((Vec::new(), 0));
+const MOST_KEPT: usize = 96 << 20;
+static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn kept(address: &str) -> Option<std::sync::Arc<dogmind_agent::page_check::CdnAnswer>> {
+    KEPT.lock().ok()?.0.iter().find(|(known, _)| known == address).map(|(_, answer)| answer.clone())
+}
+
+fn keep(address: &str, answer: &std::sync::Arc<dogmind_agent::page_check::CdnAnswer>) {
+    let Ok(mut kept) = KEPT.lock() else { return };
+    if answer.body.len() > MOST_KEPT || kept.0.iter().any(|(known, _)| known == address) {
+        return;
+    }
+    // (the oldest go first, to make room)
+    while kept.1 + answer.body.len() > MOST_KEPT && !kept.0.is_empty() {
+        let (_, old) = kept.0.remove(0);
+        kept.1 -= old.body.len();
+    }
+    kept.1 += answer.body.len();
+    kept.0.push((address.to_string(), answer.clone()));
+}
+
+/// A page's request answered with what a CDN gave: its bytes, its status and where it sends to (the browser follows that itself, asking here again), and a
+/// header that lets a page of the made-up host use it, as a module or a font is used across origins.
+unsafe fn answer_with(environment: &ICoreWebView2Environment, args: &ICoreWebView2WebResourceRequestedEventArgs, got: &dogmind_agent::page_check::CdnAnswer) -> windows::core::Result<()> {
+    let mut headers = format!("Access-Control-Allow-Origin: *\r\nContent-Type: {}", got.content_type.as_deref().unwrap_or("application/octet-stream"));
+    if let Some(location) = got.location.as_deref().filter(|location| !location.contains(['\r', '\n'])) {
+        headers.push_str(&format!("\r\nLocation: {location}"));
+    }
+    let stream = windows::Win32::UI::Shell::SHCreateMemStream(Some(&got.body));
+    let reason = if got.status < 300 { "OK" } else if got.status < 400 { "Found" } else { "Error" };
+    let response = environment.CreateWebResourceResponse(stream.as_ref(), got.status as i32, &HSTRING::from(reason), &HSTRING::from(headers))?;
+    args.SetResponse(&response)
+}
+
+unsafe fn refuse(environment: &ICoreWebView2Environment, args: &ICoreWebView2WebResourceRequestedEventArgs, why: &str) -> windows::core::Result<()> {
+    let response = environment.CreateWebResourceResponse(None, 403, &HSTRING::from(why), &HSTRING::new())?;
+    args.SetResponse(&response)
 }
 
 pub fn take_made() -> Option<Result<Preview, String>> {
@@ -418,11 +469,12 @@ fn text_of(mut filled: impl FnMut(&mut PWSTR) -> windows::core::Result<()>) -> S
 }
 
 /// Starts making one in `parent`, with its files under `data`. `done` runs on this thread when it is ready or has failed, and
-/// [`take_made`] then has the result.
-pub fn make(parent: isize, data: &Path, done: impl Fn() + Clone + 'static) -> Result<(), String> {
+/// [`take_made`] then has the result. `browsing`: the browser of an address the person gave, with the network ([`set_up_browsing`]), and not the preview of
+/// the workspace's files, which has none; the two never share a folder, as a browser's arguments are its folder's.
+pub fn make(parent: isize, data: &Path, browsing: bool, done: impl Fn() + Clone + 'static) -> Result<(), String> {
     let options = CoreWebView2EnvironmentOptions::default();
     // SAFETY: the options live until the call below has taken them.
-    unsafe { options.set_additional_browser_arguments(CUT_OFF.to_string()) };
+    unsafe { options.set_additional_browser_arguments(if browsing { "--no-first-run".to_string() } else { CUT_OFF.to_string() }) };
     let folder = HSTRING::from(data.as_os_str());
     let guards_file = data.join("guards.txt");
     let failed = {
@@ -447,7 +499,7 @@ pub fn make(parent: isize, data: &Path, done: impl Fn() + Clone + 'static) -> Re
                 return Ok(());
             };
             // SAFETY: on the thread that made it, as everything here is.
-            match unsafe { set_up(controller, &held) } {
+            match unsafe { set_up(controller, &held, parent, browsing) } {
                 Ok(preview) => {
                     // (a debug build says what it holds against the page, for whoever looks in it from outside)
                     if cfg!(debug_assertions) {
@@ -470,7 +522,85 @@ pub fn make(parent: isize, data: &Path, done: impl Fn() + Clone + 'static) -> Re
     unsafe { CreateCoreWebView2EnvironmentWithOptions(&HSTRING::new(), &folder, &ICoreWebView2EnvironmentOptions::from(options), &handler) }.map_err(|error| error.to_string())
 }
 
-unsafe fn set_up(controller: ICoreWebView2Controller, environment: &ICoreWebView2Environment) -> windows::core::Result<Preview> {
+/// The browser of an address the person gave (`/browse`), as a dashboard or a server they run is seen beside the conversation: the network as any browser has it,
+/// in a profile of its own (a sign-in there stays there), as no model opens it and no page of the workspace is in it. What it still may not do is what reaches
+/// past the panel: download, ask for a permission, open a window (the address goes in this one instead), or hand an address to another program.
+unsafe fn set_up_browsing(controller: ICoreWebView2Controller, webview: ICoreWebView2, environment: &ICoreWebView2Environment, blocked: Rc<Cell<u32>>, keys_off: bool) -> windows::core::Result<Preview> {
+    let mut token = 0i64;
+    let mut guards: Vec<&'static str> = vec!["new_window", "permissions", "downloads"];
+    if keys_off {
+        guards.push("browser_keys_off");
+    }
+    if let Ok(more) = webview.cast::<ICoreWebView2_18>() {
+        let count = blocked.clone();
+        more.add_LaunchingExternalUriScheme(&LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                args.SetCancel(true)?;
+                count.set(count.get() + 1);
+            }
+            Ok(())
+        })), &mut token)?;
+        guards.push("external_scheme");
+    }
+    // (a link that would open a window goes where the person is looking, as one tab: http and https alone)
+    webview.add_NewWindowRequested(&NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
+        if let Some(args) = args {
+            args.SetHandled(true)?;
+            let address = text_of(|text| args.Uri(text));
+            if let (Some(webview), true) = (sender, browsable(&address).is_some()) {
+                webview.Navigate(&HSTRING::from(address))?;
+            }
+        }
+        Ok(())
+    })), &mut token)?;
+    webview.add_PermissionRequested(&PermissionRequestedEventHandler::create(Box::new(|_, args| {
+        if let Some(args) = args {
+            args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+        }
+        Ok(())
+    })), &mut token)?;
+    if let Ok(downloads) = webview.cast::<ICoreWebView2_4>() {
+        downloads.add_DownloadStarting(&DownloadStartingEventHandler::create(Box::new(|_, args| {
+            if let Some(args) = args {
+                args.SetCancel(true)?;
+            }
+            Ok(())
+        })), &mut token)?;
+    }
+    webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(NO_PRINT), &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))))?;
+    guards.push("print_off");
+    let environment = Rc::new(RefCell::new(Some(environment.clone())));
+    Ok(Preview { controller, webview, blocked, guards, root: RefCell::new(None), shown: RefCell::new(None), requested: Rc::new(RefCell::new(Requested::default())), cleared: Cell::new(false), to_lines: Rc::new(Cell::new(false)), environment, browsing: true })
+}
+
+/// An address the person may browse to, as the browser is given it: http or https with a host, and `localhost:5173` or `192.168.1.20:8080/x` with http put in
+/// front. None for anything else (a file, a script, another program's scheme).
+pub fn browsable(given: &str) -> Option<String> {
+    let given = given.trim();
+    if given.is_empty() || given.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let lower = given.to_ascii_lowercase();
+    let address = if lower.starts_with("http://") || lower.starts_with("https://") {
+        given.to_string()
+    } else if !lower.contains("://") {
+        format!("http://{given}")
+    } else {
+        return None;
+    };
+    let rest = &address[address.find("://")? + 3..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // (a host, a name or numbers, and a port of digits: what has another program's scheme in front, `ms-settings:privacy` or `javascript:x`, is none)
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !authority.starts_with('[') || host.ends_with(']') => (host, Some(port)),
+        _ => (authority, None),
+    };
+    let host_ok = !host.is_empty() && (host.starts_with('[') && host.ends_with(']') || host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')));
+    let port_ok = port.is_none_or(|port| !port.is_empty() && port.len() <= 5 && port.chars().all(|c| c.is_ascii_digit()));
+    (host_ok && port_ok).then_some(address)
+}
+
+unsafe fn set_up(controller: ICoreWebView2Controller, environment: &ICoreWebView2Environment, parent: isize, browsing: bool) -> windows::core::Result<Preview> {
     let webview = controller.CoreWebView2()?;
     let settings = webview.Settings()?;
     settings.SetAreHostObjectsAllowed(false)?;
@@ -490,6 +620,9 @@ unsafe fn set_up(controller: ICoreWebView2Controller, environment: &ICoreWebView
     }
     let blocked = Rc::new(Cell::new(0u32));
     let mut token = 0i64;
+    if browsing {
+        return set_up_browsing(controller, webview, environment, blocked, keys_off);
+    }
     // What is held against the page, by name, for the log line of a debug build and for the tests.
     let mut guards: Vec<&'static str> = vec!["navigation", "new_window", "resources", "permissions", "downloads"];
 
@@ -560,10 +693,32 @@ unsafe fn set_up(controller: ICoreWebView2Controller, environment: &ICoreWebView
                 }
                 return Ok(());
             }
+            // A well-known CDN's file, as a check fetches it: the app fetches it, as the browser has no network of its own, and the request waits for it. A page that loads
+            // its library from one sat bare here. (GET only, and the CDNs alone: anything else is turned away as before.)
+            let get = text_of(|text| request.Method(text)).eq_ignore_ascii_case("GET");
+            if get && dogmind_agent::page_check::cdn_allowed(&address) {
+                if let Some(got) = kept(&address) {
+                    if let Some(responses) = responses.borrow().as_ref() {
+                        answer_with(responses, &args, &got)?;
+                    }
+                    return Ok(());
+                }
+                let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let deferral = args.GetDeferral()?;
+                WAITING.with(|waiting| waiting.borrow_mut().insert(number, (args.clone(), deferral)));
+                std::thread::spawn(move || {
+                    let got = dogmind_agent::page_check::cdn_answer(&address, &std::sync::atomic::AtomicBool::new(false)).map(std::sync::Arc::new);
+                    if let Ok(mut arrived) = ARRIVED.lock() {
+                        arrived.push((number, address, got));
+                    }
+                    // SAFETY: a message to the app's window, which outlives this; one that has gone loses it.
+                    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(HWND(parent as _)), WM_PREVIEW_CDN, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0)) };
+                });
+                return Ok(());
+            }
             if !stays_inside(&address) {
                 if let Some(responses) = responses.borrow().as_ref() {
-                    let response = responses.CreateWebResourceResponse(None, 403, &HSTRING::from("Blocked by Dogmind's preview"), &HSTRING::new())?;
-                    args.SetResponse(&response)?;
+                    refuse(responses, &args, "Blocked by Dogmind's preview")?;
                 }
                 count.set(count.get() + 1);
             }
@@ -617,7 +772,7 @@ unsafe fn set_up(controller: ICoreWebView2Controller, environment: &ICoreWebView
         }
         Ok(())
     })), &mut token)?;
-    Ok(Preview { controller, webview, blocked, guards, root: RefCell::new(None), shown: RefCell::new(None), requested, cleared: Cell::new(false), to_lines, environment })
+    Ok(Preview { controller, webview, blocked, guards, root: RefCell::new(None), shown: RefCell::new(None), requested, cleared: Cell::new(false), to_lines, environment, browsing: false })
 }
 
 impl Preview {
@@ -648,6 +803,35 @@ impl Preview {
                 self.background(crate::paint::rgb(255, 255, 255));
                 self.webview.Navigate(&HSTRING::from(address)).map_err(|error| error.to_string())
             }
+        }
+    }
+
+    /// The address the person gave, in the browser of addresses ([`browsable`] has made it one).
+    pub unsafe fn navigate(&self, address: &str) -> Result<(), String> {
+        self.background(crate::paint::rgb(255, 255, 255));
+        self.webview.Navigate(&HSTRING::from(address)).map_err(|error| error.to_string())
+    }
+
+    /// The CDN files fetched since the last time, each given to the request that waited for it ([`WM_PREVIEW_CDN`]); one that could not be fetched is turned away,
+    /// and counted as such.
+    pub unsafe fn cdn_arrived(&self) {
+        let arrived = ARRIVED.lock().map(|mut arrived| std::mem::take(&mut *arrived)).unwrap_or_default();
+        let environment = self.environment.borrow();
+        for (number, address, got) in arrived {
+            let Some((args, deferral)) = WAITING.with(|waiting| waiting.borrow_mut().remove(&number)) else { continue };
+            if let Some(environment) = environment.as_ref() {
+                let _ = match &got {
+                    Ok(got) => {
+                        keep(&address, got);
+                        answer_with(environment, &args, got)
+                    }
+                    Err(_) => {
+                        self.blocked.set(self.blocked.get() + 1);
+                        refuse(environment, &args, "Dogmind could not fetch it from the CDN")
+                    }
+                };
+            }
+            let _ = deferral.Complete();
         }
     }
 
@@ -714,6 +898,13 @@ impl Preview {
 
 impl Drop for Preview {
     fn drop(&mut self) {
+        // (requests still waiting for a CDN's file go with the browser: what they hold would keep its processes alive)
+        WAITING.with(|waiting| {
+            for (_, (_, deferral)) in waiting.borrow_mut().drain() {
+                // SAFETY: on the thread that made it.
+                let _ = unsafe { deferral.Complete() };
+            }
+        });
         *self.environment.borrow_mut() = None;
         // SAFETY: on the thread that made it. Its processes end with this.
         let _ = unsafe { self.controller.Close() };
@@ -723,6 +914,34 @@ impl Drop for Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the person may browse to: http and https with a host, a bare host and port taken as http; nothing that would run a script, read a file or hand
+    /// the address to another program.
+    #[test]
+    fn only_web_addresses_are_browsed_to() {
+        assert_eq!(browsable("http://localhost:5173/").as_deref(), Some("http://localhost:5173/"));
+        assert_eq!(browsable(" https://example.com/dash?x=1 ").as_deref(), Some("https://example.com/dash?x=1"));
+        assert_eq!(browsable("192.168.1.20:8080/dashboard").as_deref(), Some("http://192.168.1.20:8080/dashboard"));
+        assert_eq!(browsable("localhost:3000").as_deref(), Some("http://localhost:3000"));
+        for refused in ["", "javascript:alert(1)", "file:///C:/x.html", "data:text/html,hi", "about:blank", "ms-settings:privacy", "mailto:a@b.example", "ftp://server/x", "http://", "http://user@host/", "http://a b/", "localhost:", "host:80a"] {
+            assert_eq!(browsable(refused), None, "{refused}");
+        }
+    }
+
+    /// CDN files are kept by address up to a bound, the oldest going first to make room; one bigger than the bound is not kept at all.
+    #[test]
+    fn cdn_files_are_kept_within_their_bound() {
+        let answer = |size: usize| std::sync::Arc::new(dogmind_agent::page_check::CdnAnswer { status: 200, location: None, content_type: None, body: vec![0; size] });
+        let (a, b, c) = ("https://unpkg.com/test-a.js", "https://unpkg.com/test-b.js", "https://unpkg.com/test-c.js");
+        keep(a, &answer(MOST_KEPT / 2));
+        keep(b, &answer(MOST_KEPT / 2));
+        assert!(kept(a).is_some() && kept(b).is_some());
+        keep(c, &answer(MOST_KEPT / 4));
+        assert!(kept(a).is_none() && kept(b).is_some() && kept(c).is_some(), "the oldest went");
+        keep("https://unpkg.com/test-huge.js", &answer(MOST_KEPT + 1));
+        assert!(kept("https://unpkg.com/test-huge.js").is_none() && kept(b).is_some());
+        assert!(KEPT.lock().unwrap().1 <= MOST_KEPT);
+    }
 
     #[test]
     fn a_written_page_shows_what_hides_in_a_file_and_shows_the_rest_as_it_is() {

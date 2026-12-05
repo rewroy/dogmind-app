@@ -298,6 +298,45 @@ pub fn call_added_tool_schema() -> Value {
     }, "required": ["name"]}}})
 }
 
+/// What is wrong with an argument's type, by the schema of the tool among `offered` (the tools as the model was given them): a value of a parameter
+/// the schema calls a boolean, an integer or a number that is something else. Such a value read as no value at all, and the tool did what it does
+/// without it: a command meant for the background ("background": "True") held the turn until its time ran out. The call is the model's to make
+/// again, as one that does not fit its schema. None where all is well, for a tool or parameter not in the list, and
+/// for a null (read as left out). Strings, lists and objects are not looked at here: tools read some of them written otherwise on purpose (a list
+/// of edits written as a string of JSON).
+pub fn argument_type_error(offered: &[&Value], tool: &str, arguments: &Value) -> Option<String> {
+    let schema = offered.iter().find(|schema| schema["function"]["name"].as_str() == Some(tool))?;
+    let properties = schema["function"]["parameters"]["properties"].as_object()?;
+    for (key, value) in arguments.as_object()? {
+        let Some(kinds) = properties.get(key).map(|property| match &property["type"] {
+            Value::String(kind) => vec![kind.as_str()],
+            Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        }) else { continue };
+        let scalar = |kind: &&str| matches!(*kind, "boolean" | "integer" | "number" | "null");
+        if value.is_null() || kinds.is_empty() || !kinds.iter().all(scalar) {
+            continue;
+        }
+        let fits = kinds.iter().any(|kind| match *kind {
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            _ => value.is_number(),
+        });
+        if fits {
+            continue;
+        }
+        let wanted = if kinds.contains(&"boolean") { "true or false" } else if kinds.contains(&"integer") { "a whole number" } else { "a number" };
+        let mut given = value.to_string();
+        if given.chars().count() > 60 {
+            given = given.chars().take(60).collect::<String>() + "…";
+        }
+        return Some(format!(
+            "{tool}'s {key} takes {wanted} as JSON writes it, with no quotes, and the call gave {given}. Nothing was run: call {tool} again with {key} as {wanted}."
+        ));
+    }
+    None
+}
+
 /// The call a call is: one of `call_added_tool` is the call of the tool it names, with that tool's arguments (and its gate, trust and record);
 /// any other is itself. Only a server's tool, or describe_tools, is called so.
 pub fn added_call(name: &str, arguments: Value) -> Result<(String, Value), String> {
@@ -4683,6 +4722,25 @@ mod power_tests {
         let schemas = schemas_for(false, false, false, Vec::new(), false);
         let command = schemas.as_array().unwrap().iter().find(|tool| tool["function"]["name"] == "execute_command").unwrap();
         assert!(command["function"]["parameters"]["properties"].get("background").is_some());
+    }
+
+    /// A boolean or number of a schema written as something else is an error back to the model, not a value read as none: "background": "True"
+    /// ran the command in the foreground until its time ran out. A null, a parameter or tool the list does not have, and a string's value are let be.
+    #[test]
+    fn an_argument_of_another_type_than_its_schema_is_an_error_for_the_model() {
+        let schemas = schemas();
+        let offered: Vec<&Value> = schemas.as_array().unwrap().iter().collect();
+        let error = |arguments: Value| argument_type_error(&offered, "execute_command", &arguments);
+        let said = error(json!({"command": "python -m http.server", "background": "True"})).expect("a string for a boolean");
+        assert!(said.contains("background takes true or false") && said.contains("\"True\"") && said.contains("Nothing was run"), "{said}");
+        let said = error(json!({"command": "cargo build", "timeout_seconds": "60"})).expect("a string for an integer");
+        assert!(said.contains("timeout_seconds takes a whole number"), "{said}");
+        assert!(error(json!({"command": "cargo build", "timeout_seconds": 1.5})).is_some());
+        for fine in [json!({"command": "x", "background": true, "timeout_seconds": 60}), json!({"command": "x", "background": null}), json!({"command": 5}),
+                     json!({"command": "x", "unknown": "True"})] {
+            assert_eq!(error(fine.clone()), None, "{fine}");
+        }
+        assert_eq!(argument_type_error(&offered, "no_such_tool", &json!({"background": "True"})), None);
     }
 
     /// A background job's output is reported once in a report of all of them, and after that in a line; asked by its id, again in full.

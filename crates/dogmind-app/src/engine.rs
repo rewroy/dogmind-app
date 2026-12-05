@@ -139,6 +139,8 @@ pub struct CatalogEntry {
     pub dflash_bytes: Option<u64>,
     /// DFlash2 is this bundle's drafter here: this Straydog fetches it, and it is made for the bundle's model (`offer_dflash2`).
     pub dflash: bool,
+    /// The model's own file holds its MTP layer (Qwen4's): MTP drafts with no download, the settings' `model_draft` naming the model's own folder.
+    pub mtp_in_model: bool,
     /// Straydog says it runs on this PC as it is now. One that does not is short of graphics memory: shown greyed, and set up only when chosen.
     pub runs: bool,
 }
@@ -156,13 +158,14 @@ impl CatalogEntry {
 
     /// The drafter this app recommends for the bundle: DFlash2 where this Straydog fetches it, or else MTP's where the list names it; none for a model that has neither.
     pub fn drafter(&self) -> Option<DrafterKind> {
-        if self.dflash { Some(DrafterKind::Dflash2) } else { self.drafter_bytes.map(|_| DrafterKind::Mtp) }
+        if self.dflash { Some(DrafterKind::Dflash2) } else if self.mtp_in_model { Some(DrafterKind::Mtp) } else { self.drafter_bytes.map(|_| DrafterKind::Mtp) }
     }
 
     /// What a drafter takes to download: DFlash2's as the list says it, or the size of the tensors it is made from; MTP's as the list says it.
     pub fn drafter_download(&self, kind: DrafterKind) -> Option<u64> {
         match kind {
             DrafterKind::Dflash2 => Some(self.dflash_bytes.unwrap_or(crate::drafter::DFLASH2_DOWNLOAD_BYTES)),
+            DrafterKind::Mtp if self.mtp_in_model => Some(0),
             DrafterKind::Mtp => self.drafter_bytes,
         }
     }
@@ -237,7 +240,7 @@ pub struct Catalog {
 /// quantization names of 0.1.3 and before, which `legacy_labels` reads. What it does not say or does not read is not offered, and Straydog's own choice
 /// always is. It says no creator and no licence of a bundle.
 pub fn parse_catalog(help: &str) -> Vec<CatalogEntry> {
-    let mut entries = vec![CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, bundle: None, name: t("The best for this PC").into(), origin: String::new(), detail: t("Straydog looks at this machine and chooses").into(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true }];
+    let mut entries = vec![CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, mtp_in_model: false, bundle: None, name: t("The best for this PC").into(), origin: String::new(), detail: t("Straydog looks at this machine and chooses").into(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true }];
     for line in help.lines().filter(|line| line.contains(" GB)")) {
         let line = line.split(". ").next().unwrap_or(line);
         for part in line.split(';') {
@@ -253,7 +256,7 @@ pub fn parse_catalog(help: &str) -> Vec<CatalogEntry> {
                 // (the model the help names is the table's, under the name it had then: `DeepSeek-V4.1-Flash` is `DeepSeek-V4.1-Flash-1017`'s start)
                 let Some((labelled, provider, quant)) = legacy_labels(quant).filter(|(labelled, ..)| labelled.starts_with(model)) else { continue };
                 let bundle = Bundle::new(labelled, provider, quant);
-                entries.push(CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, name: bundle.name(), bundle: Some(bundle), origin: origin("", provider), detail: size.to_string(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true });
+                entries.push(CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, mtp_in_model: false, name: bundle.name(), bundle: Some(bundle), origin: origin("", provider), detail: size.to_string(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true });
             }
         }
     }
@@ -470,6 +473,7 @@ pub fn parse_list(json: &str, driver_here: bool) -> Option<Catalog> {
             drafter_bytes: extra("mtp"),
             dflash_bytes: extra("dflash2").or_else(|| extra("dflash")),
             dflash: false,
+            mtp_in_model: bundle.get("mtp_in_model").and_then(Value::as_bool).unwrap_or(false),
             name: named.name(),
             licence: licence_in(bundle),
             origin: origin(&word(bundle, "creator"), &provider),

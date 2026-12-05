@@ -497,7 +497,7 @@ const HELPER_CHOICES: usize = 64;
 const M_MODEL_CHOICE: usize = 9500; // and on
 
 /// What `/` offers, in this order.
-const COMMANDS: [(&str, &str); 47] = [
+const COMMANDS: [(&str, &str); 48] = [
     ("/setup", "Go through the first setup again"),
     ("/report", "Write what can be sent about a problem"),
     ("/help", "How to use this app"),
@@ -532,7 +532,8 @@ const COMMANDS: [(&str, &str); 47] = [
     ("/think", "Show or hide the thinking"),
     ("/tools", "Open another program's folder on PATH to sandboxed commands, with one Windows prompt"),
     ("/instructions", "How the agent should talk and work, for every new session"),
-    ("/dashboard", "Open Straydog's dashboard in the browser"),
+    ("/dashboard", "Open Straydog's dashboard beside the conversation"),
+    ("/browse", "Open a web address beside the conversation, as a dashboard or a server you run"),
     ("/panel", "Show or hide the panel on the right"),
     ("/preview", "Show a web page or picture of the folder beside the conversation"),
     ("/files", "Show the files of the folder in the panel on the right"),
@@ -720,17 +721,29 @@ fn is_deepseek(model: &str) -> bool {
     model.to_ascii_lowercase().contains("deepseek")
 }
 
-/// The efforts as a model's own words name them: for DeepSeek the highest is Max, for the rest Extra high.
+/// Whether a model is one of Qwen4's, told by its name: its template's levels are off, low, high and xhigh, and Straydog takes medium as its high.
+fn is_qwen4(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("qwen4")
+}
+
+/// The efforts as a model's own words name them: for DeepSeek the highest is Max, for the rest Extra high; for Qwen4, which has no medium, a medium
+/// set before is the High it thinks at.
 fn efforts_for(model: &str) -> [(Option<&'static str>, &'static str); 6] {
     let mut efforts = EFFORTS;
-    if is_deepseek(model) {
-        for (known, name) in efforts.iter_mut() {
-            if *known == Some("xhigh") {
-                *name = DEEPSEEK_HIGHEST;
-            }
+    for (known, name) in efforts.iter_mut() {
+        if *known == Some("xhigh") && is_deepseek(model) {
+            *name = DEEPSEEK_HIGHEST;
+        }
+        if *known == Some("medium") && is_qwen4(model) {
+            *name = "High";
         }
     }
     efforts
+}
+
+/// Whether the effort menu offers `known` for `model`: all of them, but Qwen4's medium, which would be its High a second time.
+fn effort_offered(model: &str, known: Option<&str>) -> bool {
+    !(is_qwen4(model) && known == Some("medium"))
 }
 
 /// The model the efforts are named for: the active provider's setting, or, where that is empty, the one the connection settled on.
@@ -1477,7 +1490,7 @@ fn is_builtin_command(word: &str) -> bool {
 /// A built-in typed with text its handler cannot use. Skills accept their whole line.
 fn command_with_unused_text(line: &str) -> Option<&str> {
     let (name, _) = line.trim().split_once(char::is_whitespace)?;
-    if matches!(name, "/find" | "/search" | "/rename" | "/goal" | "/attach" | "/model" | "/effort" | "/mode" | "/preview" | "/mcp") {
+    if matches!(name, "/find" | "/search" | "/rename" | "/goal" | "/attach" | "/model" | "/effort" | "/mode" | "/preview" | "/browse" | "/mcp") {
         return None;
     }
     is_builtin_command(name).then_some(name)
@@ -2450,6 +2463,8 @@ struct App {
     /// The file shown beside the conversation, and when it was last written. The browser exists only while one is shown.
     preview: Option<Preview>,
     preview_file: Option<PathBuf>,
+    /// The address the person gave to browse to (`/browse`), shown in its place in a browser of its own: a dashboard, a server they run.
+    preview_url: Option<String>,
     /// The lines of it a link named, to be shown at: for a browser that is still starting too.
     preview_lines: Option<(usize, usize)>,
     preview_written: Option<std::time::SystemTime>,
@@ -6667,6 +6682,14 @@ impl App {
                     None => self.say(t("Nothing to show yet. Name a file: /preview page.html")),
                 }
             }
+            // (typed by the person alone: a model has no way to it)
+            "browse" => {
+                if argument.is_empty() {
+                    self.say(t("/browse opens an http or https address, as http://localhost:5173 or 192.168.1.20:8080."));
+                } else {
+                    self.open_browse(argument);
+                }
+            }
             "theme" => self.next_theme(),
             "instructions" => self.set_panel(Panel::Instructions),
             "skills" => self.set_panel(Panel::Skills),
@@ -6696,7 +6719,7 @@ impl App {
                 }
             }
             "dashboard" => match self.dashboard_url() {
-                Some(url) => open_in_browser(&url),
+                Some(url) => self.open_browse(&url),
                 None => self.say(t("Straydog is not what this session is connected to, so it has no dashboard to open.")),
             },
             "think" => {
@@ -6807,7 +6830,7 @@ impl App {
         let bare = self.onboarding;
         // (a small window gives what it can to the conversation)
         let looking_at_changes = self.panel == Panel::Diff;
-        let squeezed = looking_at_changes || (chat && !bare && (self.preview_file.is_some() || self.steps.is_some()) && width - s(ds::size::SIDEBAR_SMALL) < s(760));
+        let squeezed = looking_at_changes || (chat && !bare && (self.previewing() || self.steps.is_some()) && width - s(ds::size::SIDEBAR_SMALL) < s(760));
         let sidebar = if bare || (squeezed && !looking_at_changes) { 0 } else if width < s(960) { s(ds::size::SIDEBAR_SMALL) } else { s(ds::size::SIDEBAR) };
         // (the trajectory's table has the whole window: there is no sidebar to fill)
         self.sidebar_width = if looking_at_changes && self.trajectory.is_some() { 0 } else { sidebar };
@@ -6838,9 +6861,9 @@ impl App {
         // (always there while it is on and there is room: it is also where the engine's dashboard is reached from)
         let right = if !chat || bare {
             0
-        } else if (self.preview_file.is_some() || self.steps.is_some()) && room >= s(760) {
+        } else if (self.previewing() || self.steps.is_some()) && room >= s(760) {
             (room / 2).max(s(380))
-        } else if self.preview_file.is_none() && (self.settings.right_panel || self.steps.is_some()) && room - s(ds::size::RIGHT_PANEL) >= s(RIGHT_NEEDS) {
+        } else if !self.previewing() && (self.settings.right_panel || self.steps.is_some()) && room - s(ds::size::RIGHT_PANEL) >= s(RIGHT_NEEDS) {
             s(ds::size::RIGHT_PANEL)
         } else {
             0
@@ -6861,7 +6884,7 @@ impl App {
         if !self.timeline_shown() {
             self.timeline_hidden();
         }
-        if self.preview_file.is_none() || right == 0 {
+        if !self.previewing() || right == 0 {
             if let Some(shown) = &self.preview {
                 shown.hide();
             }
@@ -6878,7 +6901,7 @@ impl App {
             self.layout_right(&mut shapes, width - right + s(ds::size::RIGHT_GAP), right - 2 * s(ds::size::RIGHT_GAP), height);
         }
         // (no switch for what could not show)
-        let toggles = chat && !bare && (self.preview_file.is_some() || self.steps.is_some() || room - s(ds::size::RIGHT_PANEL) >= s(RIGHT_NEEDS));
+        let toggles = chat && !bare && (self.previewing() || self.steps.is_some() || room - s(ds::size::RIGHT_PANEL) >= s(RIGHT_NEEDS));
         show(self.right_toggle, toggles);
         // (the terminal's is there in every session, a new one too: it is the way to a shell)
         show(self.terminal_toggle, chat && !bare);
@@ -7614,7 +7637,7 @@ impl App {
         // What is still to be drawn, first: what has just closed is not to show behind this. The composed picture (PW_RENDERFULLCONTENT) is for a preview's browser alone, which
         // draws nowhere else: it goes through the GPU, and with the engine on it has to wait its turn.
         RedrawWindow(self.window, std::ptr::null(), std::ptr::null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
-        PrintWindow(self.window, device, 1 | if self.preview_file.is_some() { 2 } else { 0 }); // PW_CLIENTONLY, PW_RENDERFULLCONTENT
+        PrintWindow(self.window, device, 1 | if self.previewing() { 2 } else { 0 }); // PW_CLIENTONLY, PW_RENDERFULLCONTENT
         dim(device, client);
         SelectObject(device, previous);
         DeleteDC(device);
@@ -8464,7 +8487,10 @@ impl App {
             at -= button + s(ds::space::HAIR);
             SetWindowPos(window, std::ptr::null_mut(), at, (bar - button) / 2, button, button, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
-        let name = self.preview_file.as_deref().and_then(Path::file_name).map_or(String::new(), |name| name.to_string_lossy().into_owned());
+        let name = match &self.preview_url {
+            Some(address) => address.split_once("://").map_or(address.as_str(), |(_, rest)| rest).to_string(),
+            None => self.preview_file.as_deref().and_then(Path::file_name).map_or(String::new(), |name| name.to_string_lossy().into_owned()),
+        };
         let name = if self.preview.is_some() { name } else { tf("{0}: starting...", &[&name]) };
         shapes.push(Shape::Text { area: rect(x, 0, at - x - s(ds::space::S), bar), text: name, font: FontKind::Strong, color: theme::text(), flags: ONE_LINE });
         let note = if self.preview_blocked > 0 || self.preview_gone { s(26) } else { 0 };
@@ -8485,6 +8511,56 @@ impl App {
     /// Shows a file of the workspace beside the conversation. The first takes a moment: the browser is made now, not before.
     unsafe fn open_preview(&mut self, wanted: &str) {
         self.open_preview_at(wanted, None);
+    }
+
+    /// Whether the panel on the right shows a file of the workspace or an address the person gave, in place of its own views.
+    fn previewing(&self) -> bool {
+        self.preview_file.is_some() || self.preview_url.is_some()
+    }
+
+    /// The browser of an address the person gave (`/browse`), beside the conversation, as a dashboard or a server they run is seen: with the network,
+    /// in a profile of its own, and never opened by a model ([`preview::make`]).
+    unsafe fn open_browse(&mut self, given: &str) {
+        let Some(address) = preview::browsable(given) else {
+            self.say(t("/browse opens an http or https address, as http://localhost:5173 or 192.168.1.20:8080."));
+            return;
+        };
+        // (the preview of the workspace's files has no network, and the two never share a browser)
+        if self.preview.as_ref().is_some_and(|shown| !shown.browsing) {
+            self.preview = None;
+        }
+        self.preview_file = None;
+        self.preview_root = None;
+        self.preview_written = None;
+        self.preview_loaded = 0;
+        self.preview_gone = false;
+        self.preview_blocked = 0;
+        self.steps = None;
+        self.preview_url = Some(address.clone());
+        if let Some(shown) = &self.preview {
+            if let Err(error) = shown.navigate(&address) {
+                self.close_preview();
+                self.say(&tf("The page did not open: {0}", &[&error]));
+                return;
+            }
+        } else if !self.preview_making {
+            let window = self.window as isize;
+            match preview::make(window, &self.folder.join("browser"), true, move || {
+                PostMessageW(window as HWND, WM_PREVIEW_MADE, 0, 0);
+            }) {
+                Ok(()) => self.preview_making = true,
+                Err(error) => {
+                    self.close_preview();
+                    self.say(&tf("The preview needs the WebView2 runtime of Windows, which did not start: {0}", &[&error]));
+                    return;
+                }
+            }
+        }
+        self.layout();
+        if self.right_width == 0 && self.panel == Panel::Chat {
+            self.say(t("The window is too narrow for the preview: make it wider."));
+        }
+        InvalidateRect(self.window, std::ptr::null(), 0);
     }
 
     /// The preview of a file, at these lines of it when they are given (a source file's: lit, and in view).
@@ -8512,6 +8588,11 @@ impl App {
         self.preview_file = Some(file.clone());
         self.preview_root = Some(root.clone());
         self.preview_blocked = 0;
+        self.preview_url = None;
+        // (the browser of addresses has the network, and a page of the workspace is never in it)
+        if self.preview.as_ref().is_some_and(|shown| shown.browsing) {
+            self.preview = None;
+        }
         if let Some(shown) = &self.preview {
             if let Err(error) = shown.open(&root, &file, lines) {
                 self.close_preview();
@@ -8520,7 +8601,7 @@ impl App {
             }
         } else if !self.preview_making {
             let window = self.window as isize;
-            match preview::make(window, &self.folder.join("preview"), move || {
+            match preview::make(window, &self.folder.join("preview"), false, move || {
                 PostMessageW(window as HWND, WM_PREVIEW_MADE, 0, 0);
             }) {
                 Ok(()) => self.preview_making = true,
@@ -8544,6 +8625,29 @@ impl App {
         self.preview_making = false;
         match preview::take_made() {
             Some(Ok(made)) => {
+                // (made for the other of the two while what was wanted changed: it goes, and the one wanted now is made)
+                if made.browsing != self.preview_url.is_some() {
+                    drop(made);
+                    if let Some(address) = self.preview_url.clone() {
+                        self.open_browse(&address);
+                    } else if let Some(file) = self.preview_file.clone() {
+                        let lines = self.preview_lines;
+                        self.open_preview_at(&file.display().to_string(), lines);
+                    }
+                    return;
+                }
+                if let Some(address) = self.preview_url.clone() {
+                    let opened = made.navigate(&address);
+                    self.preview = Some(made);
+                    if let Err(error) = opened {
+                        self.close_preview();
+                        self.say(&tf("The page did not open: {0}", &[&error]));
+                        return;
+                    }
+                    self.layout();
+                    repaint_all(self.window);
+                    return;
+                }
                 // Closed while it started: it goes, with its memory.
                 let Some(file) = self.preview_file.clone() else { return };
                 let root = self.preview_root.clone().unwrap_or_else(|| self.workspace.clone());
@@ -8570,6 +8674,7 @@ impl App {
     unsafe fn close_preview(&mut self) {
         self.preview = None;
         self.preview_file = None;
+        self.preview_url = None;
         self.preview_written = None;
         self.preview_loaded = 0;
         self.preview_gone = false;
@@ -8782,7 +8887,7 @@ impl App {
     }
 
     unsafe fn layout_right(&mut self, shapes: &mut Vec<Shape>, x: i32, width: i32, height: i32) {
-        if self.preview_file.is_some() {
+        if self.previewing() {
             self.layout_preview(shapes, x, width, height);
             return;
         }
@@ -11825,10 +11930,12 @@ impl App {
         self.drafter_entry().and_then(|entry| entry.drafter_download(drafter::DrafterKind::Dflash2)).unwrap_or(drafter::DFLASH2_DOWNLOAD_BYTES)
     }
 
-    /// What the row is called: with the size of the drafter chosen, DFlash2's as the list says it and MTP's 5 GB, as it always said.
+    /// What the row is called: with the size of the drafter chosen, DFlash2's as the list says it and MTP's 5 GB, as it always said; MTP's of a model whose own file holds it
+    /// (Qwen4's) is built in.
     fn drafter_row(&self) -> String {
         match self.drafter_selected() {
             Some(drafter::DrafterKind::Dflash2) => tf("Faster-writing data ({0})", &[&engine::gb_file(self.dflash2_bytes())]),
+            Some(drafter::DrafterKind::Mtp) if self.drafter_entry().is_some_and(|entry| entry.mtp_in_model) => t("Faster-writing data (built in)").to_string(),
             Some(drafter::DrafterKind::Mtp) => t("Faster-writing data (5 GB)").to_string(),
             None => t("Faster-writing data").to_string(),
         }
@@ -11854,7 +11961,7 @@ impl App {
     /// and kept, with no download), goes into the settings on the one line there is for it, and the engine starts again with it once no work is under way; none takes it out of the
     /// settings, and its file stays. For a model to come it is only the choice.
     unsafe fn drafter_chosen(&mut self, pick: drafter::Pick) {
-        let Some((installed, recommended)) = self.installed_entry().and_then(|(installed, entry)| Some((installed, entry.drafter()?))) else {
+        let Some((installed, recommended, in_model)) = self.installed_entry().and_then(|(installed, entry)| Some((installed, entry.drafter()?, entry.mtp_in_model))) else {
             self.drafter_pick = pick;
             self.update_drafter_segments();
             self.layout();
@@ -11876,6 +11983,18 @@ impl App {
             self.start_drafter_off(&installed);
             return;
         };
+        // (an MTP layer in the model's own file: nothing to fetch, the settings name the model's folder and the engine starts again with it)
+        if in_model {
+            match drafter::turn_on(&engine::config_path(&self.folder), &installed.model, kind) {
+                Ok(_) => {
+                    self.update_drafter_segments();
+                    self.layout();
+                    self.restart_for_drafter();
+                }
+                Err(error) => if self.panel == Panel::Chat { self.say(&error) } else { self.problem_in_panel(&error) },
+            }
+            return;
+        }
         let config = std::fs::read_to_string(engine::config_path(&self.folder)).unwrap_or_default();
         self.start_drafter_setup(drafter::folder_for(&config, &installed, kind), kind);
     }
@@ -12264,7 +12383,7 @@ impl App {
     }
 
     unsafe fn toggle_right_panel(&mut self) {
-        if self.preview_file.is_some() {
+        if self.previewing() {
             self.close_preview();
             return;
         }
@@ -15649,7 +15768,10 @@ impl App {
             }
             (Panel::Models, 3) => self.on_menu(M_LOG),
             (Panel::Models, 4) => match self.dashboard_url() {
-                Some(url) => open_in_browser(&url),
+                Some(url) => {
+                    self.set_panel(Panel::Chat);
+                    self.open_browse(&url);
+                }
                 None => self.problem_in_panel(t("Straydog is not what is connected, so it has no dashboard to open.")),
             },
             (Panel::Models, 2) => {
@@ -16134,7 +16256,9 @@ impl App {
                 self.popup(self.mode_chip, &items);
             }
             ID_EFFORT_CHIP => {
-                let mut items: Vec<(usize, String, bool)> = self.efforts().iter().enumerate().map(|(at, (known, name))| (M_EFFORT + at, t(name).to_string(), *known == self.settings.effort.as_deref())).collect();
+                let model = model_of_effort(&self.settings, &self.model).to_string();
+                let mut items: Vec<(usize, String, bool)> = self.efforts().iter().enumerate().filter(|(_, (known, _))| effort_offered(&model, *known))
+                    .map(|(at, (known, name))| (M_EFFORT + at, t(name).to_string(), *known == self.settings.effort.as_deref())).collect();
                 items.push((0, String::new(), false));
                 items.push((M_THINKING, t("Show the thinking").into(), self.settings.show_thinking));
                 self.popup(self.effort_chip, &items);
@@ -17225,6 +17349,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             app.preview_made();
             0
         }
+        preview::WM_PREVIEW_CDN => {
+            if let Some(shown) = &app.preview {
+                shown.cdn_arrived();
+            }
+            0
+        }
         WM_MOVE => {
             if let Some(shown) = &app.preview {
                 shown.moved();
@@ -17443,7 +17573,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             } else if let Some(id) = app.waiting_hits.iter().find(|(area, _)| within(area)).map(|(_, id)| id.clone()) {
                 app.stop_waiting(&id);
             } else if let Some(url) = app.dashboard_hit.as_ref().filter(|(area, _)| within(area)).map(|(_, url)| url.clone()) {
-                open_in_browser(&url);
+                app.open_browse(&url);
             } else if let Some((_, at)) = app.right_hits.iter().find(|(area, _)| within(area)).copied() {
                 app.change_wanted = Some(at);
                 app.set_panel(Panel::Diff);
@@ -17630,7 +17760,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     }
                 }
                 ID_PREVIEW_BROWSER => {
-                    if let Some(file) = app.preview_file.clone() {
+                    if let Some(address) = app.preview_url.clone() {
+                        open_in_browser(&address);
+                    } else if let Some(file) = app.preview_file.clone() {
                         open_in_browser(&file.display().to_string());
                     }
                 }
@@ -19228,6 +19360,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             delete_target: None,
             preview: None,
             preview_file: None,
+            preview_url: None,
             preview_lines: None,
             preview_written: None,
             preview_loaded: 0,
@@ -20065,6 +20198,10 @@ mod tests {
         // What is sent does not change with the name.
         assert_eq!(efforts_for("deepseek-v4.1").map(|(known, _)| known), EFFORTS.map(|(known, _)| known));
         assert_eq!(efforts_for("deepseek-v4.1")[5].0, Some("xhigh"));
+        // (Qwen4 has no medium: a medium set before reads as the High it thinks at, and the menu offers it once)
+        assert_eq!(efforts_for("Qwen4-35B-A3B-UD-Q4_K_XL").map(|(_, name)| name), ["Default", "None", "Low", "High", "High", "Extra high"]);
+        assert!(!effort_offered("Qwen4-35B-A3B-UD-Q4_K_XL", Some("medium")) && effort_offered("Qwen4-35B-A3B-UD-Q4_K_XL", Some("high")));
+        assert!(effort_offered("Qwen3.8-Flash-Next-UD-IQ2_XS", Some("medium")));
     }
 
     #[test]
