@@ -3900,6 +3900,12 @@ impl Agent {
         self.runs_unasked(&call.function.name, &arguments).then_some((call, arguments))
     }
 
+    /// What is wrong with a call's argument types by the schemas of the tools offered (those told of later too): [`tools::argument_type_error`].
+    fn argument_type_error(&self, tool: &str, arguments: &Value) -> Option<String> {
+        let offered: Vec<&Value> = self.tool_schemas.as_array().into_iter().flatten().chain(&self.added_tools).collect();
+        tools::argument_type_error(&offered, tool, arguments)
+    }
+
     /// Whether this call would run with no one asked.
     fn runs_unasked(&self, tool: &str, arguments: &Value) -> bool {
         let place = self.bench.scratch_for(arguments).filter(|_| tool == "execute_command").unwrap_or_else(|| self.workspace.clone());
@@ -3945,6 +3951,10 @@ impl Agent {
     /// One that opens a picture goes alone too, as its answer is more than words.
     fn free_read(&self, call: &crate::message::ToolCall) -> bool {
         let Some(arguments) = arguments_of(call) else { return false };
+        // (one whose argument is of the wrong type runs alone, where it is answered so: [`Agent::run_gated_call`])
+        if self.argument_type_error(&call.function.name, &arguments).is_some() {
+            return false;
+        }
         // (the gate first: to see whether it is a picture is to open it)
         self.gate.check(&call.function.name, &arguments, &self.workspace) == Verdict::Allow && !(call.function.name == "read_file" && self.picture_at(&arguments).is_some())
     }
@@ -4185,6 +4195,10 @@ impl Agent {
 
     /// [`Agent::run_call`], but for what the person wrote with a yes.
     fn run_gated_call(&mut self, id: &str, name: &str, arguments: &Value, nested: bool) -> Ran {
+        // (a value of another type than its tool's schema says, as "True" for a boolean, goes back to the model before anything weighs or runs the call)
+        if let Some(error) = self.argument_type_error(name, arguments) {
+            return Ran::done(Err(error), 1);
+        }
         // (`edit` is apply_patch with one edit, and goes through all that apply_patch does: the gate, the marks, the result)
         let as_patch;
         let (name, arguments) = if name == "edit" {
@@ -5788,6 +5802,28 @@ mod tests {
         let last_of = |at: usize| bodies[at]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or("").to_string();
         assert!(last_of(3).contains("do not look again to wait for it"), "{}", last_of(3));
         drop(bodies);
+        run.handle.commands.send(Command::Quit).unwrap();
+    }
+
+    /// A command whose background is the string "True" (a Qwen4 call) is not run in the foreground until its time runs out: the model is told at once,
+    /// and its call made again runs. (A file the command would make shows it ran only the second time.)
+    #[test]
+    fn a_call_with_a_string_for_a_boolean_is_answered_before_it_runs() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let command = "powershell -NoProfile -Command Set-Content -Path made.txt -Value x";
+        let (client, bodies) = server(vec![
+            call_answer("execute_command", serde_json::json!({"command": command, "background": "True"})),
+            call_answer("execute_command", serde_json::json!({"command": command, "background": false})),
+            text_answer("done"),
+        ]);
+        let run = run_agent(dir.path(), client, Mode::Auto);
+        run.handle.commands.send(Command::Send("make it".into())).unwrap();
+        until_end(&run, Decision::Approve);
+        let bodies = bodies.lock().unwrap();
+        let last_of = |at: usize| bodies[at]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or("").to_string();
+        assert!(last_of(1).contains("background takes true or false") && last_of(1).contains("Nothing was run"), "{}", last_of(1));
+        drop(bodies);
+        assert!(dir.path().join("made.txt").is_file(), "the call made again ran");
         run.handle.commands.send(Command::Quit).unwrap();
     }
 
