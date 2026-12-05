@@ -208,7 +208,8 @@ impl App {
         };
         let blocks = steps::shown(steps::blocks_of(&messages));
         let facts = cards::helper_outcome(&state).map(|(words, _)| words).unwrap_or_default();
-        if self.preview_file.is_some() {
+        // (a page in the panel, a file's or an address's, makes way for the steps: the panel shows a page before them)
+        if self.previewing() {
             self.close_preview();
         }
         if test_log_on() {
