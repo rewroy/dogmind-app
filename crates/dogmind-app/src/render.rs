@@ -260,10 +260,17 @@ pub fn color(color: u32) -> D2D1_COLOR_F {
 /// A layout of `text` in `font`, `width` by `height`, as `flags` (GDI's `DT_` ones) ask: where it goes across and down, whether it wraps, and an
 /// ellipsis where it is cut.
 unsafe fn layout(engine: &mut Engine, text: &str, font: HFONT, width: f32, height: f32, flags: u32) -> windows::core::Result<IDWriteTextLayout> {
-    let format = engine.format(&face_of(font))?;
+    let face = face_of(font);
+    let format = engine.format(&face)?;
     let single = flags & DT_SINGLELINE != 0;
     let shown: Vec<u16> = if single { text.replace(['\r', '\n'], " ") } else { text.replace("\r\n", "\n") }.encode_utf16().collect();
     let layout = engine.write.CreateTextLayout(&shown, &format, width.max(1.0), height.max(1.0))?;
+    // Every line of a text of several is as high as a line of the face's own (DirectWrite makes each as high as the faces on it are: a line of Japanese
+    // alone, all of it in the Japanese face that stands in, was lower than a line with a word or a number of the face in it, and touched the next).
+    if !single {
+        let (line, baseline) = line_of(engine, &format, &face)?;
+        layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, baseline)?;
+    }
     layout.SetTextAlignment(if flags & DT_CENTER != 0 { DWRITE_TEXT_ALIGNMENT_CENTER } else if flags & DT_RIGHT != 0 { DWRITE_TEXT_ALIGNMENT_TRAILING } else { DWRITE_TEXT_ALIGNMENT_LEADING })?;
     layout.SetParagraphAlignment(if flags & DT_VCENTER != 0 { DWRITE_PARAGRAPH_ALIGNMENT_CENTER } else if flags & DT_BOTTOM != 0 { DWRITE_PARAGRAPH_ALIGNMENT_FAR } else { DWRITE_PARAGRAPH_ALIGNMENT_NEAR })?;
     layout.SetWordWrapping(if flags & DT_WORDBREAK != 0 && !single { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
@@ -273,6 +280,25 @@ unsafe fn layout(engine: &mut Engine, text: &str, font: HFONT, width: f32, heigh
         layout.SetTrimming(&trimming, &sign)?;
     }
     Ok(layout)
+}
+
+/// How high a line of the face is and where its baseline is in it, as a line of its own characters has them.
+unsafe fn line_of(engine: &mut Engine, format: &IDWriteTextFormat, face: &Face) -> windows::core::Result<(f32, f32)> {
+    thread_local! {
+        static LINES: RefCell<Vec<((String, u32, u32), (f32, f32))>> = const { RefCell::new(Vec::new()) };
+    }
+    let key = (face.family.clone(), face.weight, (face.size * 100.0) as u32);
+    if let Some(found) = LINES.with(|lines| lines.borrow().iter().find(|(known, _)| *known == key).map(|(_, found)| *found)) {
+        return Ok(found);
+    }
+    let units: Vec<u16> = "0".encode_utf16().collect();
+    let probe = engine.write.CreateTextLayout(&units, format, 10_000.0, 10_000.0)?;
+    let mut lines = [DWRITE_LINE_METRICS::default(); 1];
+    let mut count = 0u32;
+    probe.GetLineMetrics(Some(&mut lines), &mut count)?;
+    let found = (lines[0].height, lines[0].baseline);
+    LINES.with(|kept| kept.borrow_mut().push((key, found)));
+    Ok(found)
 }
 
 /// A path too wide for its line, as GDI's `DT_PATH_ELLIPSIS` cuts it (and paint's `draw_mixed`): its last name stays whole, and what comes
