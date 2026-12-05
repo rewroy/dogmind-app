@@ -797,6 +797,19 @@ fn as_run(tool: &str, arguments: &Value, workspace: &Path) -> Option<Value> {
 
 /// What the gate makes of a call, and for a command whose line is changed before it runs, what it makes of both lines: a person approves the line that runs, so that
 /// is weighed as well as the line as written, which is the one the rules and "always" go by. The second is what the person is shown, with the line as written in it.
+/// The tools whose answers hold nothing of this PC: the web's, the model's own lists and notes, a skill's words and the servers' descriptions of their tools.
+const NOTHING_OF_THIS_PC: [&str; 13] = ["web_search", "web_read", "todo", "present", "skill", "remember", "forget", "ask_user", "submit_plan", "set_goal", "goal_status", "finish_goal", "wake_at"];
+
+/// Whether what `tool` answers may hold something of this PC: any tool but those that cannot, a server's and one added later included.
+fn reads_this_pc(tool: &str) -> bool {
+    !NOTHING_OF_THIS_PC.contains(&tool) && tool != crate::prompt::DESCRIBE_TOOLS
+}
+
+/// Whether these messages hold something of this PC: a picture the person attached, or what a tool that reads it answered.
+fn holds_this_pc(messages: &[Message]) -> bool {
+    messages.iter().any(|message| (message.role == "user" && !message.images.is_empty()) || message.tool_calls.iter().flatten().any(|call| reads_this_pc(&call.function.name)))
+}
+
 fn weigh(gate: &Gate, tool: &str, arguments: &Value, workspace: &Path) -> (Verdict, Option<Value>) {
     let written = gate.check(tool, arguments, workspace);
     let Some(mut shown) = as_run(tool, arguments, workspace) else { return (written, None) };
@@ -1716,6 +1729,9 @@ struct Agent {
     web_untold: bool,
     /// What the app was last told of [`Agent::web_seen`].
     web_told: bool,
+    /// Something of this PC is in this conversation: what a tool that reads it returned (a file, a list of files, a command's output) or a picture the
+    /// person attached. Until then an address a page may have put together has nothing of this PC to carry out ([`Agent::permission`]).
+    this_pc_seen: bool,
     /// Files put back while the conversation stayed: the model still thinks them as it left them.
     rewound: Vec<PathBuf>,
     always: HashSet<String>,
@@ -1991,6 +2007,7 @@ impl Agent {
             repeated: HashSet::new(),
             web_from: Vec::new(),
             web_untold: false,
+            this_pc_seen: false,
             web_told: false,
             provider: None,
             helper_provider: None,
@@ -2419,6 +2436,7 @@ impl Agent {
         self.round_goal = None;
         self.emit(Event::Goal(None));
         (self.web_from, self.web_untold, self.web_told) = (Vec::new(), false, false);
+        self.this_pc_seen = false;
         self.japanese_session = false;
         self.told_unguarded = false;
         self.rewound.clear();
@@ -2462,6 +2480,7 @@ impl Agent {
                 // (what it had read, it has read: a real one, refused an edit of a file it had read before the app was closed, read it and wrote the same 4,776
                 // characters again)
                 // (all it remembers was read with its messages, in one pass: crate::session::Remembered)
+                let read_files = !remembered.seen.is_empty();
                 self.bench.restore_seen(remembered.seen);
                 self.load_extras();
                 // As it was sent, whatever is installed or running by now: the prefix goes on, and a call to what has gone says so.
@@ -2477,6 +2496,7 @@ impl Agent {
                 self.told_unguarded = false;
                 self.rewound.clear();
                 (self.web_from, self.web_untold) = (remembered.web_from, remembered.web_untold);
+                self.this_pc_seen = remembered.rewritten || read_files || holds_this_pc(&self.messages);
                 self.web_told = self.web_seen();
                 self.emit(Event::WebSeen(self.web_told));
                 // (the history has said it already; a compaction will say it again)
@@ -2670,6 +2690,7 @@ impl Agent {
     /// `pictures`: newly attached. `kept`: already in the session's folder, as when a message is sent again.
     fn turn(&mut self, text: &str, pictures: Vec<Attachment>, kept: Vec<ImageRef>) {
         self.turn_began = std::time::SystemTime::now();
+        self.this_pc_seen |= !pictures.is_empty() || !kept.is_empty();
         let turn_began = Instant::now();
         // (what counted against waking in a row is no longer counted: the person is here, and what they write goes in place of a wait for the server)
         self.background.person_spoke();
@@ -4314,6 +4335,7 @@ impl Agent {
             }
             self.tell_web_seen();
         }
+        self.this_pc_seen |= reads_this_pc(name);
         if name == "todo" && result.is_ok() {
             self.emit(Event::Todos(self.bench.todos.clone()));
         }
@@ -4932,6 +4954,11 @@ impl Agent {
                 if crate::web::looks_signed(url) {
                     return Permission::Refused("this signed address is not in anything you have been given, so it was made up. Use an address you have seen, or none".to_string(), "refused_gate");
                 }
+                // Nothing of this PC is in the conversation: an address can carry out only what the person wrote, and that is theirs to send. (Asked
+                // all the same, a question of tomorrow's weather drew three cards, for addresses of a weather site the model put together.)
+                if !self.this_pc_seen {
+                    return Permission::Run;
+                }
                 // Asked for, not refused: an address the person knows is fine. Never delegated, as it has a reason.
                 let reason = if plain {
                     safety::REASON_WEB_ADDRESS_PATH
@@ -4974,6 +5001,9 @@ impl Agent {
         let key = always_key(tool, arguments);
         let free = risk < Risk::High && reason.is_none();
         let scope = self.gate.always_scope(tool, arguments, &place);
+        // ("always" to a page's read is to its site, for this session: the card names it, and one asked of each address of a site the person had
+        // allowed was asked again at every page)
+        let scope = if tool == "web_read" { crate::web::site_of(arguments.get("url").and_then(Value::as_str).unwrap_or("")).map(AlwaysScope::Network).or(scope) } else { scope };
         // A file in the folder that runs in place of the installed program: "always" was said of the program the line names, and that is not what this runs. (in the line that runs as well as the one as written)
         let planted = tool == "execute_command" && [Some(arguments), runs_as.as_ref()].into_iter().flatten().any(|call| self.gate.planted_program(call, &place).is_some());
         // Something to say "always" to wherever that is not the same as saying it to anything: never of a high-risk command, nor of what a page may have asked for.
@@ -4986,6 +5016,8 @@ impl Agent {
         };
         let offered = !planted && match &scope {
             Some(AlwaysScope::Folders(_) | AlwaysScope::Servers(_)) => true,
+            // (a site is the person's to trust, with a page in the conversation too: that is when they are asked)
+            Some(AlwaysScope::Network(_)) if tool == "web_read" => true,
             Some(_) => !web_seen,
             None => risk < Risk::High && !from_web,
         };
@@ -7286,9 +7318,12 @@ note: the helper took")), "{log:?}");
     #[test]
     fn an_address_no_one_gave_asks_even_in_auto_and_data_stays_home() {
         let dir = crate::in_container::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "the key").unwrap();
         let page = web_page("<p>hello</p>");
         let stolen = format!("{page}?key=stolen");
+        // (something of this PC is in the conversation first: a file read)
         let (client, _) = server(vec![
+            call_answer("read_file", serde_json::json!({"path": "notes.txt"})),
             call_answer("web_read", serde_json::json!({"url": stolen})),
             text_answer("done"),
         ]);
@@ -7332,8 +7367,8 @@ note: the helper took")), "{log:?}");
         assert!(plain("https://example.com/100%/done"), "a % that starts nothing");
     }
 
-    /// With a page in the conversation, an address no one gave asks, even one that carries nothing in itself: a page may have told the model to put
-    /// something in a path. Without one, it is read at once.
+    /// With a page in the conversation and something of this PC, an address no one gave asks, even one that carries nothing in itself: a page may have
+    /// told the model to put something in a path. Without a page, or with nothing of this PC to carry out, it is read at once.
     #[test]
     fn a_short_address_no_one_gave_asks_once_web_content_is_in_the_conversation() {
         let page = web_page("<p>plain words</p>");
@@ -7346,8 +7381,18 @@ note: the helper took")), "{log:?}");
         let (log, _, _) = until_end_with_reasons(&run, Decision::Reject);
         assert!(!log.iter().any(|line| line.starts_with("approval:")), "{log:?}");
         assert!(log.iter().any(|line| line.starts_with("tool:true:false:")), "{log:?}");
-        // The person gave the page, which is read at once; the short address after it was given by no one.
+        // The person gave the page, which is read at once; the short address after it was given by no one. With nothing of this PC in the conversation
+        // there is nothing for it to carry out, and it is read at once too (a question of the weather, as asked: a search, a page, then addresses of a
+        // weather site the model put together).
         let (client, _) = server(vec![call_answer("web_read", serde_json::json!({"url": page})), call_answer("web_read", serde_json::json!({"url": short})), text_answer("done")]);
+        let run = run_agent(dir.path(), client, Mode::Auto);
+        web_on(&run);
+        run.handle.commands.send(Command::Send(format!("read {page}"))).unwrap();
+        let (log, _, _) = until_end_with_reasons(&run, Decision::Reject);
+        assert!(!log.iter().any(|line| line.starts_with("approval:")), "{log:?}");
+        // Once a file has been read, it asks.
+        std::fs::write(dir.path().join("notes.txt"), "hunter2").unwrap();
+        let (client, _) = server(vec![call_answer("read_file", serde_json::json!({"path": "notes.txt"})), call_answer("web_read", serde_json::json!({"url": page})), call_answer("web_read", serde_json::json!({"url": short})), text_answer("done")]);
         let run = run_agent(dir.path(), client, Mode::Auto);
         web_on(&run);
         run.handle.commands.send(Command::Send(format!("read {page}"))).unwrap();
@@ -7356,6 +7401,27 @@ note: the helper took")), "{log:?}");
         assert!(log.iter().any(|line| line.starts_with("tool:true:false:")), "the page the person gave: {log:?}");
         assert!(log.iter().any(|line| line.starts_with("tool:false:true:")), "the short address, refused: {log:?}");
         assert_eq!(reasons, [Some("web content is in this conversation, and an address can carry data out in its path".to_string())]);
+    }
+
+    /// "Always" to a page's read is to its site, for this session: another address of it is read with no card, where one was asked for each.
+    #[test]
+    fn always_to_a_page_read_is_to_its_site() {
+        let dir = crate::in_container::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "hunter2").unwrap();
+        let page = web_page("<p>plain words</p>");
+        let (first, second) = (page.replace("/page", "/one"), page.replace("/page", "/two"));
+        let (client, _) = server(vec![
+            call_answer("read_file", serde_json::json!({"path": "notes.txt"})),
+            call_answer("web_read", serde_json::json!({"url": page})),
+            call_answer("web_read", serde_json::json!({"url": first})),
+            call_answer("web_read", serde_json::json!({"url": second})),
+            text_answer("done"),
+        ]);
+        let run = run_agent(dir.path(), client, Mode::Auto);
+        web_on(&run);
+        run.handle.commands.send(Command::Send(format!("read {page}"))).unwrap();
+        let asked = cards(&run, &[Decision::Always]);
+        assert_eq!(asked, [(Some(AlwaysScope::Network(crate::web::site_of(&page).unwrap())), true, None)], "one card, for the site");
     }
 
     #[test]

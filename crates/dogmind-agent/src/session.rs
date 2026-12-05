@@ -387,6 +387,8 @@ pub struct Remembered {
     /// Where what a stranger said came into it, and whether some of it cannot be told ([`web_sources`]).
     pub web_from: Vec<String>,
     pub web_untold: bool,
+    /// The conversation was written anew at some time (a compaction, a rewind): what it held before may be in what it holds now, in other words.
+    pub rewritten: bool,
 }
 
 /// [`Remembered`] as a file's lines come, each taken as the reader of its part took it.
@@ -401,12 +403,13 @@ struct Remembering {
     web_blocks: Vec<String>,
     web_plain: bool,
     damaged: bool,
+    rewritten: bool,
 }
 
 impl Remembering {
     fn new() -> Remembering {
         Remembering { seen: Default::default(), tools: None, added: None, goal: None, web_mark: serde_json::to_string(&Line::WebSeen).expect("a plain line serializes"),
-                      web_tools: Vec::new(), web_blocks: Vec::new(), web_plain: false, damaged: false }
+                      web_tools: Vec::new(), web_blocks: Vec::new(), web_plain: false, damaged: false, rewritten: false }
     }
 
     fn take(&mut self, entry: &Entry) {
@@ -414,6 +417,9 @@ impl Remembering {
             self.damaged = true;
             return;
         };
+        if line.starts_with("{\"kind\":\"snapshot\"") {
+            self.rewritten = true;
+        }
         if line.starts_with("{\"kind\":\"seen") {
             match serde_json::from_str(line) {
                 Ok(Line::Seen { path, hash }) => {
@@ -469,7 +475,7 @@ impl Remembering {
             }
         }
         let web_untold = self.web_plain && (self.damaged || web_from.is_empty());
-        Remembered { seen: self.seen, tools: self.tools, added: self.added, goal: self.goal.flatten(), web_from, web_untold }
+        Remembered { seen: self.seen, tools: self.tools, added: self.added, goal: self.goal.flatten(), web_from, web_untold, rewritten: self.rewritten }
     }
 }
 
@@ -1222,6 +1228,21 @@ mod tests {
         assert_eq!(Session::open(&path).unwrap().2.len(), 1);
     }
 
+    /// A conversation written anew (a compaction, a rewind) says so when it is opened again: what it held before may be in its summary.
+    #[test]
+    fn a_conversation_written_anew_is_remembered_so() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), Path::new("C:/w"), "now", "20261206-1").unwrap();
+        session.append(&Message::text("user", "go")).unwrap();
+        let path = session.path.clone();
+        drop(session);
+        assert!(!Session::open_checked(&path).unwrap().remembered.rewritten);
+        let mut session = Session::open_checked(&path).unwrap().session;
+        session.snapshot(&[Message::text("user", "what was said, in short")]).unwrap();
+        drop(session);
+        assert!(Session::open_checked(&path).unwrap().remembered.rewritten);
+    }
+
     /// A conversation opened again remembers in its one pass what the reader of each part finds in a pass of its own: the files it had read
     /// (one forgotten), the tools it was offered and those added, the goal (set, cleared, set again) and where web content came from.
     #[test]
@@ -1246,7 +1267,7 @@ mod tests {
         drop(file);
         let opened = Session::open_checked(&path).unwrap();
         let (web_from, web_untold) = web_sources(&path);
-        let each = Remembered { seen: seen_of(&path), tools: tools_of(&path), added: added_of(&path), goal: goal_of(&path), web_from, web_untold };
+        let each = Remembered { seen: seen_of(&path), tools: tools_of(&path), added: added_of(&path), goal: goal_of(&path), web_from, web_untold, rewritten: false };
         assert_eq!(opened.remembered, each);
         assert_eq!((opened.remembered.goal.as_deref(), opened.remembered.seen.len()), (Some("second"), 1));
         assert!(opened.remembered.tools.is_some() && opened.remembered.added.is_some() && !opened.remembered.web_from.is_empty());
