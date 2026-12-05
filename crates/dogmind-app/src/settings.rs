@@ -265,6 +265,8 @@ pub struct Settings {
     pub set_up: bool,
     /// The panel on the right of a conversation.
     pub right_panel: bool,
+    /// How wide the sidebar is, as the person dragged its edge to, in the units of a screen of 96 dpi; none: as wide as the window gives it.
+    pub sidebar_width: Option<i32>,
     /// What it shows. (Before the Terminal view the choice was `right_files`, true for the files: `Settings::load` reads that key where it is, see `migrate`.)
     pub right_view: RightView,
     pub center_view: CenterView,
@@ -370,6 +372,7 @@ impl Default for Settings {
             straydog: None,
             set_up: false,
             right_panel: true,
+            sidebar_width: None,
             right_view: RightView::Overview,
             center_view: CenterView::Conversation,
             web_tools: true,

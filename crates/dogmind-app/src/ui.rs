@@ -2265,6 +2265,8 @@ struct App {
     thumb: Option<RECT>,
     /// Being dragged: how far below the thumb's top it was taken.
     thumb_grab: Option<i32>,
+    /// The sidebar's edge held by the pointer: how far right of the edge it was pressed.
+    side_grab: Option<i32>,
     shown: Vec<Shown>,
     replaying: bool,
     /// The text's place in the transcript's window: left, right, height.
@@ -6875,6 +6877,12 @@ impl App {
         }
     }
 
+    /// Whether `x` in the window is on the sidebar's edge, where a press takes hold of it: only where the sidebar is there and nothing covers the window.
+    fn on_side_edge(&self, x: i32) -> bool {
+        let reach = scale(self.dpi, SIDEBAR_EDGE);
+        self.sidebar_width > 0 && !self.modal_open && !self.onboarding && (x - self.sidebar_width).abs() <= reach
+    }
+
     unsafe fn save(&mut self) {
         // (what is being taken away is not written back)
         if !matches!(self.leaving, Leaving::No) {
@@ -6900,7 +6908,15 @@ impl App {
         // (a small window gives what it can to the conversation)
         let looking_at_changes = self.panel == Panel::Diff;
         let squeezed = looking_at_changes || (chat && !bare && (self.previewing() || self.steps.is_some()) && width - s(ds::size::SIDEBAR_SMALL) < s(760));
-        let sidebar = if bare || (squeezed && !looking_at_changes) { 0 } else if width < s(960) { s(ds::size::SIDEBAR_SMALL) } else { s(ds::size::SIDEBAR) };
+        let sidebar = if bare || (squeezed && !looking_at_changes) {
+            0
+        } else if let Some(chosen) = self.settings.sidebar_width {
+            sidebar_width_for(chosen, width, dpi)
+        } else if width < s(960) {
+            s(ds::size::SIDEBAR_SMALL)
+        } else {
+            s(ds::size::SIDEBAR)
+        };
         // (the trajectory's table has the whole window: there is no sidebar to fill)
         self.sidebar_width = if looking_at_changes && self.trajectory.is_some() { 0 } else { sidebar };
         let inset = s(ds::space::S);
@@ -17151,6 +17167,35 @@ unsafe fn paint_list(app: &mut App, window: HWND, base: WNDPROC, device: HDC, cl
     with_thin_bar(app, window, base, WM_PRINTCLIENT, device as WPARAM, PRF_CLIENT as LPARAM);
 }
 
+/// The narrowest and the widest the sidebar is dragged to, in the units of a screen of 96 dpi.
+const SIDEBAR_LEAST: i32 = 200;
+const SIDEBAR_MOST: i32 = 480;
+/// What a sidebar dragged wider leaves the conversation beside it, at the least.
+const SIDEBAR_LEAVES: i32 = 520;
+/// How far either side of the sidebar's edge the pointer takes hold of it.
+const SIDEBAR_EDGE: i32 = 4;
+
+/// The sidebar's width in a window `width` across: as wide as the person made it (`chosen`, at 96 dpi), within its least and most, and never so wide
+/// that the conversation has less than its share beside it.
+fn sidebar_width_for(chosen: i32, width: i32, dpi: u32) -> i32 {
+    let s = |value: i32| scale(dpi, value);
+    let most = s(SIDEBAR_MOST).min(width - s(SIDEBAR_LEAVES)).max(s(SIDEBAR_LEAST));
+    s(chosen).clamp(s(SIDEBAR_LEAST), most)
+}
+
+/// Where the pointer is in `window`, in its client's units.
+unsafe fn pointer_in(window: HWND) -> (i32, i32) {
+    let mut point: POINT = std::mem::zeroed();
+    GetCursorPos(&mut point);
+    ScreenToClient(window, &mut point);
+    (point.x, point.y)
+}
+
+/// The width at 96 dpi of a sidebar dragged to `x` on a screen of `dpi`, within its least and most.
+fn sidebar_chosen_at(x: i32, dpi: u32) -> i32 {
+    (x * 96 / dpi.max(1) as i32).clamp(SIDEBAR_LEAST, SIDEBAR_MOST)
+}
+
 /// The list boxes, with hover and, in the sidebar, a click that knows where it fell.
 unsafe extern "system" fn list_subclass(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(app) = app() else { return DefWindowProcW(window, message, wparam, lparam) };
@@ -17846,6 +17891,39 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 app.refresh_changes();
             }
             0
+        }
+        // The sidebar's edge, dragged: the sidebar is as wide as the pointer makes it, and stays so.
+        WM_LBUTTONDOWN if app.on_side_edge((lparam & 0xFFFF) as i16 as i32) => {
+            app.side_grab = Some((lparam & 0xFFFF) as i16 as i32 - app.sidebar_width);
+            SetCapture(window);
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE));
+            0
+        }
+        WM_MOUSEMOVE if app.side_grab.is_some() => {
+            let x = (lparam & 0xFFFF) as i16 as i32 - app.side_grab.unwrap_or(0);
+            let chosen = sidebar_chosen_at(x, app.dpi);
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE));
+            if app.settings.sidebar_width != Some(chosen) {
+                app.settings.sidebar_width = Some(chosen);
+                app.layout();
+                InvalidateRect(window, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONUP if app.side_grab.is_some() => {
+            app.side_grab = None;
+            ReleaseCapture();
+            app.save();
+            0
+        }
+        WM_CAPTURECHANGED if app.side_grab.is_some() => {
+            app.side_grab = None;
+            app.save();
+            0
+        }
+        WM_SETCURSOR if wparam as HWND == window && (lparam & 0xFFFF) as u32 == HTCLIENT && app.on_side_edge(pointer_in(window).0) => {
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE));
+            1
         }
         // (a press anywhere else in the window puts the workspace picker away)
         WM_LBUTTONDOWN if app.picker_open => {
@@ -19606,6 +19684,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             transcript_area: rect(0, 0, 0, 0),
             thumb: None,
             thumb_grab: None,
+            side_grab: None,
             shown: Vec::new(),
             replaying: false,
             transcript_rect: (0, 0, 0),
@@ -20461,6 +20540,22 @@ mod tests {
         assert_eq!(default_context_steps(Some(deepseek), 1024), 256);
         assert_eq!(model_slider_step_at(-100, 340, 800, 8), 0);
         assert_eq!(model_slider_step_at(340, 340, 800, 8), 800);
+    }
+
+    /// The sidebar dragged wider or narrower stays within its least and most, at any dpi, and leaves the conversation its share of a narrow window.
+    #[test]
+    fn the_sidebar_is_as_wide_as_it_was_dragged_within_its_bounds() {
+        assert_eq!(sidebar_width_for(320, 1600, 96), 320);
+        assert_eq!(sidebar_width_for(320, 1600, 144), 480, "the same width on a screen of 150%");
+        assert_eq!(sidebar_width_for(100, 1600, 96), SIDEBAR_LEAST);
+        assert_eq!(sidebar_width_for(900, 1600, 96), SIDEBAR_MOST);
+        // (a narrow window keeps its conversation, down to the sidebar's least)
+        assert_eq!(sidebar_width_for(480, 900, 96), 900 - SIDEBAR_LEAVES);
+        assert_eq!(sidebar_width_for(480, 600, 96), SIDEBAR_LEAST);
+        // (where the pointer let go, back at 96 dpi)
+        assert_eq!(sidebar_chosen_at(450, 144), 300);
+        assert_eq!(sidebar_chosen_at(10, 96), SIDEBAR_LEAST);
+        assert_eq!(sidebar_chosen_at(2000, 96), SIDEBAR_MOST);
     }
 
     /// The models list: what is on this PC first under its words, then the rest by model, a model of several bundles folded unless it is open or holds the
