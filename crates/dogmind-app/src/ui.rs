@@ -1681,19 +1681,17 @@ struct Form {
     first_section: bool,
     /// What the row being laid out needs beyond its control's height, for a label of several lines: `end_row` adds it.
     extra: i32,
+    /// Where in the page the column's left edge is: its windows are put there at once, and never moved when the page adopts it (a window moved twice
+    /// in each layout drew itself twice, and the page flickered).
+    left: i32,
 }
 
 impl Form {
-    /// A column built on its own, put `by` to the right in this page: its shapes and the controls it placed move with it, and the page is as tall as the
-    /// taller of the two.
-    unsafe fn adopt(&mut self, column: Form, by: i32) {
+    /// A column built on its own ([`Form::column`]), its left edge in this page: its shapes move there with it (its windows are there already), and the
+    /// page is as tall as the taller of the two.
+    fn adopt(&mut self, column: Form) {
+        let by = column.left;
         self.shapes.extend(column.shapes.into_iter().map(|shape| shape.moved(by)));
-        for window in &column.used {
-            let mut area: RECT = std::mem::zeroed();
-            GetWindowRect(*window, &mut area);
-            MapWindowPoints(std::ptr::null_mut(), GetParent(*window), &mut area as *mut RECT as *mut POINT, 2);
-            SetWindowPos(*window, std::ptr::null_mut(), area.left + by, area.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
         self.used.extend(column.used);
         self.end_toggles.extend(column.end_toggles.into_iter().map(|(window, area)| (window, RECT { left: area.left + by, right: area.right + by, ..area })));
         self.y = self.y.max(column.y);
@@ -1702,7 +1700,17 @@ impl Form {
     fn new(width: i32, top: i32, fonts: Fonts, dpi: u32) -> Form {
         let stacked = width < scale(dpi, ds::size::STACK_BELOW);
         let label = scale(dpi, ds::size::LABEL_WIDTH).min(width * 42 / 100);
-        Form { shapes: Vec::new(), used: Vec::new(), end_toggles: Vec::new(), y: top, width, stacked, label, fonts, dpi, first_section: true, extra: 0 }
+        Form { shapes: Vec::new(), used: Vec::new(), end_toggles: Vec::new(), y: top, width, stacked, label, fonts, dpi, first_section: true, extra: 0, left: 0 }
+    }
+
+    /// A column of a page whose left edge is `left` in it.
+    fn column(left: i32, width: i32, top: i32, fonts: Fonts, dpi: u32) -> Form {
+        Form { left, ..Form::new(width, top, fonts, dpi) }
+    }
+
+    /// A window put where the column says, in the page.
+    unsafe fn put(&self, window: HWND, x: i32, y: i32, width: i32, height: i32) {
+        place(window, self.left + x, y, width, height);
     }
 
     fn s(&self, value: i32) -> i32 {
@@ -1760,7 +1768,7 @@ impl Form {
     unsafe fn control(&mut self, words: &str, window: HWND, width: i32) {
         let height = self.s(ds::size::CONTROL);
         self.label(words, height);
-        place(window, self.value_x(), self.y, width.min(self.width - self.value_x()), height);
+        self.put(window, self.value_x(), self.y, width.min(self.width - self.value_x()), height);
         self.used.push(window);
         self.end_row(height);
     }
@@ -1774,7 +1782,7 @@ impl Form {
         let height = self.s(ds::size::CONTROL);
         self.label(words, height);
         let (across, tall) = (self.s(ds::size::TOGGLE_WIDTH), self.s(ds::size::TOGGLE_HEIGHT));
-        place(window, self.value_x(), self.y + (height - tall) / 2, across, tall);
+        self.put(window, self.value_x(), self.y + (height - tall) / 2, across, tall);
         self.used.push(window);
         self.end_row(height);
     }
@@ -1783,7 +1791,7 @@ impl Form {
     unsafe fn button_centered(&mut self, window: HWND) {
         let height = self.s(ds::size::CONTROL);
         let across = (text_width(self.fonts.strong, &get_text(window)) + self.s(ds::space::XXL)).max(self.s(80)).min(self.width);
-        place(window, (self.width - across) / 2, self.y, across, height);
+        self.put(window, (self.width - across) / 2, self.y, across, height);
         self.used.push(window);
         self.y += height + self.s(ds::space::S);
     }
@@ -1791,7 +1799,7 @@ impl Form {
     /// A link (a button that looks like words) in the middle of the page, as wide as its words need.
     unsafe fn link_centered(&mut self, window: HWND) {
         let across = text_width(self.fonts.small, &get_text(window)) + self.s(ds::space::L);
-        place(window, (self.width - across) / 2, self.y, across, self.s(ds::size::LINK));
+        self.put(window, (self.width - across) / 2, self.y, across, self.s(ds::size::LINK));
         self.used.push(window);
         self.y += self.s(ds::size::LINK) + self.s(ds::space::S);
     }
@@ -1801,7 +1809,7 @@ impl Form {
         let height = self.s(ds::size::CONTROL);
         let (across, tall, gap) = (self.s(ds::size::TOGGLE_WIDTH), self.s(ds::size::TOGGLE_HEIGHT), self.s(ds::space::S));
         let x = ((self.width - across - gap - text_width(self.fonts.body, words)) / 2).max(0);
-        place(window, x, self.y + (height - tall) / 2, across, tall);
+        self.put(window, x, self.y + (height - tall) / 2, across, tall);
         self.used.push(window);
         self.shapes.push(Shape::Text { area: rect(x + across + gap, self.y, (self.width - x - across - gap).max(0), height), text: words.to_string(), font: FontKind::Body, color: theme::soft(), flags: ONE_LINE });
         self.end_row(height);
@@ -1813,7 +1821,7 @@ impl Form {
         self.label(words, height);
         let frame = rect(self.value_x(), self.y, self.value_width(), height);
         self.shapes.push(Shape::Round { area: frame, radius: self.s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(theme::line()) });
-        place_segments(self.fonts.body, self.dpi, frame, segments);
+        place_segments(self.fonts.body, self.dpi, RECT { left: frame.left + self.left, right: frame.right + self.left, ..frame }, segments);
         self.used.extend_from_slice(segments);
         self.end_row(height);
     }
@@ -1827,7 +1835,7 @@ impl Form {
         let (x, y) = (self.value_x() + across, self.y);
         self.shapes.push(Shape::Text { area: rect(x, y, (self.width - x).max(0), height), text: beside.to_string(), font: FontKind::Small, color: theme::muted(), flags: ONE_LINE });
         let tall = self.s(ds::size::TOGGLE_HEIGHT);
-        place(window, self.value_x(), y + (height - tall) / 2, self.s(ds::size::TOGGLE_WIDTH), tall);
+        self.put(window, self.value_x(), y + (height - tall) / 2, self.s(ds::size::TOGGLE_WIDTH), tall);
         self.used.push(window);
         self.end_row(height);
     }
@@ -1864,7 +1872,7 @@ impl Form {
         let border = if GetFocus() == edit { theme::accent() } else { theme::line() };
         self.shapes.push(Shape::Round { area: rect(x, self.y, width, height), radius: self.s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(border) });
         let inset = self.s(ds::size::FIELD_INSET);
-        place(edit, x + self.s(ds::space::M), self.y + inset, width - 2 * self.s(ds::space::M), height - 2 * inset);
+        self.put(edit, x + self.s(ds::space::M), self.y + inset, width - 2 * self.s(ds::space::M), height - 2 * inset);
         self.used.push(edit);
         self.end_row(height);
     }
@@ -1877,7 +1885,7 @@ impl Form {
         let across = (text_width(self.fonts.body, &label) + self.s(ds::size::ICON_BUTTON)).max(self.s(72));
         let (x, width) = (self.value_x(), self.value_width() - across - self.s(ds::space::S));
         self.frame(x, width, edit);
-        place(button, x + width + self.s(ds::space::S), self.y, across, height);
+        self.put(button, x + width + self.s(ds::space::S), self.y, across, height);
         self.used.push(button);
         self.end_row(height);
     }
@@ -1886,7 +1894,7 @@ impl Form {
         let height = self.s(ds::size::CONTROL);
         let border = if GetFocus() == edit { theme::accent() } else { theme::line() };
         self.shapes.push(Shape::Round { area: rect(x, self.y, width, height), radius: self.s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(border) });
-        place(edit, x + self.s(ds::space::M), self.y + self.s(ds::size::FIELD_INSET), width - 2 * self.s(ds::space::M), self.s(ds::size::FIELD_TEXT));
+        self.put(edit, x + self.s(ds::space::M), self.y + self.s(ds::size::FIELD_INSET), width - 2 * self.s(ds::space::M), self.s(ds::size::FIELD_TEXT));
         self.used.push(edit);
     }
 
@@ -1904,7 +1912,7 @@ impl Form {
         let height = self.s(ds::size::CONTROL);
         self.label(words, height);
         let across = (text_width(self.fonts.body, &get_text(button)) + self.s(ds::space::XXL)).max(self.s(80));
-        place(button, self.value_x(), self.y, across, height);
+        self.put(button, self.value_x(), self.y, across, height);
         self.used.push(button);
         let x = self.value_x() + across + self.s(ds::space::S);
         let room = (self.width - x).max(0);
@@ -1929,7 +1937,7 @@ impl Form {
         let room = (self.width - across - self.s(ds::space::M)).max(self.s(80));
         let tall = text_height(self.fonts.body, words, room).max(height);
         self.shapes.push(Shape::Text { area: rect(0, self.y + self.s(ds::space::XS), room, tall), text: words.to_string(), font: FontKind::Body, color: theme::text(), flags: DT_WORDBREAK });
-        place(button, self.width - across, self.y, across, height);
+        self.put(button, self.width - across, self.y, across, height);
         self.used.push(button);
         self.y += tall + self.s(ds::space::M);
     }
@@ -1944,7 +1952,7 @@ impl Form {
         }).collect();
         let places = wrap_row(&widths, self.s(ds::space::S), self.width - x);
         for (at, (line, left)) in places.iter().enumerate() {
-            place(row[at], x + left, self.y + line * (height + self.s(ds::space::S)), widths[at], height);
+            self.put(row[at], x + left, self.y + line * (height + self.s(ds::space::S)), widths[at], height);
             self.used.push(row[at]);
         }
         let lines = places.last().map_or(1, |(line, _)| line + 1);
@@ -1955,7 +1963,7 @@ impl Form {
     unsafe fn list(&mut self, window: HWND, height: i32) {
         self.shapes.push(Shape::Round { area: rect(0, self.y, self.width, height), radius: self.s(ds::radius::CARD), fill: Some(theme::surface()), border: Some(theme::line()) });
         let inset = self.s(ds::space::XS);
-        place(window, inset, self.y + inset, self.width - 2 * inset, height - 2 * inset);
+        self.put(window, inset, self.y + inset, self.width - 2 * inset, height - 2 * inset);
         self.used.push(window);
         self.y += height + self.s(ds::space::M);
     }
@@ -7797,8 +7805,9 @@ impl App {
             Panel::Rename | Panel::ConfirmDelete | Panel::RemoveRemaining | Panel::ConfirmRemove | Panel::CryptoPassphrase | Panel::CryptoCode | Panel::CryptoOff => (s(ds::size::SHORT_DIALOG).min(width - 2 * margin), 0),
             Panel::Sessions | Panel::Rewind => (s(ds::size::LIST_DIALOG).min(width - 2 * margin), 0),
             Panel::Help => ds::dialog_size((width, height), 80, (s(640), s(420)), (s(800), s(640)), margin),
-            // (three panes: the pages, the list of models and the one chosen in it)
-            Panel::Models => ds::dialog_size((width, height), 90, (s(900), s(560)), (s(1240), s(820)), margin),
+            // (the settings are as large as their largest page, the models' three panes: the pages, the list of models and the one chosen in it; the
+            // dialog keeps its size from page to page)
+            panel if SETTINGS_PLACES.iter().any(|(place, _, _)| *place == panel) => ds::dialog_size((width, height), 90, (s(900), s(560)), (s(1240), s(820)), margin),
             _ => ds::dialog_size((width, height), 80, (s(720), s(460)), (s(900), s(640)), margin),
         };
         let nav = if rows.is_empty() { 0 } else if card_width < s(800) { s(ds::size::DIALOG_NAV_SMALL) } else { s(ds::size::DIALOG_NAV) };
@@ -8051,7 +8060,7 @@ impl App {
                 let top = form.y;
                 let gap = s(ds::space::XL);
                 let list_width = (form.width * 42 / 100).clamp(s(280), s(440));
-                let mut models = Form::new(list_width, top, form.fonts, form.dpi);
+                let mut models = Form::column(0, list_width, top, form.fonts, form.dpi);
                 models.note(&about, theme::muted());
                 models.frame(0, models.width, self.fields[1]);
                 models.end_row(s(ds::size::CONTROL));
@@ -8063,14 +8072,14 @@ impl App {
                 }
                 models.field_with_button(t("Where models are kept"), self.fields[0], self.buttons[1]);
                 let chosen_x = list_width + gap;
-                let mut chosen = Form::new(form.width - chosen_x, top, form.fonts, form.dpi);
+                let mut chosen = Form::column(chosen_x, form.width - chosen_x, top, form.fonts, form.dpi);
                 if let Some((entry, have)) = self.chosen_model().and_then(|at| Some((self.catalog.get(at)?, self.catalog_have.get(at).copied().unwrap_or(Have::None)))) {
                     let tall = text_height(chosen.fonts.strong, &entry.name, chosen.width);
                     chosen.shapes.push(Shape::Text { area: rect(0, chosen.y, chosen.width, tall + s(ds::space::HAIR)), text: entry.name.clone(), font: FontKind::Strong, color: theme::text(), flags: DT_WORDBREAK });
                     chosen.y += tall + s(ds::space::XS);
                     chosen.note(&entry.origin, theme::muted());
                     if !get_text(self.licence_link).is_empty() {
-                        place(self.licence_link, 0, chosen.y - s(ds::space::S), chosen.width, s(ds::size::LINK));
+                        chosen.put(self.licence_link, 0, chosen.y - s(ds::space::S), chosen.width, s(ds::size::LINK));
                         chosen.used.push(self.licence_link);
                         chosen.y += s(ds::size::LINK);
                     }
@@ -8108,8 +8117,8 @@ impl App {
                 chosen.note(&log, log_color);
                 chosen.y += s(ds::space::S);
                 chosen.buttons(0, &[self.buttons[2], self.buttons[3], self.buttons[4]]);
-                form.adopt(models, 0);
-                form.adopt(chosen, chosen_x);
+                form.adopt(models);
+                form.adopt(chosen);
                 // (the line between the two)
                 form.shapes.push(Shape::Fill { area: rect(list_width + gap / 2, top, s(ds::space::PIXEL).max(1), (form.y - top).max(view - s(ds::space::M))), color: theme::line() });
             }
@@ -17112,8 +17121,10 @@ unsafe fn list_row_at(window: HWND, position: LPARAM) -> Option<usize> {
     (PtInRect(&area, point) != 0).then_some(index)
 }
 
-unsafe fn paint_side_list(app: &mut App, window: HWND, base: WNDPROC, device: HDC, client: RECT) {
-    FillRect(device, &client, app.brushes[1]);
+/// A list's background, its rows and its thin bar, in `device`: the background is the one the list asks its parent for, as it would erase with it.
+unsafe fn paint_list(app: &mut App, window: HWND, base: WNDPROC, device: HDC, client: RECT) {
+    let brush = SendMessageW(GetParent(window), WM_CTLCOLORLISTBOX, device as WPARAM, window as LPARAM) as HBRUSH;
+    FillRect(device, &client, if brush.is_null() { app.brushes[1] } else { brush });
     with_thin_bar(app, window, base, WM_PRINTCLIENT, device as WPARAM, PRF_CLIENT as LPARAM);
 }
 
@@ -17123,15 +17134,18 @@ unsafe extern "system" fn list_subclass(window: HWND, message: u32, wparam: WPAR
     let base = std::mem::transmute::<isize, WNDPROC>(app.list_procedure);
     let is_side = window == app.side;
     let is_tree = window == app.tree_list;
+    // (the sidebar's and the settings' lists are drawn whole in a bitmap and then shown: erased first and drawn row by row on the screen, as a list
+    // box does, the settings' list flickered at each scroll, press and search)
+    let buffered = is_side || window == app.list;
     match message {
-        WM_ERASEBKGND if is_side => 1,
-        WM_PRINTCLIENT if is_side => {
+        WM_ERASEBKGND if buffered => 1,
+        WM_PRINTCLIENT if buffered => {
             let mut client: RECT = std::mem::zeroed();
             GetClientRect(window, &mut client);
-            paint_side_list(app, window, base, wparam as HDC, client);
+            paint_list(app, window, base, wparam as HDC, client);
             0
         }
-        WM_PAINT if is_side => {
+        WM_PAINT if buffered => {
             let mut paint: PAINTSTRUCT = std::mem::zeroed();
             let target = BeginPaint(window, &mut paint);
             let mut client: RECT = std::mem::zeroed();
@@ -17141,11 +17155,11 @@ unsafe extern "system" fn list_subclass(window: HWND, message: u32, wparam: WPAR
                 let bitmap = CreateCompatibleBitmap(target, client.right, client.bottom);
                 if !device.is_null() && !bitmap.is_null() {
                     let previous = SelectObject(device, bitmap);
-                    paint_side_list(app, window, base, device, client);
+                    paint_list(app, window, base, device, client);
                     BitBlt(target, 0, 0, client.right, client.bottom, device, 0, 0, SRCCOPY);
                     SelectObject(device, previous);
                 } else {
-                    paint_side_list(app, window, base, target, client);
+                    paint_list(app, window, base, target, client);
                 }
                 DeleteObject(bitmap);
                 DeleteDC(device);
