@@ -1029,6 +1029,12 @@ impl Dacl {
         self.control & SE_DACL_PROTECTED != 0
     }
 
+    /// The same entries in a list that takes part in inheritance, as a folder's list does when Windows made it.
+    #[cfg(test)]
+    pub(crate) fn taking_part_in_inheritance(self) -> Dacl {
+        Dacl { control: (self.control | SE_DACL_AUTO_INHERITED) & !SE_DACL_PROTECTED, ..self }
+    }
+
     /// The SIDs this list lets in, as text.
     unsafe fn allowed_sids(&self) -> Vec<String> {
         self.aces.iter().filter(|ace| ace.len() > 8 && u32::from(ace[0]) == ACCESS_ALLOWED_ACE_TYPE).map(|ace| sid_text(ace.as_ptr().add(8) as PSID)).collect()
