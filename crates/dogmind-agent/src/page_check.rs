@@ -1502,6 +1502,28 @@ fn report(page_name: &str, browser_name: &str, finished: bool, needs: Option<&Ne
     out
 }
 
+/// What a well-known CDN answered for an address, fetched as a check fetches it.
+pub struct CdnAnswer {
+    pub status: u16,
+    /// Where it sends to instead, as it said it (perhaps relative to the address).
+    pub location: Option<String>,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// Whether an address is one a check fetches from a well-known CDN: https (or the same file over http), one of the CDNs' hosts, no sign-in, a query only
+/// where the host needs one.
+pub fn cdn_allowed(address: &str) -> bool {
+    cdn::allowed(address).is_ok()
+}
+
+/// A file of a well-known CDN, fetched by the app as a check fetches it (GET only, the CDNs alone, and never where their names lead to this machine or its
+/// network): for the preview's browser, which has no network of its own, to show a page that loads its library from one.
+pub fn cdn_answer(address: &str, cancel: &AtomicBool) -> Result<CdnAnswer, String> {
+    let got = cdn::get(address, cancel)?;
+    Ok(CdnAnswer { status: got.status, location: got.location, content_type: got.content_type, body: got.body })
+}
+
 /// A page of the workspace, by its path; or, by `url`, what a server on this machine gives, as one the model started in the background.
 pub fn check_page(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<String, String> {
     let said = check(arguments, workspace, cancel)?;

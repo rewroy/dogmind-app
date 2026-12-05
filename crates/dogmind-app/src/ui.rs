@@ -17253,6 +17253,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             app.preview_made();
             0
         }
+        preview::WM_PREVIEW_CDN => {
+            if let Some(shown) = &app.preview {
+                shown.cdn_arrived();
+            }
+            0
+        }
         WM_MOVE => {
             if let Some(shown) = &app.preview {
                 shown.moved();
