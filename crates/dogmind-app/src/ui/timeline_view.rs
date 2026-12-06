@@ -949,7 +949,7 @@ impl App {
                 let tall = s(ds::size::DIFF_ROW);
                 if let Some(device) = device {
                     let band_left = left + s(MARK + 4);
-                    // (the panel is the sidebar's colour, and a block of code in the light theme is nearly it: white sets it off, as it does in the helper's steps)
+                    // (the panel is the sidebar's colour, and a block of code in the light theme is nearly it: white sets it off)
                     fill(device, rect(band_left, y, (x + width - band_left).max(0), tall), if theme::is_light() { theme::surface() } else { theme::code_back() });
                     let color = match row.tone {
                         path::Tone::Bad => theme::bad(),

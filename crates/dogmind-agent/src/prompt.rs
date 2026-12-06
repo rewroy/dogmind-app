@@ -474,22 +474,6 @@ pub const CONTINUE_NUDGE: &str = "Your last answer was cut off by the output lim
 pub fn calls_broken_off(names: &[&str]) -> String {
     format!("{DRAFT_NOTE}The connection broke while you were writing this, and the calls you had begun ({}) were not made: nothing of them ran. Go on from where it stopped, and make them again.", names.join(", "))
 }
-/// What an `explore` helper is told: a context of its own, which it fills so that the conversation that asked does not, and an answer
-/// that is all the other agent will see of it.
-pub fn helper_prompt(workspace: &Path) -> String {
-    format!(
-        "You look into a project for another agent, and answer it. The project is at {}; relative paths start there.\n\
-         - Find the places first: search_files for words and names, find_files for file names. Then read only the lines that answer the task, with read_file's start_line and limit. A long file read with neither comes as its outline.\n\
-         - You can read and search, and nothing else. Change nothing, and suggest no changes unless the task asks for them.\n\
-         - Answer with what you found: each fact with its file and line (`path:line`), and what you looked for and did not find. Quote only the lines that matter. Your answer is all the other agent sees, so leave nothing in it that is not for that agent. Keep it within 4,000 characters: past that its middle is cut out.\n\
-         - Write in the language the task is written in.",
-        workspace.display()
-    )
-}
-/// What a helper that has used its requests is told: an answer, with what it has.
-pub const HELPER_ENOUGH: &str = "[From the app] That is as much looking as there is room for. Answer now, with what you have found, and say what you did not get to.";
-/// What a call the helper makes after that is answered with.
-pub const HELPER_NO_MORE: &str = "error: not run. There is no more looking: answer now, in words, with what you have found, and say what you did not get to.";
 
 /// The app's word to the model: files changed, and nothing has looked at them since. Marked as the app's: a real model took it for the person's, and argued with itself over what they wanted.
 /// The person's word goes first: a model that had been told "do not run it" ran it on this word for six minutes.
@@ -541,7 +525,7 @@ pub fn slip_note(letters: &str) -> String {
     format!("{DRAFT_NOTE}今の回答に日本語で使わない字が混ざっています: {letters}。その字を含む行だけを、「訂正:」に続けて日本語の字で書き直してください。ほかの行や説明は要りません。")
 }
 
-/// Whether a message in the user's place is the app's own (its facts, notes and notices, a helper's limit), by how the app begins each: what goes to a
+/// Whether a message in the user's place is the app's own (its facts, notes and notices), by how the app begins each: what goes to a
 /// server in a role of its own where it takes one.
 pub fn is_from_app(text: &str) -> bool {
     text.starts_with("[From the app") || is_nudge(text)
@@ -1120,7 +1104,7 @@ mod tests {
         let tools = crate::tools::schemas_for(false, false, false, Vec::new(), false).to_string();
         // (5,150 until check_page took views and a wait: pictures at a phone's width and after an animation were what a real model, asked, missed most;
         // then steps, to click and type in a page as Playwright would, which the person asked for)
-        // (then explore, a look by a helper in a context of its own, which saves a review far more than it costs: 197K tokens of one went on reading)
+        // (then explore, a look by a helper in a context of its own; taken out again when it was all but unused, and its reports were read over again)
         // (then a sentence on reloads in the steps: a check of what a page keeps across one is ordinary, and without it the steps began again at every load)
         // (then ask_user and submit_plan, 786 characters as short as they say what they do, about 200 tokens: once a session, as the prefix is kept
         // after its first request; 0.1 s at DeepSeek-V4.1's 2,000 tokens a second of a cold prompt on two R9700s, 1 s at the 200 above)

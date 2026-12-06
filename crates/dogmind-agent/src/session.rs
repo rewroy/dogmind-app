@@ -247,8 +247,8 @@ fn lines_in(path: &Path) -> u64 {
 
 const HELPER_MARK: &str = ".helper-";
 
-/// The conversation of the `number`th `explore` helper of a session, beside it: `<session>.helper-<number>.jsonl`. It is written as a session is, by the same writer, so what the
-/// conversation key does for a session it does for this; it goes with the session when that is deleted (`remove_helpers`) and is carried by a branch of it (`fork`).
+/// Where versions that had the `explore` tool kept the conversation of a session's `number`th helper: beside it, `<session>.helper-<number>.jsonl`. No such file is
+/// written now; one that is there is not listed as a session of its own ([`is_helper`]), and goes with its session when that is deleted ([`remove_helpers`]).
 pub fn helper_file_of(parent: &Path, number: u32) -> PathBuf {
     parent.with_extension(format!("helper-{number}.jsonl"))
 }
@@ -277,11 +277,6 @@ pub fn helpers_of(parent: &Path) -> Vec<(u32, PathBuf)> {
         .filter_map(|path| helper_number(&path).map(|number| (number, path))).collect();
     found.sort();
     found
-}
-
-/// The helper file the `number`th helper of `parent` has, if it is there.
-pub fn helper_path(parent: &Path, number: u32) -> Option<PathBuf> {
-    Some(helper_file_of(parent, number)).filter(|path| path.is_file())
 }
 
 /// With a session that is deleted: its helpers' conversations go.
@@ -605,21 +600,6 @@ impl Session {
         }
         session.write(&Line::Meta { workspace: workspace.to_path_buf(), created: now.to_string() })?;
         Ok(session)
-    }
-
-    /// The conversation of an `explore` helper, as a session of its own beside `parent` (`helper_file_of`), under the next number that is free; encrypted when `policy` says so, as a
-    /// session is. The number is returned with it.
-    pub fn create_helper(policy: &Policy, parent: &Path, workspace: &Path, now: &str) -> Result<(Session, u32), String> {
-        let writer = policy.writer()?;
-        let mut number = helpers_of(parent).last().map_or(1, |(last, _)| last + 1);
-        loop {
-            let path = helper_file_of(parent, number);
-            match OpenOptions::new().create_new(true).append(true).open(&path) {
-                Ok(file) => return Ok((Session::begin(path, file, workspace, now, writer.as_ref())?, number)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
-                Err(error) => return Err(format!("{}: {error}", path.display())),
-            }
-        }
     }
 
     /// The session's messages, and it ready to append to. A tool call left without its result (the app was closed
@@ -1049,16 +1029,6 @@ fn write_branch(copy: &mut Session, path: &Path, messages: &[Message], title: Op
     let (sources, untold) = web_sources(path);
     for tool in sources.iter().map(String::as_str).chain(untold.then_some(UNTOLD_SOURCE)) {
         copy.mark_web_from(tool, false)?;
-    }
-    // The helpers the kept messages came from go with them, under the branch's own name and the numbers they had (the messages say them): copied as they are, line for line, so that
-    // an encrypted one needs no key to be copied and a line that did not open is not lost in the copy.
-    for number in messages.iter().filter_map(|message| message.helper.as_ref().map(|helper| helper.number)) {
-        let from = helper_file_of(path, number);
-        match fs::copy(&from, helper_file_of(&copy.path, number)) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !from.try_exists().unwrap_or(true) => {}
-            Err(error) => return Err(format!("{}: {error}", from.display())),
-        }
     }
     let from = crate::images::folder_of(path);
     for image in messages.iter().flat_map(|message| &message.images) {

@@ -116,7 +116,7 @@ pub(super) fn key_does(key: u16, control: bool, row: Option<&Row>) -> KeyDoes {
 impl App {
     /// The panel shows the tree: not while it shows a page, a file's or an address's (a dashboard opened there left the tree over its right side).
     pub(super) fn files_shown(&self) -> bool {
-        self.panel == Panel::Chat && self.right_width > 0 && !self.previewing() && self.steps.is_none() && self.settings.right_view == RightView::Files
+        self.panel == Panel::Chat && self.right_width > 0 && !self.previewing() && self.settings.right_view == RightView::Files
     }
 
     /// Which of the panel's views, and its choice kept.

@@ -129,7 +129,7 @@ pub fn kept_timings(timings: &Value) -> Option<Value> {
 /// One request to a model, as `request` records it.
 pub struct RequestNote<'a> {
     pub id: &'a str,
-    /// `main`, `helper` (an `explore`'s own), `checkpoint` (a compaction's summary) or `warm` (the engine reading the prompt ahead).
+    /// `main`, `checkpoint` (a compaction's summary) or `warm` (the engine reading the prompt ahead). (Versions with `explore` wrote `helper` for its helper's own, with a `helper_file`.)
     pub role: &'static str,
     pub clock: &'a Clock,
     pub end: String,
@@ -144,8 +144,6 @@ pub struct RequestNote<'a> {
     pub retry: Option<(String, &'static str, u64)>,
     /// Whether the app was watching this request's reasoning for a draft: `on`, or `off:` and why (the person asked for no change, a file has been written, it has stopped one this turn).
     pub draft_watch: Option<&'static str>,
-    /// For a helper's request: the name of the file its conversation is kept in, beside the session.
-    pub helper_file: Option<&'a str>,
     /// Where the draft watch saw its reasoning come to a mark (its fenced lines past 40, 60 and 80, a line saying it writes the code now): the
     /// characters and seconds into the reasoning, for a later look at where a draft could have been stopped.
     pub draft_marks: Option<Value>,
@@ -383,9 +381,6 @@ impl Trajectory {
         if let Some(watch) = note.draft_watch {
             fields["draft_watch"] = json!(watch);
         }
-        if let Some(file) = note.helper_file {
-            fields["helper_file"] = json!(file);
-        }
         if let Some(marks) = note.draft_marks {
             fields["draft_marks"] = marks;
         }
@@ -475,12 +470,12 @@ mod tests {
 
         let clock = Clock::start();
         let missed = Usage { prompt: 10, cached: Some(0), completion: 5, ..Usage::default() };
-        let note = RequestNote { id: "s/2", role: "main", clock: &clock, end: "stop".into(), usage: Some(&missed), timings: None, reasoning_chars: 0, content_chars: 0, calls: vec![], tokens_est: None, retry: None, draft_watch: None, helper_file: None, draft_marks: None };
+        let note = RequestNote { id: "s/2", role: "main", clock: &clock, end: "stop".into(), usage: Some(&missed), timings: None, reasoning_chars: 0, content_chars: 0, calls: vec![], tokens_est: None, retry: None, draft_watch: None, draft_marks: None };
         traj.request_waiting(note);
         assert_eq!(traj.usage.cache_percent(), Some(0));
         traj.message_at(4);
         let hit = Usage { prompt: 90, cached: Some(90), completion: 7, tokens_per_second: Some(19.5), ..Usage::default() };
-        traj.request_waiting(RequestNote { id: "s/3", role: "main", clock: &clock, end: "stop".into(), usage: Some(&hit), timings: None, reasoning_chars: 0, content_chars: 0, calls: vec![], tokens_est: None, retry: None, draft_watch: None, helper_file: None, draft_marks: None });
+        traj.request_waiting(RequestNote { id: "s/3", role: "main", clock: &clock, end: "stop".into(), usage: Some(&hit), timings: None, reasoning_chars: 0, content_chars: 0, calls: vec![], tokens_est: None, retry: None, draft_watch: None, draft_marks: None });
         let expected = SessionUsage { requests: 3, prompt: 600, completion: 15, cached: 90, cache_prompt: 100, last_rate: Some(19.5), last_cache_percent: Some(100) };
         assert_eq!(traj.usage, expected);
         assert_eq!(traj.usage.cache_percent(), Some(90));
@@ -561,7 +556,7 @@ mod tests {
         let mut traj = Trajectory::new();
         traj.open(&session);
         let clock = Clock::start();
-        let note = |id: &'static str| RequestNote { id, role: "main", clock: &clock, end: "tool_calls".into(), usage: None, timings: None, reasoning_chars: 0, content_chars: 0, calls: vec!["read_file".into()], tokens_est: Some(0), retry: None, draft_watch: None, helper_file: None, draft_marks: None };
+        let note = |id: &'static str| RequestNote { id, role: "main", clock: &clock, end: "tool_calls".into(), usage: None, timings: None, reasoning_chars: 0, content_chars: 0, calls: vec!["read_file".into()], tokens_est: Some(0), retry: None, draft_watch: None, draft_marks: None };
         traj.request_waiting(note("s/1"));
         traj.message_at(2);
         // (the second makes none: the next line writes it as it is, before itself)

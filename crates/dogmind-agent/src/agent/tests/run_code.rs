@@ -108,7 +108,7 @@ fn run_code_is_offered_when_code_mode_is_on_with_a_line_for_each_tool_a_program_
     for line in ["tools.read_file({path, start_line?, limit?}) — ", "tools.search_files({pattern, literal?, path?, file_glob?, timeout_seconds?}) — ", "tools.apply_patch({edits: [{path, old_string, new_string, count?, start_line?, end_line?}]}) — ", "tools.show_diff({scope: \"session\"|\"workspace\"|\"staged\"|\"unstaged\", paths?: [string]}) — ", "tools.execute_command({command, "] {
         assert!(description.contains(line), "{line}\n{description}");
     }
-    for left_out in ["run_code", "submit_plan", "ask_user", "explore", "wake_at", "web_read", "web_search"] {
+    for left_out in ["run_code", "submit_plan", "ask_user", "wake_at", "web_read", "web_search"] {
         assert!(!description.contains(&format!("tools.{left_out}")), "{left_out}\n{description}");
     }
     assert!(description.contains("three or more tool calls") && description.contains("a failed call throws"));
@@ -427,11 +427,11 @@ fn a_stop_while_a_program_runs_ends_the_turn_as_stopped() {
 fn a_program_has_what_it_is_told_it_has_and_no_more() {
     let dir = crate::in_container::tempdir().unwrap();
     std::fs::write(dir.path().join("p.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
-    let code = "return [typeof tools.read_file, typeof tools.ask_user, typeof tools.submit_plan, typeof tools.explore, typeof tools.wake_at, typeof tools.run_code, typeof tools.web_read].join(',') + '|' + await tools.read_file({ path: 'p.png' });";
+    let code = "return [typeof tools.read_file, typeof tools.ask_user, typeof tools.submit_plan, typeof tools.wake_at, typeof tools.run_code, typeof tools.web_read].join(',') + '|' + await tools.read_file({ path: 'p.png' });";
     let (run, _) = code_run(dir.path(), vec![a_program(code, "look"), says("done")], Mode::Auto, false);
     run.handle.commands.send(Command::Send("go".into())).unwrap();
     let told = the_turn(&run, Decision::Reject, None);
-    assert!(told.ended[0].starts_with("function,undefined,undefined,undefined,undefined,undefined,undefined|"), "{told:?}");
+    assert!(told.ended[0].starts_with("function,undefined,undefined,undefined,undefined,undefined|"), "{told:?}");
     assert!(told.ended[0].contains("a picture cannot be read from a program: read it with read_file directly"), "{told:?}");
 }
 

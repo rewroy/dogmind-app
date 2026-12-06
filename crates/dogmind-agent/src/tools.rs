@@ -68,8 +68,6 @@ pub fn with_limits<T>(limits: Limits, run: impl FnOnce() -> T) -> T {
 
 /// A line of a minified file, as read: 65 KB of one once came back from a request for two lines.
 const MAX_LINE: usize = 2000;
-/// What a turn reads of files before it is told how much that is, and of explore: 96 KB, some 30,000 tokens.
-const READ_TOLD_PAST: usize = 96 * 1024;
 /// Lines of a file's head shown with its outline: what it says it is, and what it brings in.
 const OUTLINE_HEAD: usize = 30;
 /// Lines of an outline: past this, only the ones at the left edge.
@@ -79,14 +77,6 @@ const UNCHANGED_READ: &str = "--- the file has not changed since you read these 
 const MATCH_LIMIT: usize = 1000;
 const SEARCH_FILE_LIMIT: u64 = 16 << 20;
 const MOST_READ_WHOLE: u64 = 256 << 20;
-
-/// What an `explore` helper may call: it looks, and changes nothing.
-pub const HELPER_TOOLS: [&str; 4] = ["read_file", "search_files", "find_files", "list_files"];
-
-/// The helper's tools, as the session's are written.
-pub fn helper_schemas() -> Value {
-    Value::Array(schemas().as_array().into_iter().flatten().filter(|tool| tool["function"]["name"].as_str().is_some_and(|name| HELPER_TOOLS.contains(&name))).cloned().collect())
-}
 
 /// The tools every session has. Dogmind's names and meanings, in as few words as still say them: a local model reads all of this before a new session's first word, some 200 tokens a second, and it has no other use for them than knowing what to call.
 /// `assets/dogmind/tools.json` is what Dogmind itself says, to read when it changes.
@@ -237,8 +227,7 @@ pub fn schemas() -> Value {
         function("wake_at", "Wake yourself later: after delay_seconds you get a turn with your note. At most 5 waits; they end with the app.", json!({
             "delay_seconds": {"type": "integer", "description": "60 to 86400."},
             "note": {"type": "string"}
-        }), &["delay_seconds", "note"]),
-        function("explore", "A look across many files by a helper with its own context: only its answer comes back. It only reads, and takes minutes while you wait: for a question across more files than you could read yourself (a review, an audit, what uses what); not for one file or a few, which you read yourself. One a turn: put all it is to look into in its task.", json!({"task": {"type": "string", "description": "All it needs: it saw none of this."}}), &["task"])
+        }), &["delay_seconds", "note"])
     ])
 }
 
@@ -777,9 +766,6 @@ pub struct Workbench {
     /// How many of each file's lines, from its first, the conversation has been shown as it is now: a file written whole over one
     /// seen only in part loses the rest without a word.
     covered: HashMap<PathBuf, usize>,
-    /// What this turn has read of files into the conversation, in bytes, and how many times it has been told how much.
-    pub read_this_turn: usize,
-    pub read_told: usize,
     /// What holds keys besides what reads as such: the app's own folder, and the files its settings name.
     pub secrets: Vec<PathBuf>,
     /// While the person has asked for no changes to the files: the folder outside the workspace where a command may run, and where the write tools may write.
@@ -969,7 +955,7 @@ fn keep_whole_in(folder: &Path, kind: &str, stamp: &str, whole: &str) -> Option<
 
 /// A tool's long result as the model is shown it: its head and its tail, and where all of it is kept (a file of `kind` in the temporary folder,
 /// [`keep_whole_as`]) to read the rest of with read_file or search_files. A result that was cut with no copy kept could not be had again: the
-/// part of a diff, a background command's report, an MCP tool's answer or a helper's that fell between head and tail was lost to the model.
+/// part of a diff, a background command's report or an MCP tool's answer that fell between head and tail was lost to the model.
 /// Where nothing could be written, the cut as [`cap`] makes it.
 pub fn spill(kind: &str, text: &str, limit: usize) -> String {
     if text.len() <= limit {
@@ -1289,21 +1275,7 @@ impl Workbench {
         if !pages.insert(Sha256::digest(text.as_bytes()).into()) {
             return Ok(UNCHANGED_READ.to_string());
         }
-        // At each so much more in a turn: what it read stays in every later request, and a look further can go to a helper. (Once was
-        // not enough: a real model told at 96 KB went on to 390.)
-        self.read_this_turn += text.len();
-        if self.read_this_turn > READ_TOLD_PAST * (self.read_told + 1) {
-            self.read_told = self.read_this_turn / READ_TOLD_PAST;
-            Ok(format!("{text}--- this turn has read {} KB of files into the conversation, where it stays for every later request. To look further, give the question to explore: only its answer joins ---\n", self.read_this_turn / 1024))
-        } else {
-            Ok(text)
-        }
-    }
-
-    /// A new turn: what it reads is counted from nothing.
-    pub fn new_turn(&mut self) {
-        self.read_this_turn = 0;
-        self.read_told = 0;
+        Ok(text)
     }
 
     /// What was read may no longer be in the conversation.
@@ -4627,6 +4599,7 @@ pub fn summary(tool: &str, arguments: &Value) -> String {
         "forget" => text("words").to_string(),
         "command_status" | "command_stop" => text("id").to_string(),
         "wake_at" => format!("{}: {}", arguments.get("delay_seconds").and_then(Value::as_u64).map_or(String::new(), |seconds| format!("{seconds} s")), text("note").chars().take(100).collect::<String>()),
+        // (no longer a tool: as the calls of older versions show in the conversations they kept)
         "explore" => text("task").lines().next().unwrap_or("").chars().take(100).collect(),
         "run_code" => text("description").lines().next().unwrap_or("").chars().take(100).collect(),
         _ if tool.starts_with("mcp__") => arguments.to_string().chars().take(120).collect(),
@@ -5399,7 +5372,7 @@ mod tests {
     fn every_generated_schema_has_a_tool() {
         let schemas = schemas();
         let names: Vec<&str> = schemas.as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["apply_patch", "create_file", "execute_command", "list_files", "read_file", "search_files", "show_diff", "ask_user", "submit_plan", "set_goal", "goal_status", "finish_goal", "todo", "present", "find_files", "check_page", "command_status", "command_stop", "wake_at", "explore"]);
+        assert_eq!(names, ["apply_patch", "create_file", "execute_command", "list_files", "read_file", "search_files", "show_diff", "ask_user", "submit_plan", "set_goal", "goal_status", "finish_goal", "todo", "present", "find_files", "check_page", "command_status", "command_stop", "wake_at"]);
     }
 
     /// `present` names files of the workspace, each once, from its root with forward slashes; a file that is not there, or a path out of the workspace, is refused, and so is none.
@@ -6221,21 +6194,6 @@ mod tests {
         }
     }
 
-    /// A turn that has read much is told so, and again at each as much more, and pointed at explore; a new turn counts from nothing.
-    #[test]
-    fn a_turn_that_reads_much_is_told_so_and_pointed_at_explore() {
-        let (dir, mut bench, cancel) = bench();
-        std::fs::write(dir.path().join("big.txt"), (0..400).map(|at| format!("line {at} {}\n", "x".repeat(70))).collect::<String>()).unwrap();
-        let read = |bench: &mut Workbench, start: i64| bench.run("read_file", &json!({"path": "big.txt", "start_line": start, "limit": 400}), dir.path(), &cancel).unwrap();
-        let notes = |bench: &mut Workbench| (1..=9).map(|start| read(bench, start)).filter(|out| out.contains("give the question to explore")).count();
-        let told = notes(&mut bench);
-        assert!(told >= 2 && told == bench.read_this_turn / READ_TOLD_PAST, "at each 96 KB: {told} for {} bytes", bench.read_this_turn);
-        bench.new_turn();
-        // (lines read again unchanged are not sent again, and count for nothing)
-        std::fs::write(dir.path().join("big.txt"), (0..400).map(|at| format!("other {at} {}\n", "y".repeat(70))).collect::<String>()).unwrap();
-        assert_eq!(notes(&mut bench), told, "and so again in the next");
-    }
-
     #[test]
     fn overflowing_outlines_keep_only_the_first_top_level_headings() {
         let mut text = "  ## nested\n".repeat(OUTLINE_MOST - 1);
@@ -6729,7 +6687,7 @@ mod tests {
         let _ = std::fs::remove_file(file);
     }
 
-    /// A long result that was cut with no copy (a diff, a background command's report, an MCP tool's or a helper's answer) is kept whole and
+    /// A long result that was cut with no copy (a diff, a background command's report, an MCP tool's answer) is kept whole and
     /// the cut names where: the part between head and tail can be read back. A short one is as it was.
     #[test]
     fn a_long_result_is_kept_whole_and_the_cut_says_where() {

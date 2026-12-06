@@ -65,11 +65,9 @@ use crate::markdown;
 use crate::settings::{self, Kind, ProviderConfig, Settings, TEXT_SIZES};
 
 mod files_panel;
-mod helper_view;
 mod term_panel;
 mod timeline_view;
 
-use helper_view::{HelperLive, StepsView};
 
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_PREVIEW_MADE: u32 = WM_APP + 2;
@@ -245,8 +243,6 @@ const ID_TOGGLE_LANGUAGE: isize = 46;
 const ID_PREVIEW_RELOAD: isize = 9047;
 const ID_PREVIEW_BROWSER: isize = 9048;
 const ID_PREVIEW_CLOSE: isize = 9049;
-/// The button that puts away a helper's steps from the panel on the right.
-const ID_STEPS_CLOSE: isize = 9072;
 const ID_PROVIDER_UP: isize = 9050;
 const ID_FOLDER_CHIP: isize = 9052;
 /// Under the dog of a session not begun yet: the button that switches the session's workspace.
@@ -304,7 +300,6 @@ const ID_TEXT_SIZE: isize = 9630; // ..+ TEXT_SIZES
 const ID_SKILL_TOGGLE: isize = 10000; // ..+ as many skills as there are
 const ID_MEMORY_REMOVE: isize = 10400; // ..+ as many notes as there are
 const ID_MODE_SELECT: isize = 9614;
-const ID_HELPER_SELECT: isize = 9627;
 const ID_KEY_REPLACE: isize = 9615;
 const ID_KEY_REMOVE: isize = 9616;
 const ID_ADVANCED: isize = 9617;
@@ -491,9 +486,6 @@ const M_DELETE_SESSION: usize = 152;
 const M_NEW_THERE: usize = 153;
 const M_PIN_SESSION: usize = 154;
 const M_PROVIDER: usize = 200; // and on
-/// The explore helper's model: the conversation's (at the base), then each connection [`Settings::helper_choices`] offers.
-const M_HELPER: usize = 9400; // ..+ HELPER_CHOICES
-const HELPER_CHOICES: usize = 64;
 const M_MODEL_CHOICE: usize = 9500; // and on
 
 /// What `/` offers, in this order.
@@ -854,9 +846,6 @@ enum Note {
     /// `served`: what a Straydog server says it runs (its /v1/models id), whatever name the connection asks for.
     Connected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool>, served: Option<String> },
     ConnectFailed(u64, String),
-    /// The explore helper's own connection is made ([`App::connect_helper`]), or why not.
-    HelperConnected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, ms: u64 },
-    HelperFailed { generation: u64, name: String, error: String, ms: u64 },
     /// What a Straydog said it can run here, and which Straydog it was.
     Catalog(PathBuf, Result<Catalog, String>),
     /// The report is written, or why not.
@@ -1118,12 +1107,6 @@ enum CardAct {
     OpenFile(u64, usize),
     /// All the files of an answer, on the Changes page.
     MoreFiles(u64),
-    /// Nothing: a line of a card that only says something.
-    None,
-    /// Stop the helper of this call, and it alone.
-    StopHelper(String),
-    /// Show the steps of the helper of this call in the panel on the right.
-    OpenHelper(String),
     /// A file of the workspace (from its root) in its own app, or shown in Explorer when it is a program.
     OpenPath(String),
     /// A file of the workspace (from its root), shown in Explorer.
@@ -1146,8 +1129,6 @@ struct CardSlot {
     start: i32,
     parts: Vec<CardPart>,
     tall: i32,
-    /// The call whose helper's card this row is of, and which row of it: the words of its first part are changed where they stand as the helper works (`helper_refresh`).
-    owner: Option<(String, usize)>,
 }
 
 /// What the trajectory page shows: the session's turns, which of them are open, and the rows of the table as that makes them.
@@ -1576,8 +1557,6 @@ struct Parked {
     /// What it has going or waiting in the background, as its agent last said, and when that was said.
     waiting: Waiting,
     waiting_taken: std::time::Instant,
-    /// The cards of its helpers at work, and when each was last heard from.
-    helpers: Vec<(Card, std::time::Instant)>,
 }
 
 #[derive(Clone)]
@@ -2322,8 +2301,6 @@ struct App {
     help_section: usize,
     theme_segments: [HWND; 3],
     mode_select: HWND,
-    /// The explore helper's model, on the Models and connections page.
-    helper_select: HWND,
     key_replace: HWND,
     key_remove: HWND,
     advanced_button: HWND,
@@ -2469,12 +2446,6 @@ struct App {
     waiting_times: Vec<(RECT, WaitRow)>,
     /// What a session opened beside a working one will connect with.
     provider: Option<(Arc<dyn Provider>, String, u64)>,
-    /// The explore helper's own model, where the settings name one and it is connected; what it was made from; the number of the last connection asked
-    /// for (an older one's result is dropped); and what the page says of it (and whether that is a problem).
-    helper: Option<(Arc<dyn Provider>, String, u64)>,
-    helper_for: Option<ProviderConfig>,
-    helper_generation: u64,
-    helper_said: (String, bool),
     /// What sessions said after they stopped being on screen, until they are opened.
     held_notices: HashMap<PathBuf, Vec<(String, Style)>>,
     /// Chats out of sight whose last turn failed, until they are opened.
@@ -2541,12 +2512,6 @@ struct App {
     preview_reload: HWND,
     preview_browser: HWND,
     preview_close: HWND,
-    /// The steps of a helper, shown in the panel on the right in place of what it showed ("Show its steps"): the page, its window, and the button that puts it away.
-    steps: Option<StepsView>,
-    steps_view: HWND,
-    steps_close: HWND,
-    /// The helpers at work in this session, by their call.
-    helpers_live: HashMap<String, HelperLive>,
     todos: Vec<serde_json::Value>,
     git: Option<GitInfo>,
     /// Web content is in this conversation, so a command that gets the network asks.
@@ -5369,16 +5334,7 @@ impl App {
         let first = self.insert_rtf(rtf::spacer_row(self.text_twips, self.text_twips, twips, theme::code_back(), (260, 0), false), None);
         if !parts.is_empty() {
             let start = text_start(self.transcript, first);
-            self.card_slots.push(CardSlot { start, parts, tall, owner: None });
-        }
-    }
-
-    /// A row of a helper's card that is changed as the helper works: `row` is its place among those of its call.
-    unsafe fn card_room_owned(&mut self, tall: i32, parts: Vec<CardPart>, call: &str, row: usize) {
-        let before = self.card_slots.len();
-        self.card_room(tall, parts);
-        if let Some(slot) = self.card_slots.get_mut(before) {
-            slot.owner = Some((call.to_string(), row));
+            self.card_slots.push(CardSlot { start, parts, tall });
         }
     }
 
@@ -5387,7 +5343,7 @@ impl App {
     unsafe fn write_card(&mut self, card: &Card) {
         let recording = !self.replaying;
         // (a question or a plan is for the person, and is seen: the view goes to it. The files an answer changed come under it, and the view goes there only if it was at the end; a notice is the same)
-        let attention = !matches!(card, Card::Files { .. } | Card::Notice { .. } | Card::Helper { .. });
+        let attention = !matches!(card, Card::Files { .. } | Card::Notice { .. });
         let at_the_end = recording && !self.opening && self.transcript_at_end();
         if recording {
             self.close_run();
@@ -5454,34 +5410,6 @@ impl App {
                     self.card_row(&[&row.title], 10, theme::accent(), 34, false);
                     self.card_row(&[&row.what], 11, theme::text(), 30, false);
                     self.card_row(&[&row.how], 10, if row.failed { theme::warn() } else { theme::muted() }, 44, false);
-                }
-                self.card_room(s(12), Vec::new());
-            }
-            Card::Helper { call, task, number, state } => {
-                // What a helper is doing, in a card of its own: its task in one line, and while it works where it is with Stop beside it and the last things it read or searched in rows that keep
-                // their height (so that they are changed where they stand); once it is over, how it went and the way to its steps.
-                self.card_row(&[" "], 6, theme::muted(), 80, true);
-                self.card_row(&[t("Helper")], 8, theme::muted(), 26, false);
-                self.card_room(s(26), vec![CardPart { text: task.clone(), kind: ButtonKind::Task, act: CardAct::None, width: 0, tip: task.clone() }]);
-                match state {
-                    cards::HelperState::Working { .. } => {
-                        let since = self.helpers_live.get(call).map_or(0, |live| live.told_at.elapsed().as_millis() as u64);
-                        let parts = self.helper_status_parts(call, state, since);
-                        self.card_room_owned(s(ds::size::CONTROL), parts, call, 0);
-                        for (at, line) in cards::helper_recent(state).into_iter().enumerate() {
-                            self.card_room_owned(s(22), vec![CardPart { text: line, kind: ButtonKind::Note, act: CardAct::None, width: 0, tip: String::new() }], call, at + 1);
-                        }
-                    }
-                    _ => {
-                        if let Some((words, good)) = cards::helper_outcome(state) {
-                            self.card_row(&[&words], 10, if good { theme::accent() } else { theme::warn() }, 40, false);
-                        }
-                        if number.is_some() {
-                            let show = t("Show its steps");
-                            let part = CardPart { text: show.to_string(), kind: ButtonKind::Secondary, act: CardAct::OpenHelper(call.clone()), width: text_width(self.fonts.strong, show) + s(ds::size::BUTTON_PADDING), tip: t("Show what it read and searched, in the panel on the right").to_string() };
-                            self.card_room(s(ds::size::CONTROL), vec![part]);
-                        }
-                    }
                 }
                 self.card_room(s(12), Vec::new());
             }
@@ -5574,8 +5502,6 @@ impl App {
                 _ => {}
             }
         }
-        // (a helper still at work when its turn is over is not)
-        changed |= self.helpers_settle();
         if changed {
             self.reset_composer_cue();
             self.reflow();
@@ -5803,9 +5729,6 @@ impl App {
             CardAct::OpenDiff(turn, at) => self.open_turn_diff(turn, at),
             CardAct::OpenFile(turn, at) => self.open_turn_file(turn, at),
             CardAct::MoreFiles(turn) => self.open_turn_diff(turn, 0),
-            CardAct::None => {}
-            CardAct::StopHelper(call) => self.helper_stop_pressed(&call),
-            CardAct::OpenHelper(call) => self.steps_open(&call),
             CardAct::OpenPath(path) => self.show_workspace_file(&path),
             CardAct::ShowPath(path) => self.open_workspace_file(&path, true),
         }
@@ -6907,7 +6830,7 @@ impl App {
         let bare = self.onboarding;
         // (a small window gives what it can to the conversation)
         let looking_at_changes = self.panel == Panel::Diff;
-        let squeezed = looking_at_changes || (chat && !bare && (self.previewing() || self.steps.is_some()) && width - s(ds::size::SIDEBAR_SMALL) < s(760));
+        let squeezed = looking_at_changes || (chat && !bare && self.previewing() && width - s(ds::size::SIDEBAR_SMALL) < s(760));
         let sidebar = if bare || (squeezed && !looking_at_changes) {
             0
         } else if let Some(chosen) = self.settings.sidebar_width {
@@ -6946,9 +6869,9 @@ impl App {
         // (always there while it is on and there is room: it is also where the engine's dashboard is reached from)
         let right = if !chat || bare {
             0
-        } else if (self.previewing() || self.steps.is_some()) && room >= s(760) {
+        } else if self.previewing() && room >= s(760) {
             (room / 2).max(s(380))
-        } else if !self.previewing() && (self.settings.right_panel || self.steps.is_some()) && room - s(ds::size::RIGHT_PANEL) >= s(RIGHT_NEEDS) {
+        } else if !self.previewing() && self.settings.right_panel && room - s(ds::size::RIGHT_PANEL) >= s(RIGHT_NEEDS) {
             s(ds::size::RIGHT_PANEL)
         } else {
             0
@@ -6977,16 +6900,11 @@ impl App {
                 ShowWindow(button, SW_HIDE);
             }
         }
-        if self.steps.is_none() || right == 0 {
-            for window in [self.steps_view, self.steps_close] {
-                ShowWindow(window, SW_HIDE);
-            }
-        }
         if right > 0 {
             self.layout_right(&mut shapes, width - right + s(ds::size::RIGHT_GAP), right - 2 * s(ds::size::RIGHT_GAP), height);
         }
         // (no switch for what could not show)
-        let toggles = chat && !bare && (self.previewing() || self.steps.is_some() || room - s(ds::size::RIGHT_PANEL) >= s(RIGHT_NEEDS));
+        let toggles = chat && !bare && (self.previewing() || room - s(ds::size::RIGHT_PANEL) >= s(RIGHT_NEEDS));
         show(self.right_toggle, toggles);
         // (the terminal's is there in every session, a new one too: it is the way to a shell)
         show(self.terminal_toggle, chat && !bare);
@@ -7713,7 +7631,7 @@ impl App {
         all.push(self.vision_delete);
         all.extend(self.read_folder_remove.iter().copied());
         all.extend([self.read_folder_add, self.read_folder_stop]);
-        all.extend([self.toggle_thinking, self.toggle_safe, self.toggle_web, self.toggle_code_mode, self.toggle_compact, self.toggle_updates, self.toggle_straydog_updates, self.toggle_remember, self.toggle_keep, self.toggle_language, self.mode_select, self.helper_select, self.key_replace, self.key_remove, self.advanced_button, self.variable_toggle, self.mcp_import, self.setup_again, self.remove_all]);
+        all.extend([self.toggle_thinking, self.toggle_safe, self.toggle_web, self.toggle_code_mode, self.toggle_compact, self.toggle_updates, self.toggle_straydog_updates, self.toggle_remember, self.toggle_keep, self.toggle_language, self.mode_select, self.key_replace, self.key_remove, self.advanced_button, self.variable_toggle, self.mcp_import, self.setup_again, self.remove_all]);
         all
     }
 
@@ -8038,11 +7956,6 @@ impl App {
                     connections.used.extend([self.provider_up, self.provider_down]);
                 }
                 connections.buttons(0, &[self.buttons[2]]);
-                connections.section(t("Looking across files"));
-                connections.select(t("Model for explore"), self.helper_select);
-                let (said, problem) = self.helper_said.clone();
-                let words = if said.is_empty() { t(HELPER_WORDS).to_string() } else { said };
-                connections.note(&words, if problem { theme::bad() } else { theme::muted() });
 
                 let chosen_x = list_width + gap;
                 let mut chosen = Form::column(chosen_x, form.width - chosen_x, top, form.fonts, form.dpi);
@@ -8775,7 +8688,6 @@ impl App {
         self.preview_loaded = 0;
         self.preview_gone = false;
         self.preview_blocked = 0;
-        self.steps = None;
         self.preview_url = Some(address.clone());
         if let Some(shown) = &self.preview {
             if let Err(error) = shown.navigate(&address) {
@@ -8824,7 +8736,6 @@ impl App {
         self.preview_written = preview::newest_beside(&file);
         self.preview_loaded = 0;
         self.preview_gone = false;
-        self.steps = None;
         self.preview_file = Some(file.clone());
         self.preview_root = Some(root.clone());
         self.preview_blocked = 0;
@@ -9129,10 +9040,6 @@ impl App {
     unsafe fn layout_right(&mut self, shapes: &mut Vec<Shape>, x: i32, width: i32, height: i32) {
         if self.previewing() {
             self.layout_preview(shapes, x, width, height);
-            return;
-        }
-        if self.steps.is_some() {
-            self.layout_steps(shapes, x, width, height);
             return;
         }
         let dpi = self.dpi;
@@ -10809,7 +10716,6 @@ impl App {
         }
         let mode = self.current_mode();
         set_text(self.mode_select, t(MODES.iter().find(|(known, _)| *known == mode).map_or("", |(_, name)| name)));
-        set_text(self.helper_select, self.settings.helper_provider().map_or(t("The model in use"), |provider| provider.name.as_str()));
         set_text(self.toggle_language, match self.settings.language.as_str() {
             "ja" => t("Japanese, always"),
             "en" => t("English, always"),
@@ -12393,9 +12299,6 @@ impl App {
         if let Some((provider, model, window)) = &self.provider {
             let _ = handle.commands.send(Command::Provider(provider.clone(), model.clone(), *window));
         }
-        if self.helper.is_some() {
-            let _ = handle.commands.send(Command::HelperProvider(self.helper.clone()));
-        }
         (handle, events)
     }
 
@@ -12478,7 +12381,6 @@ impl App {
         let (handle, events) = self.spawn_agent();
         let agent = std::mem::replace(&mut self.agent, handle);
         let events = std::mem::replace(&mut self.events, events);
-        let helpers = self.take_live_helpers();
         self.parked.push(Parked {
             path: self.current_session.clone(),
             workspace: self.workspace.clone(),
@@ -12506,7 +12408,6 @@ impl App {
             woken: std::mem::take(&mut self.woken_turn),
             waiting: std::mem::take(&mut self.waiting),
             waiting_taken: self.waiting_taken,
-            helpers,
         });
         self.running = false;
         self.stop_asked = false;
@@ -12583,11 +12484,8 @@ impl App {
             let shown = crate::mask::hide_keys(&self.answer).into_owned();
             self.append_answer(&shown);
         }
-        // (the helpers it has at work have their cards, and are not rows of the calls)
-        let helping: Vec<String> = parked.helpers.iter().filter_map(|(card, _)| card.helper_call().map(str::to_string)).collect();
-        self.restore_live_helpers(parked.helpers);
         // (the calls it has under way, which its file does not know of yet)
-        let running: Vec<RunEntry> = self.tools_running.iter().filter(|(id, (tool, _))| !cards::is_asking(tool) && !helping.iter().any(|call| call == *id)).map(|(id, (tool, summary))| RunEntry::running(id.clone(), tool.clone(), summary.clone())).collect();
+        let running: Vec<RunEntry> = self.tools_running.iter().filter(|(_, (tool, _))| !cards::is_asking(tool)).map(|(id, (tool, summary))| RunEntry::running(id.clone(), tool.clone(), summary.clone())).collect();
         if self.settings.compact_tools && !running.is_empty() {
             let at = self.open_run();
             self.runs[at].entries = running;
@@ -13893,9 +13791,6 @@ impl App {
                 if self.settings.active == self.settings.providers[at].name {
                     self.settings.active = provider.name.clone();
                 }
-                if self.settings.helper == self.settings.providers[at].name {
-                    self.settings.helper = provider.name.clone();
-                }
                 self.settings.providers[at] = provider;
             }
             None => {
@@ -13905,8 +13800,6 @@ impl App {
         }
         self.save();
         self.fill_providers();
-        // (the helper's own connection may be the one changed)
-        self.connect_helper();
         match left_behind {
             Some(words) => self.problem_in_panel(&words),
             None => self.say_in_panel(t("Saved.")),
@@ -13920,41 +13813,6 @@ impl App {
         if starts_the_engine(self.engine_waits, self.setup_holds_off_the_engine(), self.engine_failed_at.map(|at| at.elapsed())) {
             self.connect();
         }
-    }
-
-    /// Connects the model explore's helper reads with, where the settings name another connection than the one in use, and hands it to every agent; with
-    /// none, or until it is connected, or if it cannot be, the helper reads with the conversation's model. One that is connected already, from the same
-    /// settings, is kept.
-    unsafe fn connect_helper(&mut self) {
-        let wanted = self.settings.helper_provider().cloned();
-        if wanted.is_some() && wanted == self.helper_for && self.helper.is_some() {
-            return;
-        }
-        self.helper_generation += 1;
-        self.set_helper(None);
-        self.helper_for = wanted.clone();
-        self.helper_said = (String::new(), false);
-        let Some(provider) = wanted else { return };
-        self.helper_said = (tf("Connecting {0}.", &[&provider.name]), false);
-        let (poster, generation) = (self.poster.clone(), self.helper_generation);
-        std::thread::spawn(move || {
-            let began = std::time::Instant::now();
-            let result = helper_client(&provider);
-            let ms = began.elapsed().as_millis() as u64;
-            poster.send(match result {
-                Ok((client, model, window)) => Note::HelperConnected { generation, provider: client, model, window, ms },
-                Err(error) => Note::HelperFailed { generation, name: provider.name.clone(), error, ms },
-            });
-        });
-    }
-
-    /// The helper's model for every agent, the ones on screen and the ones parked, and for those still to come.
-    fn set_helper(&mut self, helper: Option<(Arc<dyn Provider>, String, u64)>) {
-        for parked in &self.parked {
-            let _ = parked.agent.commands.send(Command::HelperProvider(helper.clone()));
-        }
-        let _ = self.agent.commands.send(Command::HelperProvider(helper.clone()));
-        self.helper = helper;
     }
 
     /// Starts using the active provider: stops what the last one needed and connects on another thread.
@@ -14320,9 +14178,7 @@ impl App {
         set_text(self.transcript, "");
         self.last_answer.clear();
         // (what the panel on the right showed of the session before is of it)
-        self.steps = None;
         self.timeline_session_changed();
-        self.helpers_live.clear();
         self.shown.clear();
         self.answers.clear();
         self.user_cards.clear();
@@ -14408,7 +14264,7 @@ impl App {
                         self.mark_answer(text, &written_words(message), Some(index));
                     }
                     for call in message.tool_calls.iter().flatten() {
-                        // A question put to the person, a plan and a helper's look are cards of their own, with what came of them.
+                        // A question put to the person and a plan are cards of their own, with what came of them.
                         if let Some((_, card)) = kept_cards.iter().find(|(id, _)| *id == call.id) {
                             self.flush_told_calls(&mut told);
                             self.write_card(card);
@@ -14480,18 +14336,6 @@ impl App {
             Event::ToolEnded { id, .. } => {
                 parked.tools_running.remove(&id);
             }
-            Event::HelperStarted { id, task, file, .. } => {
-                let number = file.as_deref().and_then(|name| session::helper_number(Path::new(name)));
-                parked.helpers.push((Card::helper_begun(&id, &task, number), std::time::Instant::now()));
-            }
-            Event::HelperStep { id, step, most, tool, summary, tokens, elapsed } => {
-                if let Some((card, told_at)) = parked.helpers.iter_mut().find(|(card, _)| card.helper_call() == Some(id.as_str())) {
-                    card.helper_step(step, most, &tool, &summary, tokens, elapsed.as_millis() as u64);
-                    *told_at = std::time::Instant::now();
-                }
-            }
-            // (a helper that ended while it was out of sight is in the file the session is shown from)
-            Event::HelperEnded { id, .. } => parked.helpers.retain(|(card, _)| card.helper_call() != Some(id.as_str())),
             Event::TurnStarted => parked.running = true,
             Event::Woken(_) => {
                 parked.running = true;
@@ -14903,22 +14747,11 @@ impl App {
                     self.tools_running.insert(id, (tool, summary));
                 }
             }
-            // (a look by a helper takes minutes: its card says what it is on, and how long it has gone on)
-            Event::HelperStarted { id, task, file, .. } => self.helper_begin(id, task, file),
-            Event::HelperStep { id, step, most, tool, summary, tokens, elapsed } => self.helper_step_told(&id, step, most, &tool, &summary, tokens, elapsed),
             // (a program's call: the timeline has it, above; the conversation shows the program's call as one)
             Event::ProgramStep { .. } => {}
-            Event::HelperEnded { id, how, steps, files, tokens, elapsed, helper } => self.helper_end_told(&id, &how, steps, files, tokens, elapsed, helper.map(|helper| helper.number)),
             Event::ToolEnded { id, .. } if self.tools_running.get(&id).is_some_and(|(tool, _)| cards::is_asking(tool)) => {
                 self.tools_running.remove(&id);
                 if self.tools_running.is_empty() && !self.waits_for_person() {
-                    self.set_activity(t("Thinking…").into());
-                }
-            }
-            // (a helper's call has its card: what the call came to is said there, and not in a row of the calls)
-            Event::ToolEnded { id, .. } if self.tools_running.get(&id).is_some_and(|(tool, _)| tool == "explore") && self.has_helper_card(&id) => {
-                self.tools_running.remove(&id);
-                if self.tools_running.is_empty() || !self.group_live_tools {
                     self.set_activity(t("Thinking…").into());
                 }
             }
@@ -15318,8 +15151,6 @@ impl App {
                 }
                 self.provider = Some((provider.clone(), model.clone(), window));
                 let _ = self.agent.commands.send(Command::Provider(provider, model, window));
-                // (which connection is the helper's own depends on the one in use)
-                self.connect_helper();
                 self.update_status();
                 self.send_effort();
                 if !self.attachments.is_empty() || self.queued.iter().any(|item| !item.images.is_empty()) {
@@ -15395,23 +15226,7 @@ impl App {
                 self.engine = Some(started);
             }
             // Dropped, it stops: the person moved on while it started.
-            Note::HelperConnected { generation, provider, model, window, ms } if generation == self.helper_generation => {
-                let outcome = format!("ok: {model}, {window} tokens");
-                self.helper_said = (tf("Explore reads with {0}.", &[&model]), false);
-                self.set_helper(Some((provider, model, window)));
-                let _ = self.agent.commands.send(Command::Connection { at: dogmind_agent::trajectory::now(), what: "helper".into(), ms, outcome });
-                if self.panel == Panel::Providers {
-                    self.layout();
-                }
-            }
-            Note::HelperFailed { generation, name, error, ms } if generation == self.helper_generation => {
-                self.helper_said = (tf("{0} could not be reached, and explore reads with the model in use: {1}", &[&name, &error]), true);
-                let _ = self.agent.commands.send(Command::Connection { at: dogmind_agent::trajectory::now(), what: "helper".into(), ms, outcome: format!("failed: {error}") });
-                if self.panel == Panel::Providers {
-                    self.layout();
-                }
-            }
-            Note::EngineStarted(..) | Note::Status(..) | Note::Models(..) | Note::Connected { .. } | Note::ConnectFailed(..) | Note::HelperConnected { .. } | Note::HelperFailed { .. } => {}
+            Note::EngineStarted(..) | Note::Status(..) | Note::Models(..) | Note::Connected { .. } | Note::ConnectFailed(..) => {}
             Note::Attached { path, result } => self.file_attached(path, result),
             Note::Thumb { path, room, decoded } => self.thumb_came(path, room, decoded),
             Note::Sessions(mut sessions) => {
@@ -16124,9 +15939,6 @@ impl App {
             (Panel::Providers, 3) => {
                 if let Some(at) = self.selected_provider.filter(|&at| at < self.settings.providers.len() && self.settings.providers.len() > 1) {
                     let gone = self.settings.providers.remove(at);
-                    if gone.name == self.settings.helper {
-                        self.settings.helper.clear();
-                    }
                     let left_behind = settings::remove_key(crate::keys::store(), &gone.api_key);
                     let was_active = gone.name == self.settings.active;
                     if was_active {
@@ -16139,7 +15951,6 @@ impl App {
                     if was_active {
                         self.connect();
                     }
-                    self.connect_helper();
                     // (the connection is gone either way: what could not go with it is told, where a person looks)
                     if let Some(words) = left_behind {
                         if self.panel == Panel::Chat { self.say(&words) } else { self.problem_in_panel(&words) }
@@ -16409,7 +16220,6 @@ impl App {
             (self.preview_reload, t("Reload")),
             (self.preview_browser, t("Open in browser")),
             (self.preview_close, t("Close the preview")),
-            (self.steps_close, t("Close the steps")),
             (self.find_previous, t("Previous")),
             (self.find_next, t("Next")),
             (self.find_close, t("Close")),
@@ -16528,14 +16338,6 @@ impl App {
                 set_text(self.kind_chip, t(self.kind.label()));
                 let shown = ProviderConfig { name: get_text(self.fields[0]), kind: self.kind, base_url: String::new(), model: String::new(), api_key: String::new() };
                 self.show_provider_fields(&shown);
-            }
-            _ if (M_HELPER..M_HELPER + HELPER_CHOICES).contains(&id) => {
-                let offered = self.settings.helper_choices();
-                self.settings.helper = if id == M_HELPER { String::new() } else { offered.get(id - M_HELPER - 1).cloned().unwrap_or_default() };
-                self.save();
-                self.connect_helper();
-                self.update_toggles();
-                self.layout();
             }
             _ if id >= M_PROVIDER && id - M_PROVIDER < self.settings.providers.len() => {
                 self.settings.active = self.settings.providers[id - M_PROVIDER].name.clone();
@@ -18057,7 +17859,6 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         WM_TIMER if wparam == TIMER_DOTS => {
             app.rate_tick();
             app.run_tick();
-            app.helper_tick();
             app.timeline_tick();
             app.spinner_tick();
             0
@@ -18245,7 +18046,6 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     }
                 }
                 ID_PREVIEW_CLOSE => app.close_preview(),
-                ID_STEPS_CLOSE => app.steps_close(),
                 ID_FIND_PREVIOUS => app.find_go(false),
                 ID_FIND_NEXT => app.find_go(true),
                 ID_FIND_CLOSE => app.close_find(),
@@ -18341,13 +18141,6 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 }
                 _ if (ID_THEME_SEGMENT..ID_THEME_SEGMENT + 3).contains(&id) => {
                     app.on_menu(M_THEME + (id - ID_THEME_SEGMENT) as usize);
-                    app.update_toggles();
-                }
-                ID_HELPER_SELECT => {
-                    let offered = app.settings.helper_choices();
-                    let chosen = app.settings.helper_provider().and_then(|provider| offered.iter().position(|name| *name == provider.name)).map_or(0, |at| at + 1);
-                    let names: Vec<&str> = std::iter::once("The model in use").chain(offered.iter().map(String::as_str)).take(HELPER_CHOICES).collect();
-                    app.choices(app.helper_select, M_HELPER, &names, chosen);
                     app.update_toggles();
                 }
                 ID_MODE_SELECT => {
@@ -18665,13 +18458,6 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
     }
     if message.message == WM_LBUTTONDOWN {
         keys_in_use(false);
-    }
-    if message.message == WM_MOUSEWHEEL && app.panel == Panel::Chat && app.steps.is_some() {
-        let (x, y) = ((message.lParam & 0xFFFF) as i16 as i32, ((message.lParam >> 16) & 0xFFFF) as i16 as i32);
-        if WindowFromPoint(POINT { x, y }) == app.steps_view {
-            app.steps_wheel(message.wParam);
-            return true;
-        }
     }
     if (message.message == WM_MOUSEWHEEL || message.message == WM_MOUSEHWHEEL) && app.timeline_shown() {
         let (x, y) = ((message.lParam & 0xFFFF) as i16 as i32, ((message.lParam >> 16) & 0xFFFF) as i16 as i32);
@@ -19032,8 +18818,6 @@ fn hidden_shown(event: Event) -> Event {
     let event = keys_hidden(event);
     match event {
         Event::ToolStarted { id, tool, summary } if markdown::has_marks(&summary) => Event::ToolStarted { id, tool, summary: markdown::show_hidden(&summary).into_owned() },
-        Event::HelperStarted { id, task, most, file } if markdown::has_marks(&task) => Event::HelperStarted { id, task: markdown::show_hidden(&task).into_owned(), most, file },
-        Event::HelperStep { id, step, most, tool, summary, tokens, elapsed } if markdown::has_marks(&summary) => Event::HelperStep { id, step, most, tool, summary: markdown::show_hidden(&summary).into_owned(), tokens, elapsed },
         Event::ProgramStep { id, call, tool, summary } if markdown::has_marks(&summary) => Event::ProgramStep { id, call, tool, summary: markdown::show_hidden(&summary).into_owned() },
         Event::ToolEnded { id, ok, declined, elapsed, output, images } if markdown::has_marks(&output) => Event::ToolEnded { id, ok, declined, elapsed, output: markdown::show_hidden(&output).into_owned(), images },
         other => other,
@@ -19047,10 +18831,7 @@ fn keys_hidden(event: Event) -> Event {
     };
     match event {
         Event::ToolStarted { id, tool, summary } => Event::ToolStarted { id, tool, summary: hide(summary) },
-        Event::HelperStarted { id, task, most, file } => Event::HelperStarted { id, task: hide(task), most, file },
-        Event::HelperStep { id, step, most, tool, summary, tokens, elapsed } => Event::HelperStep { id, step, most, tool, summary: hide(summary), tokens, elapsed },
         Event::ProgramStep { id, call, tool, summary } => Event::ProgramStep { id, call, tool, summary: hide(summary) },
-        Event::HelperEnded { id, how: agent::HelperEnd::Failed(why), steps, files, tokens, elapsed, helper } => Event::HelperEnded { id, how: agent::HelperEnd::Failed(hide(why)), steps, files, tokens, elapsed, helper },
         Event::ToolEnded { id, ok, declined, elapsed, output, images } => Event::ToolEnded { id, ok, declined, elapsed, output: hide(output), images },
         other => other,
     }
@@ -19185,6 +18966,7 @@ pub(crate) fn tool_name(tool: &str) -> &str {
         "web_search" => "Web search",
         "web_read" => "Read the web",
         "check_page" => "Check a page",
+        // (no longer a tool: as older versions' calls show in the sessions they kept)
         "explore" => "Look into",
         "run_code" => "Run a program",
         "describe_tools" => "Describe tools",
@@ -19565,13 +19347,9 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         let class = WNDCLASSW { lpfnWndProc: Some(diff_procedure), hInstance: instance, lpszClassName: diff_class.as_ptr(), hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), ..std::mem::zeroed() };
         RegisterClassW(&class);
         let diff_view = CreateWindowExW(0, diff_class.as_ptr(), std::ptr::null(), WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0, window, std::ptr::null_mut(), instance, std::ptr::null());
-        let steps_class = wide("DogSteps");
-        let class = WNDCLASSW { lpfnWndProc: Some(helper_view::steps_procedure), hInstance: instance, lpszClassName: steps_class.as_ptr(), hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), ..std::mem::zeroed() };
-        RegisterClassW(&class);
         let slider_class = wide("DogSlider");
         let class = WNDCLASSW { lpfnWndProc: Some(model_slider_procedure), hInstance: instance, lpszClassName: slider_class.as_ptr(), hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), ..std::mem::zeroed() };
         RegisterClassW(&class);
-        let steps_view = CreateWindowExW(0, steps_class.as_ptr(), std::ptr::null(), WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP, 0, 0, 0, 0, window, std::ptr::null_mut(), instance, std::ptr::null());
         let (modal_class, pane_class) = (wide("DogModal"), wide("DogPane"));
         for name in [&modal_class, &pane_class] {
             let class = WNDCLASSW { lpfnWndProc: Some(modal_procedure), hInstance: instance, lpszClassName: name.as_ptr(), hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), ..std::mem::zeroed() };
@@ -19709,7 +19487,6 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             help_section: 0,
             theme_segments: std::array::from_fn(|at| make_button(pane, ID_THEME_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
             mode_select: make_button(pane, ID_MODE_SELECT, "", ButtonKind::Select, theme::background()),
-            helper_select: make_button(pane, ID_HELPER_SELECT, "", ButtonKind::Select, theme::background()),
             key_replace: make_button(pane, ID_KEY_REPLACE, "", ButtonKind::Secondary, theme::background()),
             key_remove: make_button(pane, ID_KEY_REMOVE, "", ButtonKind::Secondary, theme::background()),
             advanced_button: make_button(pane, ID_ADVANCED, "", ButtonKind::Ghost, theme::background()),
@@ -19822,10 +19599,6 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             waiting_hits: Vec::new(),
             waiting_times: Vec::new(),
             provider: None,
-            helper: None,
-            helper_for: None,
-            helper_generation: 0,
-            helper_said: (String::new(), false),
             held_notices: HashMap::new(),
             failed_sessions: HashSet::new(),
             turn_failed: false,
@@ -19873,10 +19646,6 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             preview_reload: make_button(window, ID_PREVIEW_RELOAD, "rotate-cw", ButtonKind::Icon, theme::sidebar()),
             preview_browser: make_button(window, ID_PREVIEW_BROWSER, "external-link", ButtonKind::Icon, theme::sidebar()),
             preview_close: make_button(window, ID_PREVIEW_CLOSE, "x", ButtonKind::Icon, theme::sidebar()),
-            steps: None,
-            steps_view,
-            steps_close: make_button(window, ID_STEPS_CLOSE, "x", ButtonKind::Icon, theme::sidebar()),
-            helpers_live: HashMap::new(),
             todos: Vec::new(),
             git: None,
             web_seen: false,
@@ -20340,9 +20109,6 @@ mod read_folder_words_tests {
     }
 }
 
-/// What the page says of the explore helper's model while nothing is to be said of its connection.
-const HELPER_WORDS: &str = "The explore tool's helper reads files and reports what it found. Another model here leaves the conversation's model and its cache alone; a cloud model is sent what the helper reads.";
-
 /// A Claude connection's client, its model and that model's context.
 fn anthropic_client(provider: &ProviderConfig) -> Result<(Anthropic, String, u64), String> {
     let key = provider.key()?.ok_or(t("Claude needs an API key"))?;
@@ -20363,29 +20129,6 @@ fn described(mut client: Client) -> Result<(Client, llm::ServerInfo), String> {
     client.app_role = info.app_role();
     client.vision = info.vision;
     Ok((client, info))
-}
-
-/// The explore helper's own connection: its provider, model and context. A server is not waited for while it loads; it is used once it answers.
-fn helper_client(provider: &ProviderConfig) -> Result<(Arc<dyn Provider>, String, u64), String> {
-    match provider.kind {
-        Kind::Anthropic => anthropic_client(provider).map(|(client, model, window)| (Arc::new(client) as Arc<dyn Provider>, model, window)),
-        Kind::Server => {
-            let (client, info) = described(Client::new(&provider.base_url, provider.key()?)?)?;
-            let model = if provider.model.is_empty() { info.model } else { provider.model.clone() };
-            Ok((Arc::new(client), model, info.context))
-        }
-        Kind::Codex => {
-            crate::machine::refresh_path();
-            let client = Codex::default();
-            let model = if provider.model.is_empty() {
-                client.models().map_err(|error| error.to_string())?.into_iter().next().ok_or_else(|| t("this plan offers no models").to_string())?
-            } else {
-                provider.model.clone()
-            };
-            Ok((Arc::new(client), model, codex::context_fallback()))
-        }
-        Kind::Embedded => Err(t("the PC's own engine is the conversation's").to_string()),
-    }
 }
 
 #[cfg(test)]
