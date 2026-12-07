@@ -968,8 +968,6 @@ impl Gate {
             "show_diff" | "todo" | "present" | "skill" | "remember" | "forget" | "command_status" | "command_stop" | "wake_at" | "check_page" | "ask_user" | "submit_plan" | "set_goal" | "goal_status" | "finish_goal" => Verdict::Allow,
             // (what the servers said of their tools, which the hub holds)
             crate::prompt::DESCRIBE_TOOLS => Verdict::Allow,
-            // (its own calls are each through this gate, and it has only the looking ones)
-            "explore" => Verdict::Allow,
             // (so are a program's: it does nothing but call tools, and each call is judged on its own)
             "run_code" if self.code_mode => Verdict::Allow,
             "web_read" => Verdict::Allow,

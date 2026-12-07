@@ -65,11 +65,9 @@ use crate::markdown;
 use crate::settings::{self, Kind, ProviderConfig, Settings, TEXT_SIZES};
 
 mod files_panel;
-mod helper_view;
 mod term_panel;
 mod timeline_view;
 
-use helper_view::{HelperLive, StepsView};
 
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_PREVIEW_MADE: u32 = WM_APP + 2;
@@ -245,8 +243,6 @@ const ID_TOGGLE_LANGUAGE: isize = 46;
 const ID_PREVIEW_RELOAD: isize = 9047;
 const ID_PREVIEW_BROWSER: isize = 9048;
 const ID_PREVIEW_CLOSE: isize = 9049;
-/// The button that puts away a helper's steps from the panel on the right.
-const ID_STEPS_CLOSE: isize = 9072;
 const ID_PROVIDER_UP: isize = 9050;
 const ID_FOLDER_CHIP: isize = 9052;
 /// Under the dog of a session not begun yet: the button that switches the session's workspace.
@@ -304,7 +300,6 @@ const ID_TEXT_SIZE: isize = 9630; // ..+ TEXT_SIZES
 const ID_SKILL_TOGGLE: isize = 10000; // ..+ as many skills as there are
 const ID_MEMORY_REMOVE: isize = 10400; // ..+ as many notes as there are
 const ID_MODE_SELECT: isize = 9614;
-const ID_HELPER_SELECT: isize = 9627;
 const ID_KEY_REPLACE: isize = 9615;
 const ID_KEY_REMOVE: isize = 9616;
 const ID_ADVANCED: isize = 9617;
@@ -491,9 +486,6 @@ const M_DELETE_SESSION: usize = 152;
 const M_NEW_THERE: usize = 153;
 const M_PIN_SESSION: usize = 154;
 const M_PROVIDER: usize = 200; // and on
-/// The explore helper's model: the conversation's (at the base), then each connection [`Settings::helper_choices`] offers.
-const M_HELPER: usize = 9400; // ..+ HELPER_CHOICES
-const HELPER_CHOICES: usize = 64;
 const M_MODEL_CHOICE: usize = 9500; // and on
 
 /// What `/` offers, in this order.
@@ -746,8 +738,17 @@ fn effort_offered(model: &str, known: Option<&str>) -> bool {
     !(is_qwen4(model) && known == Some("medium"))
 }
 
-/// The model the efforts are named for: the active provider's setting, or, where that is empty, the one the connection settled on.
-fn model_of_effort<'a>(settings: &'a Settings, connected: &'a str) -> &'a str {
+/// Whether a model's name is one of those whose efforts are named their own way (Qwen4, DeepSeek) or Qwen3.8, which Straydog runs.
+fn known_model(model: &str) -> bool {
+    is_qwen4(model) || is_deepseek(model) || model.to_ascii_lowercase().contains("qwen3")
+}
+
+/// The model the efforts are named for: what a Straydog server says it runs, where that is a model known here (a connection set to the name "Straydog"
+/// showed Qwen4 a Medium it has not); else the active provider's setting, or, where that is empty, the one the connection settled on.
+fn model_of_effort<'a>(settings: &'a Settings, connected: &'a str, served: Option<&'a str>) -> &'a str {
+    if let Some(served) = served.filter(|served| known_model(served)) {
+        return served;
+    }
     settings.active_provider().map(|provider| provider.model.as_str()).filter(|model| !model.is_empty()).unwrap_or(connected)
 }
 
@@ -842,12 +843,11 @@ enum Note {
     /// The models the provider just connected to offers.
     Models(u64, Vec<String>),
     EngineStarted(u64, Engine),
-    Connected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool> },
+    /// `served`: what a Straydog server says it runs (its /v1/models id), whatever name the connection asks for.
+    Connected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool>, served: Option<String> },
     ConnectFailed(u64, String),
-    /// The explore helper's own connection is made ([`App::connect_helper`]), or why not.
-    HelperConnected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, ms: u64 },
-    HelperFailed { generation: u64, name: String, error: String, ms: u64 },
-    Catalog(Result<Catalog, String>),
+    /// What a Straydog said it can run here, and which Straydog it was.
+    Catalog(PathBuf, Result<Catalog, String>),
     /// The report is written, or why not.
     Report(Result<PathBuf, String>),
     /// What was left on this PC is gone, but for what this says.
@@ -1107,12 +1107,6 @@ enum CardAct {
     OpenFile(u64, usize),
     /// All the files of an answer, on the Changes page.
     MoreFiles(u64),
-    /// Nothing: a line of a card that only says something.
-    None,
-    /// Stop the helper of this call, and it alone.
-    StopHelper(String),
-    /// Show the steps of the helper of this call in the panel on the right.
-    OpenHelper(String),
     /// A file of the workspace (from its root) in its own app, or shown in Explorer when it is a program.
     OpenPath(String),
     /// A file of the workspace (from its root), shown in Explorer.
@@ -1135,8 +1129,6 @@ struct CardSlot {
     start: i32,
     parts: Vec<CardPart>,
     tall: i32,
-    /// The call whose helper's card this row is of, and which row of it: the words of its first part are changed where they stand as the helper works (`helper_refresh`).
-    owner: Option<(String, usize)>,
 }
 
 /// What the trajectory page shows: the session's turns, which of them are open, and the rows of the table as that makes them.
@@ -1565,8 +1557,6 @@ struct Parked {
     /// What it has going or waiting in the background, as its agent last said, and when that was said.
     waiting: Waiting,
     waiting_taken: std::time::Instant,
-    /// The cards of its helpers at work, and when each was last heard from.
-    helpers: Vec<(Card, std::time::Instant)>,
 }
 
 #[derive(Clone)]
@@ -1670,13 +1660,36 @@ struct Form {
     first_section: bool,
     /// What the row being laid out needs beyond its control's height, for a label of several lines: `end_row` adds it.
     extra: i32,
+    /// Where in the page the column's left edge is: its windows are put there at once, and never moved when the page adopts it (a window moved twice
+    /// in each layout drew itself twice, and the page flickered).
+    left: i32,
 }
 
 impl Form {
+    /// A column built on its own ([`Form::column`]), its left edge in this page: its shapes move there with it (its windows are there already), and the
+    /// page is as tall as the taller of the two.
+    fn adopt(&mut self, column: Form) {
+        let by = column.left;
+        self.shapes.extend(column.shapes.into_iter().map(|shape| shape.moved(by)));
+        self.used.extend(column.used);
+        self.end_toggles.extend(column.end_toggles.into_iter().map(|(window, area)| (window, RECT { left: area.left + by, right: area.right + by, ..area })));
+        self.y = self.y.max(column.y);
+    }
+
     fn new(width: i32, top: i32, fonts: Fonts, dpi: u32) -> Form {
         let stacked = width < scale(dpi, ds::size::STACK_BELOW);
         let label = scale(dpi, ds::size::LABEL_WIDTH).min(width * 42 / 100);
-        Form { shapes: Vec::new(), used: Vec::new(), end_toggles: Vec::new(), y: top, width, stacked, label, fonts, dpi, first_section: true, extra: 0 }
+        Form { shapes: Vec::new(), used: Vec::new(), end_toggles: Vec::new(), y: top, width, stacked, label, fonts, dpi, first_section: true, extra: 0, left: 0 }
+    }
+
+    /// A column of a page whose left edge is `left` in it.
+    fn column(left: i32, width: i32, top: i32, fonts: Fonts, dpi: u32) -> Form {
+        Form { left, ..Form::new(width, top, fonts, dpi) }
+    }
+
+    /// A window put where the column says, in the page.
+    unsafe fn put(&self, window: HWND, x: i32, y: i32, width: i32, height: i32) {
+        place(window, self.left + x, y, width, height);
     }
 
     fn s(&self, value: i32) -> i32 {
@@ -1734,7 +1747,7 @@ impl Form {
     unsafe fn control(&mut self, words: &str, window: HWND, width: i32) {
         let height = self.s(ds::size::CONTROL);
         self.label(words, height);
-        place(window, self.value_x(), self.y, width.min(self.width - self.value_x()), height);
+        self.put(window, self.value_x(), self.y, width.min(self.width - self.value_x()), height);
         self.used.push(window);
         self.end_row(height);
     }
@@ -1748,7 +1761,7 @@ impl Form {
         let height = self.s(ds::size::CONTROL);
         self.label(words, height);
         let (across, tall) = (self.s(ds::size::TOGGLE_WIDTH), self.s(ds::size::TOGGLE_HEIGHT));
-        place(window, self.value_x(), self.y + (height - tall) / 2, across, tall);
+        self.put(window, self.value_x(), self.y + (height - tall) / 2, across, tall);
         self.used.push(window);
         self.end_row(height);
     }
@@ -1757,7 +1770,7 @@ impl Form {
     unsafe fn button_centered(&mut self, window: HWND) {
         let height = self.s(ds::size::CONTROL);
         let across = (text_width(self.fonts.strong, &get_text(window)) + self.s(ds::space::XXL)).max(self.s(80)).min(self.width);
-        place(window, (self.width - across) / 2, self.y, across, height);
+        self.put(window, (self.width - across) / 2, self.y, across, height);
         self.used.push(window);
         self.y += height + self.s(ds::space::S);
     }
@@ -1765,7 +1778,7 @@ impl Form {
     /// A link (a button that looks like words) in the middle of the page, as wide as its words need.
     unsafe fn link_centered(&mut self, window: HWND) {
         let across = text_width(self.fonts.small, &get_text(window)) + self.s(ds::space::L);
-        place(window, (self.width - across) / 2, self.y, across, self.s(ds::size::LINK));
+        self.put(window, (self.width - across) / 2, self.y, across, self.s(ds::size::LINK));
         self.used.push(window);
         self.y += self.s(ds::size::LINK) + self.s(ds::space::S);
     }
@@ -1775,7 +1788,7 @@ impl Form {
         let height = self.s(ds::size::CONTROL);
         let (across, tall, gap) = (self.s(ds::size::TOGGLE_WIDTH), self.s(ds::size::TOGGLE_HEIGHT), self.s(ds::space::S));
         let x = ((self.width - across - gap - text_width(self.fonts.body, words)) / 2).max(0);
-        place(window, x, self.y + (height - tall) / 2, across, tall);
+        self.put(window, x, self.y + (height - tall) / 2, across, tall);
         self.used.push(window);
         self.shapes.push(Shape::Text { area: rect(x + across + gap, self.y, (self.width - x - across - gap).max(0), height), text: words.to_string(), font: FontKind::Body, color: theme::soft(), flags: ONE_LINE });
         self.end_row(height);
@@ -1787,7 +1800,7 @@ impl Form {
         self.label(words, height);
         let frame = rect(self.value_x(), self.y, self.value_width(), height);
         self.shapes.push(Shape::Round { area: frame, radius: self.s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(theme::line()) });
-        place_segments(self.fonts.body, self.dpi, frame, segments);
+        place_segments(self.fonts.body, self.dpi, RECT { left: frame.left + self.left, right: frame.right + self.left, ..frame }, segments);
         self.used.extend_from_slice(segments);
         self.end_row(height);
     }
@@ -1801,7 +1814,7 @@ impl Form {
         let (x, y) = (self.value_x() + across, self.y);
         self.shapes.push(Shape::Text { area: rect(x, y, (self.width - x).max(0), height), text: beside.to_string(), font: FontKind::Small, color: theme::muted(), flags: ONE_LINE });
         let tall = self.s(ds::size::TOGGLE_HEIGHT);
-        place(window, self.value_x(), y + (height - tall) / 2, self.s(ds::size::TOGGLE_WIDTH), tall);
+        self.put(window, self.value_x(), y + (height - tall) / 2, self.s(ds::size::TOGGLE_WIDTH), tall);
         self.used.push(window);
         self.end_row(height);
     }
@@ -1838,7 +1851,7 @@ impl Form {
         let border = if GetFocus() == edit { theme::accent() } else { theme::line() };
         self.shapes.push(Shape::Round { area: rect(x, self.y, width, height), radius: self.s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(border) });
         let inset = self.s(ds::size::FIELD_INSET);
-        place(edit, x + self.s(ds::space::M), self.y + inset, width - 2 * self.s(ds::space::M), height - 2 * inset);
+        self.put(edit, x + self.s(ds::space::M), self.y + inset, width - 2 * self.s(ds::space::M), height - 2 * inset);
         self.used.push(edit);
         self.end_row(height);
     }
@@ -1851,7 +1864,7 @@ impl Form {
         let across = (text_width(self.fonts.body, &label) + self.s(ds::size::ICON_BUTTON)).max(self.s(72));
         let (x, width) = (self.value_x(), self.value_width() - across - self.s(ds::space::S));
         self.frame(x, width, edit);
-        place(button, x + width + self.s(ds::space::S), self.y, across, height);
+        self.put(button, x + width + self.s(ds::space::S), self.y, across, height);
         self.used.push(button);
         self.end_row(height);
     }
@@ -1860,7 +1873,7 @@ impl Form {
         let height = self.s(ds::size::CONTROL);
         let border = if GetFocus() == edit { theme::accent() } else { theme::line() };
         self.shapes.push(Shape::Round { area: rect(x, self.y, width, height), radius: self.s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(border) });
-        place(edit, x + self.s(ds::space::M), self.y + self.s(ds::size::FIELD_INSET), width - 2 * self.s(ds::space::M), self.s(ds::size::FIELD_TEXT));
+        self.put(edit, x + self.s(ds::space::M), self.y + self.s(ds::size::FIELD_INSET), width - 2 * self.s(ds::space::M), self.s(ds::size::FIELD_TEXT));
         self.used.push(edit);
     }
 
@@ -1878,7 +1891,7 @@ impl Form {
         let height = self.s(ds::size::CONTROL);
         self.label(words, height);
         let across = (text_width(self.fonts.body, &get_text(button)) + self.s(ds::space::XXL)).max(self.s(80));
-        place(button, self.value_x(), self.y, across, height);
+        self.put(button, self.value_x(), self.y, across, height);
         self.used.push(button);
         let x = self.value_x() + across + self.s(ds::space::S);
         let room = (self.width - x).max(0);
@@ -1903,7 +1916,7 @@ impl Form {
         let room = (self.width - across - self.s(ds::space::M)).max(self.s(80));
         let tall = text_height(self.fonts.body, words, room).max(height);
         self.shapes.push(Shape::Text { area: rect(0, self.y + self.s(ds::space::XS), room, tall), text: words.to_string(), font: FontKind::Body, color: theme::text(), flags: DT_WORDBREAK });
-        place(button, self.width - across, self.y, across, height);
+        self.put(button, self.width - across, self.y, across, height);
         self.used.push(button);
         self.y += tall + self.s(ds::space::M);
     }
@@ -1918,7 +1931,7 @@ impl Form {
         }).collect();
         let places = wrap_row(&widths, self.s(ds::space::S), self.width - x);
         for (at, (line, left)) in places.iter().enumerate() {
-            place(row[at], x + left, self.y + line * (height + self.s(ds::space::S)), widths[at], height);
+            self.put(row[at], x + left, self.y + line * (height + self.s(ds::space::S)), widths[at], height);
             self.used.push(row[at]);
         }
         let lines = places.last().map_or(1, |(line, _)| line + 1);
@@ -1929,7 +1942,7 @@ impl Form {
     unsafe fn list(&mut self, window: HWND, height: i32) {
         self.shapes.push(Shape::Round { area: rect(0, self.y, self.width, height), radius: self.s(ds::radius::CARD), fill: Some(theme::surface()), border: Some(theme::line()) });
         let inset = self.s(ds::space::XS);
-        place(window, inset, self.y + inset, self.width - 2 * inset, height - 2 * inset);
+        self.put(window, inset, self.y + inset, self.width - 2 * inset, height - 2 * inset);
         self.used.push(window);
         self.y += height + self.s(ds::space::M);
     }
@@ -2016,6 +2029,23 @@ enum Shape {
 }
 
 impl Shape {
+    /// The same, `by` to the right: a column of a page built on its own, put beside another ([`Form::adopt`]).
+    fn moved(mut self, by: i32) -> Shape {
+        let across = |area: &mut RECT| {
+            area.left += by;
+            area.right += by;
+        };
+        match &mut self {
+            Shape::Round { area, .. } | Shape::Text { area, .. } | Shape::Fill { area, .. } | Shape::Icon { area, .. } => across(area),
+            Shape::Logo { x, .. } | Shape::TitleMark { x, .. } => *x += by,
+            Shape::Bubble { area, tip, .. } => {
+                across(area);
+                tip.0 += by;
+            }
+        }
+        self
+    }
+
     /// All it can touch, for a paint of a part of the window to know whether to draw it.
     fn bounds(&self) -> RECT {
         let (outer, margin) = match self {
@@ -2214,6 +2244,8 @@ struct App {
     thumb: Option<RECT>,
     /// Being dragged: how far below the thumb's top it was taken.
     thumb_grab: Option<i32>,
+    /// The sidebar's edge held by the pointer: how far right of the edge it was pressed.
+    side_grab: Option<i32>,
     shown: Vec<Shown>,
     replaying: bool,
     /// The text's place in the transcript's window: left, right, height.
@@ -2225,6 +2257,8 @@ struct App {
     composing: bool,
     composer_procedure: isize,
     straydog: bool,
+    /// What a Straydog server says it runs, by its /v1/models id: the effort menu is named for it ([`model_of_effort`]).
+    served_model: Option<String>,
     toggle_language: HWND,
     toggle_display: HWND,
     folder_chip: HWND,
@@ -2267,8 +2301,6 @@ struct App {
     help_section: usize,
     theme_segments: [HWND; 3],
     mode_select: HWND,
-    /// The explore helper's model, on the Models and connections page.
-    helper_select: HWND,
     key_replace: HWND,
     key_remove: HWND,
     advanced_button: HWND,
@@ -2414,12 +2446,6 @@ struct App {
     waiting_times: Vec<(RECT, WaitRow)>,
     /// What a session opened beside a working one will connect with.
     provider: Option<(Arc<dyn Provider>, String, u64)>,
-    /// The explore helper's own model, where the settings name one and it is connected; what it was made from; the number of the last connection asked
-    /// for (an older one's result is dropped); and what the page says of it (and whether that is a problem).
-    helper: Option<(Arc<dyn Provider>, String, u64)>,
-    helper_for: Option<ProviderConfig>,
-    helper_generation: u64,
-    helper_said: (String, bool),
     /// What sessions said after they stopped being on screen, until they are opened.
     held_notices: HashMap<PathBuf, Vec<(String, Style)>>,
     /// Chats out of sight whose last turn failed, until they are opened.
@@ -2465,6 +2491,12 @@ struct App {
     preview_file: Option<PathBuf>,
     /// The address the person gave to browse to (`/browse`), shown in its place in a browser of its own: a dashboard, a server they run.
     preview_url: Option<String>,
+    /// What a Straydog said it can run here, the last time it was asked (at the app's start, or as the models page opened), and which Straydog it was.
+    kept_catalog: Option<(PathBuf, engine::Catalog)>,
+    /// The models page shows what was kept, and the engine is being asked again behind it.
+    catalog_from_kept: bool,
+    /// The models list was filled and its row chosen: the next layout, which gives the list its size, brings that row into view.
+    list_to_choice: bool,
     /// The lines of it a link named, to be shown at: for a browser that is still starting too.
     preview_lines: Option<(usize, usize)>,
     preview_written: Option<std::time::SystemTime>,
@@ -2480,12 +2512,6 @@ struct App {
     preview_reload: HWND,
     preview_browser: HWND,
     preview_close: HWND,
-    /// The steps of a helper, shown in the panel on the right in place of what it showed ("Show its steps"): the page, its window, and the button that puts it away.
-    steps: Option<StepsView>,
-    steps_view: HWND,
-    steps_close: HWND,
-    /// The helpers at work in this session, by their call.
-    helpers_live: HashMap<String, HelperLive>,
     todos: Vec<serde_json::Value>,
     git: Option<GitInfo>,
     /// Web content is in this conversation, so a command that gets the network asks.
@@ -2752,6 +2778,16 @@ struct App {
     session_slow: HashMap<PathBuf, String>,
     rate: Option<f64>,
     catalog: Vec<CatalogEntry>,
+    /// What of each model of `catalog` is on this PC, in its order.
+    catalog_have: Vec<Have>,
+    /// The rows of the models list ([`model_rows`]), the list's own rows in their order.
+    model_rows: Vec<ModelRow>,
+    /// The models whose bundles the person unfolded in the list.
+    models_open: HashSet<String>,
+    /// What the models list is searched for: empty for all of it.
+    model_query: String,
+    /// The bundle of the catalog chosen in the models list last: a press on a model's row or on words keeps it.
+    model_chosen: Option<usize>,
     /// This PC, as Straydog sees it, for who is choosing a model.
     machine_line: String,
     /// When this PC cannot run a model of its own.
@@ -5298,16 +5334,7 @@ impl App {
         let first = self.insert_rtf(rtf::spacer_row(self.text_twips, self.text_twips, twips, theme::code_back(), (260, 0), false), None);
         if !parts.is_empty() {
             let start = text_start(self.transcript, first);
-            self.card_slots.push(CardSlot { start, parts, tall, owner: None });
-        }
-    }
-
-    /// A row of a helper's card that is changed as the helper works: `row` is its place among those of its call.
-    unsafe fn card_room_owned(&mut self, tall: i32, parts: Vec<CardPart>, call: &str, row: usize) {
-        let before = self.card_slots.len();
-        self.card_room(tall, parts);
-        if let Some(slot) = self.card_slots.get_mut(before) {
-            slot.owner = Some((call.to_string(), row));
+            self.card_slots.push(CardSlot { start, parts, tall });
         }
     }
 
@@ -5316,7 +5343,7 @@ impl App {
     unsafe fn write_card(&mut self, card: &Card) {
         let recording = !self.replaying;
         // (a question or a plan is for the person, and is seen: the view goes to it. The files an answer changed come under it, and the view goes there only if it was at the end; a notice is the same)
-        let attention = !matches!(card, Card::Files { .. } | Card::Notice { .. } | Card::Helper { .. });
+        let attention = !matches!(card, Card::Files { .. } | Card::Notice { .. });
         let at_the_end = recording && !self.opening && self.transcript_at_end();
         if recording {
             self.close_run();
@@ -5383,34 +5410,6 @@ impl App {
                     self.card_row(&[&row.title], 10, theme::accent(), 34, false);
                     self.card_row(&[&row.what], 11, theme::text(), 30, false);
                     self.card_row(&[&row.how], 10, if row.failed { theme::warn() } else { theme::muted() }, 44, false);
-                }
-                self.card_room(s(12), Vec::new());
-            }
-            Card::Helper { call, task, number, state } => {
-                // What a helper is doing, in a card of its own: its task in one line, and while it works where it is with Stop beside it and the last things it read or searched in rows that keep
-                // their height (so that they are changed where they stand); once it is over, how it went and the way to its steps.
-                self.card_row(&[" "], 6, theme::muted(), 80, true);
-                self.card_row(&[t("Helper")], 8, theme::muted(), 26, false);
-                self.card_room(s(26), vec![CardPart { text: task.clone(), kind: ButtonKind::Task, act: CardAct::None, width: 0, tip: task.clone() }]);
-                match state {
-                    cards::HelperState::Working { .. } => {
-                        let since = self.helpers_live.get(call).map_or(0, |live| live.told_at.elapsed().as_millis() as u64);
-                        let parts = self.helper_status_parts(call, state, since);
-                        self.card_room_owned(s(ds::size::CONTROL), parts, call, 0);
-                        for (at, line) in cards::helper_recent(state).into_iter().enumerate() {
-                            self.card_room_owned(s(22), vec![CardPart { text: line, kind: ButtonKind::Note, act: CardAct::None, width: 0, tip: String::new() }], call, at + 1);
-                        }
-                    }
-                    _ => {
-                        if let Some((words, good)) = cards::helper_outcome(state) {
-                            self.card_row(&[&words], 10, if good { theme::accent() } else { theme::warn() }, 40, false);
-                        }
-                        if number.is_some() {
-                            let show = t("Show its steps");
-                            let part = CardPart { text: show.to_string(), kind: ButtonKind::Secondary, act: CardAct::OpenHelper(call.clone()), width: text_width(self.fonts.strong, show) + s(ds::size::BUTTON_PADDING), tip: t("Show what it read and searched, in the panel on the right").to_string() };
-                            self.card_room(s(ds::size::CONTROL), vec![part]);
-                        }
-                    }
                 }
                 self.card_room(s(12), Vec::new());
             }
@@ -5503,8 +5502,6 @@ impl App {
                 _ => {}
             }
         }
-        // (a helper still at work when its turn is over is not)
-        changed |= self.helpers_settle();
         if changed {
             self.reset_composer_cue();
             self.reflow();
@@ -5732,9 +5729,6 @@ impl App {
             CardAct::OpenDiff(turn, at) => self.open_turn_diff(turn, at),
             CardAct::OpenFile(turn, at) => self.open_turn_file(turn, at),
             CardAct::MoreFiles(turn) => self.open_turn_diff(turn, 0),
-            CardAct::None => {}
-            CardAct::StopHelper(call) => self.helper_stop_pressed(&call),
-            CardAct::OpenHelper(call) => self.steps_open(&call),
             CardAct::OpenPath(path) => self.show_workspace_file(&path),
             CardAct::ShowPath(path) => self.open_workspace_file(&path, true),
         }
@@ -6806,6 +6800,12 @@ impl App {
         }
     }
 
+    /// Whether `x` in the window is on the sidebar's edge, where a press takes hold of it: only where the sidebar is there and nothing covers the window.
+    fn on_side_edge(&self, x: i32) -> bool {
+        let reach = scale(self.dpi, SIDEBAR_EDGE);
+        self.sidebar_width > 0 && !self.modal_open && !self.onboarding && (x - self.sidebar_width).abs() <= reach
+    }
+
     unsafe fn save(&mut self) {
         // (what is being taken away is not written back)
         if !matches!(self.leaving, Leaving::No) {
@@ -6830,8 +6830,16 @@ impl App {
         let bare = self.onboarding;
         // (a small window gives what it can to the conversation)
         let looking_at_changes = self.panel == Panel::Diff;
-        let squeezed = looking_at_changes || (chat && !bare && (self.previewing() || self.steps.is_some()) && width - s(ds::size::SIDEBAR_SMALL) < s(760));
-        let sidebar = if bare || (squeezed && !looking_at_changes) { 0 } else if width < s(960) { s(ds::size::SIDEBAR_SMALL) } else { s(ds::size::SIDEBAR) };
+        let squeezed = looking_at_changes || (chat && !bare && self.previewing() && width - s(ds::size::SIDEBAR_SMALL) < s(760));
+        let sidebar = if bare || (squeezed && !looking_at_changes) {
+            0
+        } else if let Some(chosen) = self.settings.sidebar_width {
+            sidebar_width_for(chosen, width, dpi)
+        } else if width < s(960) {
+            s(ds::size::SIDEBAR_SMALL)
+        } else {
+            s(ds::size::SIDEBAR)
+        };
         // (the trajectory's table has the whole window: there is no sidebar to fill)
         self.sidebar_width = if looking_at_changes && self.trajectory.is_some() { 0 } else { sidebar };
         let inset = s(ds::space::S);
@@ -6861,9 +6869,9 @@ impl App {
         // (always there while it is on and there is room: it is also where the engine's dashboard is reached from)
         let right = if !chat || bare {
             0
-        } else if (self.previewing() || self.steps.is_some()) && room >= s(760) {
+        } else if self.previewing() && room >= s(760) {
             (room / 2).max(s(380))
-        } else if !self.previewing() && (self.settings.right_panel || self.steps.is_some()) && room - s(ds::size::RIGHT_PANEL) >= s(RIGHT_NEEDS) {
+        } else if !self.previewing() && self.settings.right_panel && room - s(ds::size::RIGHT_PANEL) >= s(RIGHT_NEEDS) {
             s(ds::size::RIGHT_PANEL)
         } else {
             0
@@ -6892,16 +6900,11 @@ impl App {
                 ShowWindow(button, SW_HIDE);
             }
         }
-        if self.steps.is_none() || right == 0 {
-            for window in [self.steps_view, self.steps_close] {
-                ShowWindow(window, SW_HIDE);
-            }
-        }
         if right > 0 {
             self.layout_right(&mut shapes, width - right + s(ds::size::RIGHT_GAP), right - 2 * s(ds::size::RIGHT_GAP), height);
         }
         // (no switch for what could not show)
-        let toggles = chat && !bare && (self.previewing() || self.steps.is_some() || room - s(ds::size::RIGHT_PANEL) >= s(RIGHT_NEEDS));
+        let toggles = chat && !bare && (self.previewing() || room - s(ds::size::RIGHT_PANEL) >= s(RIGHT_NEEDS));
         show(self.right_toggle, toggles);
         // (the terminal's is there in every session, a new one too: it is the way to a shell)
         show(self.terminal_toggle, chat && !bare);
@@ -7504,6 +7507,13 @@ impl App {
                 let list_height = if self.panel == Panel::Setup { self.list_rows.len() as i32 * s(47) + s(ds::space::M) } else { (height - top - self.panel_scroll - below - s(ds::space::L)).max(s(100)) };
                 shapes.push(Shape::Round { area: rect(left, top, column, list_height), radius: s(ds::radius::CARD), fill: Some(theme::surface()), border: Some(theme::line()) });
                 place(self.list, left + s(6), top + s(6), column - s(ds::space::M), list_height - s(ds::space::M));
+                // (a list filled before it had its size, as one shown at once from what was kept: the row chosen in it is brought into view now that it has one)
+                if std::mem::take(&mut self.list_to_choice) {
+                    let chosen = SendMessageW(self.list, LB_GETCURSEL, 0, 0);
+                    if chosen >= 0 {
+                        SendMessageW(self.list, LB_SETCURSEL, chosen as WPARAM, 0);
+                    }
+                }
                 top += list_height + s(14);
                 if self.panel == Panel::Models && !refused && !get_text(self.licence_link).is_empty() {
                     place(self.licence_link, left, top - s(ds::space::S), column, s(ds::size::LINK));
@@ -7621,7 +7631,7 @@ impl App {
         all.push(self.vision_delete);
         all.extend(self.read_folder_remove.iter().copied());
         all.extend([self.read_folder_add, self.read_folder_stop]);
-        all.extend([self.toggle_thinking, self.toggle_safe, self.toggle_web, self.toggle_code_mode, self.toggle_compact, self.toggle_updates, self.toggle_straydog_updates, self.toggle_remember, self.toggle_keep, self.toggle_language, self.mode_select, self.helper_select, self.key_replace, self.key_remove, self.advanced_button, self.variable_toggle, self.mcp_import, self.setup_again, self.remove_all]);
+        all.extend([self.toggle_thinking, self.toggle_safe, self.toggle_web, self.toggle_code_mode, self.toggle_compact, self.toggle_updates, self.toggle_straydog_updates, self.toggle_remember, self.toggle_keep, self.toggle_language, self.mode_select, self.key_replace, self.key_remove, self.advanced_button, self.variable_toggle, self.mcp_import, self.setup_again, self.remove_all]);
         all
     }
 
@@ -7729,6 +7739,9 @@ impl App {
             Panel::Rename | Panel::ConfirmDelete | Panel::RemoveRemaining | Panel::ConfirmRemove | Panel::CryptoPassphrase | Panel::CryptoCode | Panel::CryptoOff => (s(ds::size::SHORT_DIALOG).min(width - 2 * margin), 0),
             Panel::Sessions | Panel::Rewind => (s(ds::size::LIST_DIALOG).min(width - 2 * margin), 0),
             Panel::Help => ds::dialog_size((width, height), 80, (s(640), s(420)), (s(800), s(640)), margin),
+            // (the settings are as large as their largest page, the models' three panes: the pages, the list of models and the one chosen in it; the
+            // dialog keeps its size from page to page)
+            panel if SETTINGS_PLACES.iter().any(|(place, _, _)| *place == panel) => ds::dialog_size((width, height), 90, (s(900), s(560)), (s(1240), s(820)), margin),
             _ => ds::dialog_size((width, height), 80, (s(720), s(460)), (s(900), s(640)), margin),
         };
         let nav = if rows.is_empty() { 0 } else if card_width < s(800) { s(ds::size::DIALOG_NAV_SMALL) } else { s(ds::size::DIALOG_NAV) };
@@ -7745,6 +7758,13 @@ impl App {
         let top = if self.panel == Panel::Skills { 0 } else { -self.panel_scroll };
         let mut form = Form::new(content, top, self.fonts, dpi);
         self.build_page(&mut form, view);
+        // (a list filled before it had its size: the row chosen in it is brought into view now that it has one)
+        if std::mem::take(&mut self.list_to_choice) {
+            let chosen = SendMessageW(self.list, LB_GETCURSEL, 0, 0);
+            if chosen >= 0 {
+                SendMessageW(self.list, LB_SETCURSEL, chosen as WPARAM, 0);
+            }
+        }
         let extent = form.y - top + s(ds::space::XS);
         let card_height = if wanted_height > 0 { wanted_height } else { (extent + head + foot).min(height - 2 * margin) };
         let view = (card_height - head - foot).max(0);
@@ -7835,7 +7855,7 @@ impl App {
                     _ => {}
                 }
             }
-            Panel::Models => {}
+            Panel::Models => field_cue(self.fields[1], t("Search models")),
             Panel::Tools => {
                 field_cue(self.fields[KEY_FIELD], t("Optional. Kept in Credential Manager"));
                 field_cue(self.fields[1], t("A program, or the URL of a server"));
@@ -7919,93 +7939,140 @@ impl App {
                 form.toggle(t("Group tool calls into one line"), self.toggle_compact);
             }
             Panel::Providers => {
-                let rows = self.list_rows.len().clamp(1, 3) as i32;
-                form.list(self.list, rows * s(ds::size::LIST_ROW) + s(ds::space::S));
+                // Three panes, with the pages', as the models page has: the connections, in the order they are offered, with what the page as a whole
+                // sets under them; and the one chosen, with how it is reached.
+                let top = form.y;
+                let gap = s(ds::space::XL);
+                let list_width = (form.width * 42 / 100).clamp(s(280), s(440));
+                let mut connections = Form::column(0, list_width, top, form.fonts, form.dpi);
+                // (as tall as its rows, four at the least, and never more than about half the page)
+                let rows = self.list_rows.len().max(4) as i32;
+                connections.list(self.list, (rows * s(ds::size::LIST_ROW) + s(ds::space::S)).min((view * 55 / 100).max(4 * s(ds::size::LIST_ROW))));
                 if self.list_rows.len() > 1 {
                     let arrows = s(ds::size::ICON_BUTTON);
-                    let middle = form.y + (s(ds::size::CONTROL) - arrows) / 2;
-                    place(self.provider_up, form.width - 2 * arrows - s(ds::space::HAIR), middle, arrows, arrows);
-                    place(self.provider_down, form.width - arrows, middle, arrows, arrows);
-                    form.used.extend([self.provider_up, self.provider_down]);
+                    let middle = connections.y + (s(ds::size::CONTROL) - arrows) / 2;
+                    connections.put(self.provider_up, connections.width - 2 * arrows - s(ds::space::HAIR), middle, arrows, arrows);
+                    connections.put(self.provider_down, connections.width - arrows, middle, arrows, arrows);
+                    connections.used.extend([self.provider_up, self.provider_down]);
                 }
-                form.buttons(0, &[self.buttons[2]]);
-                form.y += s(ds::space::S);
-                form.select(t("How it runs"), self.kind_chip);
-                form.field(t("Name"), self.fields[0]);
-                let setting = self.selected_provider.and_then(|at| self.settings.providers.get(at)).map_or(String::new(), |provider| provider.api_key.clone());
+                connections.buttons(0, &[self.buttons[2]]);
+
+                let chosen_x = list_width + gap;
+                let mut chosen = Form::column(chosen_x, form.width - chosen_x, top, form.fonts, form.dpi);
+                let provider = self.selected_provider.and_then(|at| self.settings.providers.get(at));
+                let in_use = provider.is_some_and(|provider| provider.name == self.settings.active);
+                let heading = provider.map_or_else(|| t("New connection").to_string(), |provider| provider.name.clone());
+                let tall = text_height(chosen.fonts.strong, &heading, chosen.width);
+                chosen.shapes.push(Shape::Text { area: rect(0, chosen.y, chosen.width, tall + s(ds::space::HAIR)), text: heading, font: FontKind::Strong, color: theme::text(), flags: DT_WORDBREAK });
+                chosen.y += tall + s(ds::space::XS);
+                if in_use {
+                    chosen.note(t("In use"), theme::muted());
+                } else {
+                    chosen.y += s(ds::space::S);
+                }
+                chosen.select(t("How it runs"), self.kind_chip);
+                chosen.field(t("Name"), self.fields[0]);
+                let setting = provider.map_or(String::new(), |provider| provider.api_key.clone());
                 match self.kind {
                     Kind::Embedded | Kind::Codex => {}
                     Kind::Server => {
-                        form.field(t("Address"), self.fields[1]);
-                        form.field(t("Model"), self.fields[2]);
-                        self.key_rows(form, &setting, t("API key"));
+                        chosen.field(t("Address"), self.fields[1]);
+                        chosen.field(t("Model"), self.fields[2]);
+                        self.key_rows(&mut chosen, &setting, t("API key"));
                     }
                     Kind::Anthropic => {
-                        form.field(t("Model"), self.fields[2]);
-                        self.key_rows(form, &setting, t("API key"));
-                        form.field(t("Address"), self.fields[1]);
+                        chosen.field(t("Model"), self.fields[2]);
+                        self.key_rows(&mut chosen, &setting, t("API key"));
+                        chosen.field(t("Address"), self.fields[1]);
                     }
                 }
-                form.y += s(ds::space::XS);
-                let in_use = self.selected_provider.and_then(|at| self.settings.providers.get(at)).is_some_and(|provider| provider.name == self.settings.active);
+                chosen.y += s(ds::space::XS);
                 if in_use {
-                    form.buttons(0, &[self.buttons[1], self.buttons[3]]);
+                    chosen.buttons(0, &[self.buttons[1], self.buttons[3]]);
                 } else {
-                    form.buttons(0, &[self.buttons[0], self.buttons[1], self.buttons[3]]);
+                    chosen.buttons(0, &[self.buttons[0], self.buttons[1], self.buttons[3]]);
                 }
-                form.note(&log, log_color);
-                form.section(t("Looking across files"));
-                form.select(t("Model for explore"), self.helper_select);
-                let (said, problem) = self.helper_said.clone();
-                let words = if said.is_empty() { t(HELPER_WORDS).to_string() } else { said };
-                form.note(&words, if problem { theme::bad() } else { theme::muted() });
+                chosen.note(&log, log_color);
+                form.adopt(connections);
+                form.adopt(chosen);
+                // (the line between the two)
+                form.shapes.push(Shape::Fill { area: rect(list_width + gap / 2, top, s(ds::space::PIXEL).max(1), (form.y - top).max(view - s(ds::space::M))), color: theme::line() });
             }
             Panel::Models => {
                 let about = self.about_this_pc();
-                if !about.is_empty() {
-                    form.note(&about, theme::muted());
-                }
                 if self.refusal.is_some() {
+                    form.note(&about, theme::muted());
                     form.note(&log, log_color);
                     form.y += s(ds::space::S);
                     form.buttons(0, &[self.buttons[2], self.buttons[3], self.buttons[4]]);
                     return;
                 }
+                // Three panes, with the pages': the models, what is on this PC first, and where they are kept; and the one chosen, with how it runs. A list of every
+                // bundle over a column of settings buried the model in use, and the settings did not say which model they were for.
+                let top = form.y;
+                let gap = s(ds::space::XL);
+                let list_width = (form.width * 42 / 100).clamp(s(280), s(440));
+                let mut models = Form::column(0, list_width, top, form.fonts, form.dpi);
+                models.note(&about, theme::muted());
+                models.frame(0, models.width, self.fields[1]);
+                models.end_row(s(ds::size::CONTROL));
                 if !self.list_rows.is_empty() {
-                    let rows = self.list_rows.len().clamp(1, 4) as i32;
-                    form.list(self.list, rows * s(ds::size::LIST_ROW) + s(ds::space::S));
+                    // (as tall as the page leaves it above where models are kept)
+                    let kept = s(ds::size::CONTROL) + s(ds::space::XL) + s(ds::space::M);
+                    let tall = (view - (models.y - top) - kept - s(ds::space::M)).max(4 * s(ds::size::LIST_ROW) + s(ds::space::S));
+                    models.list(self.list, tall);
                 }
-                if !get_text(self.licence_link).is_empty() {
-                    place(self.licence_link, 0, form.y - s(ds::space::XS), form.width, s(ds::size::LINK));
-                    form.used.push(self.licence_link);
-                    form.y += s(ds::size::LINK);
+                models.field_with_button(t("Where models are kept"), self.fields[0], self.buttons[1]);
+                let chosen_x = list_width + gap;
+                let mut chosen = Form::column(chosen_x, form.width - chosen_x, top, form.fonts, form.dpi);
+                if let Some((entry, have)) = self.chosen_model().and_then(|at| Some((self.catalog.get(at)?, self.catalog_have.get(at).copied().unwrap_or(Have::None)))) {
+                    let tall = text_height(chosen.fonts.strong, &entry.name, chosen.width);
+                    chosen.shapes.push(Shape::Text { area: rect(0, chosen.y, chosen.width, tall + s(ds::space::HAIR)), text: entry.name.clone(), font: FontKind::Strong, color: theme::text(), flags: DT_WORDBREAK });
+                    chosen.y += tall + s(ds::space::XS);
+                    chosen.note(&entry.origin, theme::muted());
+                    if !get_text(self.licence_link).is_empty() {
+                        chosen.put(self.licence_link, 0, chosen.y - s(ds::space::S), chosen.width, s(ds::size::LINK));
+                        chosen.used.push(self.licence_link);
+                        chosen.y += s(ds::size::LINK);
+                    }
+                    let state = match have {
+                        Have::InUse => t("In use: this PC's Straydog runs it"),
+                        Have::Here => t("Downloaded"),
+                        Have::None => "",
+                    };
+                    chosen.note_with_button(state, self.buttons[0]);
+                    chosen.note(&entry.detail, theme::soft());
+                } else {
+                    chosen.buttons(0, &[self.buttons[0]]);
                 }
-                form.field_with_button(t("Where models are kept"), self.fields[0], self.buttons[1]);
-                form.select(t("Graphics memory limit (GB)"), self.vram_slider);
-                form.select(t("Longest conversation (tokens)"), self.context_slider);
+                chosen.select(t("Graphics memory limit (GB)"), self.vram_slider);
+                chosen.select(t("Longest conversation (tokens)"), self.context_slider);
                 if self.drafter_row_shown() {
-                    form.segments(&self.drafter_row(), &self.drafter_choices());
+                    chosen.segments(&self.drafter_row(), &self.drafter_choices());
                 }
-                form.toggle(t("Speed first (for a PC short of memory)"), self.speed_chip);
+                chosen.toggle(t("Speed first (for a PC short of memory)"), self.speed_chip);
                 if let Some(words) = self.vision_row() {
-                    form.toggle(&words, self.vision_chip);
+                    chosen.toggle(&words, self.vision_chip);
                 }
                 // Set aside, it can go, when asked.
                 if let Some(bytes) = self.vision_set_aside() {
-                    form.button_row(&tf("Its file: {0}", &[&engine::gb_file(bytes)]), self.vision_delete, "");
+                    chosen.button_row(&tf("Its file: {0}", &[&engine::gb_file(bytes)]), self.vision_delete, "");
                 }
                 if let Some(total) = self.download_total() {
-                    form.note(&total, theme::muted());
+                    chosen.note(&total, theme::muted());
                 }
-                form.buttons(0, &[self.buttons[0]]);
                 if let Some(done) = self.progress {
-                    form.shapes.push(Shape::Round { area: rect(0, form.y, form.width, s(ds::size::THUMB)), radius: s(ds::size::THUMB) / 2, fill: Some(theme::raised()), border: None });
-                    form.shapes.push(Shape::Round { area: rect(0, form.y, ((form.width as f64) * done.clamp(0.02, 1.0)) as i32, s(ds::size::THUMB)), radius: s(ds::size::THUMB) / 2, fill: Some(theme::accent()), border: None });
-                    form.y += s(ds::space::L);
+                    chosen.shapes.push(Shape::Round { area: rect(0, chosen.y, chosen.width, s(ds::size::THUMB)), radius: s(ds::size::THUMB) / 2, fill: Some(theme::raised()), border: None });
+                    chosen.shapes.push(Shape::Round { area: rect(0, chosen.y, ((chosen.width as f64) * done.clamp(0.02, 1.0)) as i32, s(ds::size::THUMB)), radius: s(ds::size::THUMB) / 2, fill: Some(theme::accent()), border: None });
+                    chosen.y += s(ds::space::L);
                 }
-                form.note(&log, log_color);
-                form.y += s(ds::space::S);
-                form.buttons(0, &[self.buttons[2], self.buttons[3], self.buttons[4]]);
+                chosen.note(&log, log_color);
+                chosen.y += s(ds::space::S);
+                chosen.buttons(0, &[self.buttons[2], self.buttons[3], self.buttons[4]]);
+                form.adopt(models);
+                form.adopt(chosen);
+                // (the line between the two)
+                form.shapes.push(Shape::Fill { area: rect(list_width + gap / 2, top, s(ds::space::PIXEL).max(1), (form.y - top).max(view - s(ds::space::M))), color: theme::line() });
             }
             Panel::Permissions => {
                 form.select(t("When to ask"), self.mode_select);
@@ -8513,6 +8580,92 @@ impl App {
         self.open_preview_at(wanted, None);
     }
 
+    /// What a Straydog said it can run here, in the models page: its list, what it says of this PC and what it refuses, and the row of the model set up.
+    unsafe fn show_catalog(&mut self, catalog: engine::Catalog) {
+        if let Some(bytes) = catalog.gpu_vram_bytes {
+            self.vram_max_steps = vram_steps_for_bytes(bytes);
+            self.vram_steps = self.vram_steps.min(self.vram_max_steps);
+        }
+        InvalidateRect(self.vram_slider, std::ptr::null(), 0);
+        // (what is on this PC first, the model in use at the top: the models page is where one is switched to, and a list of every bundle buried it)
+        let installed = self.vision_installed().map(|installed| installed.bundle);
+        let root = self.settings.models_folder.clone();
+        let mut ranked: Vec<(Have, CatalogEntry)> = catalog.entries.into_iter().map(|entry| (have_of(&entry, installed.as_ref(), root.as_deref()), entry)).collect();
+        ranked.sort_by_key(|(have, _)| *have);
+        self.catalog_have = ranked.iter().map(|(have, _)| *have).collect();
+        self.catalog = ranked.into_iter().map(|(_, entry)| entry).collect();
+        self.machine_line = catalog.machine;
+        self.refusal = catalog.refusal;
+        self.show_setup_button();
+        let at = opening_row(&self.catalog, self.vision_installed().as_ref().map(|installed| &installed.bundle));
+        self.fill_models(Some(at));
+        // (its words are the chosen model's: "Verify" for the one in use)
+        self.show_setup_button();
+        self.list_to_choice = true;
+        self.offer_context(Some(at));
+        self.update_licence_link();
+        self.update_vision_chip();
+        self.update_drafter_segments();
+        if self.panel_log == t("Asking Straydog...") {
+            self.panel_log.clear();
+        }
+    }
+
+    /// The models list from the catalog, as [`model_rows`] lays it out, and the bundle `chosen` chosen in it.
+    unsafe fn fill_models(&mut self, chosen: Option<usize>) {
+        self.model_rows = model_rows(&self.catalog, &self.catalog_have, &self.models_open, &self.model_query, chosen);
+        self.list_rows = self.model_rows.iter().map(|row| match row {
+            ModelRow::Heading(words) => ListRow { title: t(words).to_string(), detail: String::new(), active: false },
+            ModelRow::Family { model, bundles, least, most, .. } => ListRow {
+                title: model.clone(),
+                detail: if least == most { tf("{0} kinds · {1}", &[&bundles.to_string(), &engine::gb(*least)]) } else { tf("{0} kinds · {1} to {2}", &[&bundles.to_string(), &engine::gb(*least), &engine::gb(*most)]) },
+                active: false,
+            },
+            // (a bundle is its model, and under it its quantization and who quantized it; under its model's row, the quantization stands for both)
+            ModelRow::Bundle { at, under } => {
+                let entry = &self.catalog[*at];
+                let parts = entry.bundle.as_ref().and_then(|bundle| Some((bundle.model.as_deref()?, bundle.provider.as_deref()?, bundle.quant.as_str())));
+                let with = |head: String| if entry.detail.is_empty() { head } else { format!("{head} · {}", entry.detail) };
+                let (title, detail) = match parts {
+                    Some((_, provider, quant)) if *under => (quant.to_string(), with(provider.to_string())),
+                    Some((model, provider, quant)) => (model.to_string(), with(format!("{quant} · {provider}"))),
+                    None => (entry.name.clone(), entry.detail.clone()),
+                };
+                ListRow { title, detail, active: self.catalog_have.get(*at) == Some(&Have::InUse) }
+            }
+        }).collect();
+        self.fill_list();
+        self.model_chosen = chosen;
+        if let Some(row) = chosen.and_then(|chosen| self.model_rows.iter().position(|row| matches!(row, ModelRow::Bundle { at, .. } if *at == chosen))) {
+            SendMessageW(self.list, LB_SETCURSEL, row, 0);
+        }
+    }
+
+    /// The bundle of the catalog chosen in the models list, or the one chosen last while the list shows no bundle chosen (a search that left it out,
+    /// a model's row pressed): the pane beside the list stays on it.
+    unsafe fn chosen_model(&self) -> Option<usize> {
+        match self.list_selection().and_then(|row| self.model_rows.get(row)) {
+            Some(ModelRow::Bundle { at, .. }) => Some(*at),
+            _ => self.model_chosen,
+        }
+    }
+
+    /// Keeps what a Straydog said, for the models page to show at once the next time it opens; a failure keeps nothing. Whether it said what was kept already.
+    fn keep_catalog(&mut self, said_by: PathBuf, result: &Result<engine::Catalog, String>) -> bool {
+        match result {
+            Ok(catalog) => {
+                // (the same list and refusal: what it says of the machine, its free memory above all, moves between two asks and is no reason to fill the list again)
+                let same = self.kept_catalog.as_ref().is_some_and(|(by, kept)| *by == said_by && kept.entries == catalog.entries && kept.refusal == catalog.refusal);
+                self.kept_catalog = Some((said_by, catalog.clone()));
+                same
+            }
+            Err(_) => {
+                self.kept_catalog = None;
+                false
+            }
+        }
+    }
+
     /// Whether the panel on the right shows a file of the workspace or an address the person gave, in place of its own views.
     fn previewing(&self) -> bool {
         self.preview_file.is_some() || self.preview_url.is_some()
@@ -8535,7 +8688,6 @@ impl App {
         self.preview_loaded = 0;
         self.preview_gone = false;
         self.preview_blocked = 0;
-        self.steps = None;
         self.preview_url = Some(address.clone());
         if let Some(shown) = &self.preview {
             if let Err(error) = shown.navigate(&address) {
@@ -8584,7 +8736,6 @@ impl App {
         self.preview_written = preview::newest_beside(&file);
         self.preview_loaded = 0;
         self.preview_gone = false;
-        self.steps = None;
         self.preview_file = Some(file.clone());
         self.preview_root = Some(root.clone());
         self.preview_blocked = 0;
@@ -8889,10 +9040,6 @@ impl App {
     unsafe fn layout_right(&mut self, shapes: &mut Vec<Shape>, x: i32, width: i32, height: i32) {
         if self.previewing() {
             self.layout_preview(shapes, x, width, height);
-            return;
-        }
-        if self.steps.is_some() {
-            self.layout_steps(shapes, x, width, height);
             return;
         }
         let dpi = self.dpi;
@@ -9488,7 +9635,7 @@ impl App {
     }
 
     fn efforts(&self) -> [(Option<&'static str>, &'static str); 6] {
-        efforts_for(model_of_effort(&self.settings, &self.model))
+        efforts_for(model_of_effort(&self.settings, &self.model, self.served_model.as_deref()))
     }
 
     unsafe fn send_effort(&self) {
@@ -9600,7 +9747,7 @@ impl App {
                 // Whether it can, which takes a look at the GPU: the row changes when that has been done.
                 if let Some(straydog) = straydog.clone().filter(|_| !model_ready) {
                     let poster = self.poster.clone();
-                    std::thread::spawn(move || poster.send(Note::Catalog(engine::load_catalog(&straydog))));
+                    std::thread::spawn(move || { let said = engine::load_catalog(&straydog); poster.send(Note::Catalog(straydog, said)) });
                 }
                 self.list_rows = vec![
                     ListRow { title: t("On this PC, with Straydog").into(), detail: this_pc.into(), active: false },
@@ -9948,6 +10095,9 @@ impl App {
                 self.labels = [t("Where models are kept").into(), t("Graphics memory limit (GB)").into(), t("Longest conversation (tokens)").into(), String::new()];
                 let folder = self.settings.models_folder.clone().map_or(String::new(), |folder| folder.display().to_string());
                 set_text(self.fields[0], &folder);
+                // (each opening shows the whole list: a search is for the moment it was typed in)
+                self.model_query.clear();
+                set_text(self.fields[1], "");
                 self.context_follows_model = self.settings.context.is_none();
                 self.vram_steps = self.settings.vram.map_or(0, |gib| (gib * 100.0).round() as i32);
                 self.vram_max_steps = 0;
@@ -9968,9 +10118,21 @@ impl App {
                 }
                 match engine::find(&self.settings) {
                     Some(straydog) => {
-                        if !self.setting_up { self.panel_log = t("Asking Straydog...").into(); }
+                        // (what this Straydog said last, at once, and asked again behind it: asking takes 0.3 to 1 s, and a few more the first time Windows sees a new engine)
+                        let kept = self.kept_catalog.as_ref().filter(|(said_by, _)| *said_by == straydog).map(|(_, catalog)| catalog.clone());
+                        self.catalog_from_kept = kept.is_some();
+                        match kept {
+                            Some(catalog) => {
+                                self.show_catalog(catalog);
+                                if let Some(words) = self.refusal.as_ref().map(Refusal::words) {
+                                    self.problem_in_panel(&words);
+                                }
+                            }
+                            None if !self.setting_up => self.panel_log = t("Asking Straydog...").into(),
+                            None => {}
+                        }
                         let poster = self.poster.clone();
-                        std::thread::spawn(move || poster.send(Note::Catalog(engine::load_catalog(&straydog))));
+                        std::thread::spawn(move || { let said = engine::load_catalog(&straydog); poster.send(Note::Catalog(straydog, said)) });
                     }
                     None => self.panel_log = engine::not_found_words().into(),
                 }
@@ -10011,7 +10173,13 @@ impl App {
             }
         }
         if !matches!(panel, Panel::Providers | Panel::Setup) {
+            // (the models page, shown at once from what was kept, keeps the row chosen in it: filling the list again drops it)
+            let chosen = if panel == Panel::Models { self.list_selection() } else { None };
             self.fill_list();
+            if let Some(at) = chosen {
+                SendMessageW(self.list, LB_SETCURSEL, at, 0);
+                self.list_to_choice = true;
+            }
         }
         if (panel == Panel::Start && !self.start_folders.is_empty()) || (panel == Panel::Permissions && !self.shown_rules.is_empty()) || (panel == Panel::Sessions && !self.list_rows.is_empty()) {
             SendMessageW(self.list, LB_SETCURSEL, 0, 0);
@@ -10446,7 +10614,14 @@ impl App {
     /// The first button of the models panel: to start a setup, or to end the one that is running.
     unsafe fn show_setup_button(&self) {
         let cancelling = self.setup_cancel.load(Ordering::Relaxed);
-        set_text(self.buttons[0], if cancelling && self.setting_up { t("Cancelling...") } else if self.setting_up { t("Cancel download") } else { t("Download / verify") });
+        // (what pressing it does to the model chosen: checks the one in use, switches to one on this PC, fetches another first)
+        let idle = match (self.panel, self.chosen_model().and_then(|at| self.catalog_have.get(at))) {
+            (Panel::Models, Some(Have::InUse)) => t("Verify"),
+            (Panel::Models, Some(Have::Here)) => t("Use this"),
+            (Panel::Models, Some(Have::None)) => t("Download and use"),
+            _ => t("Download / verify"),
+        };
+        set_text(self.buttons[0], if cancelling && self.setting_up { t("Cancelling...") } else if self.setting_up { t("Cancel download") } else { idle });
         self.set_button_kinds(&[if self.setting_up { ButtonKind::Secondary } else { ButtonKind::Primary }, ButtonKind::Secondary, ButtonKind::Secondary]);
         EnableWindow(self.buttons[0], i32::from(!(cancelling && self.setting_up) && self.refusal.is_none() && engine::find(&self.settings).is_some()));
     }
@@ -10467,7 +10642,7 @@ impl App {
 
     /// The words of the chosen model's licence on its link, before its download is asked for.
     unsafe fn update_licence_link(&self) {
-        let line = self.list_selection().and_then(|at| self.catalog.get(at)).and_then(engine::CatalogEntry::licence_line);
+        let line = self.chosen_model().and_then(|at| self.catalog.get(at)).and_then(engine::CatalogEntry::licence_line);
         set_text(self.licence_link, line.as_deref().unwrap_or(""));
     }
 
@@ -10541,7 +10716,6 @@ impl App {
         }
         let mode = self.current_mode();
         set_text(self.mode_select, t(MODES.iter().find(|(known, _)| *known == mode).map_or("", |(_, name)| name)));
-        set_text(self.helper_select, self.settings.helper_provider().map_or(t("The model in use"), |provider| provider.name.as_str()));
         set_text(self.toggle_language, match self.settings.language.as_str() {
             "ja" => t("Japanese, always"),
             "en" => t("English, always"),
@@ -11727,7 +11901,7 @@ impl App {
     /// The model the Models page is about is the one set up: its files say what the row says. Another one chosen is still only a choice.
     fn vision_for_installed(&self) -> Option<crate::vision::Installed> {
         let installed = self.vision_installed()?;
-        match unsafe { self.list_selection() }.and_then(|at| self.catalog.get(at)) {
+        match unsafe { self.chosen_model() }.and_then(|at| self.catalog.get(at)) {
             Some(entry) if entry.bundle.is_some() && !entry.is(&installed.bundle) => None,
             _ => Some(installed),
         }
@@ -11735,7 +11909,7 @@ impl App {
 
     /// What the row says, with the file's size; none for a model that has no such file.
     fn vision_row(&self) -> Option<String> {
-        let chosen = unsafe { self.list_selection() }.and_then(|at| self.catalog.get(at));
+        let chosen = unsafe { self.chosen_model() }.and_then(|at| self.catalog.get(at));
         // (only the list says what a model has)
         if chosen.is_some_and(|entry| entry.download_bytes.is_some() && entry.vision_bytes.is_none()) {
             return None;
@@ -11881,7 +12055,7 @@ impl App {
 
     /// The row of the list chosen.
     fn chosen_entry(&self) -> Option<&CatalogEntry> {
-        unsafe { self.list_selection() }.and_then(|at| self.catalog.get(at))
+        unsafe { self.chosen_model() }.and_then(|at| self.catalog.get(at))
     }
 
     /// The model set up and its row of the list, when the Models page is about it.
@@ -12125,9 +12299,6 @@ impl App {
         if let Some((provider, model, window)) = &self.provider {
             let _ = handle.commands.send(Command::Provider(provider.clone(), model.clone(), *window));
         }
-        if self.helper.is_some() {
-            let _ = handle.commands.send(Command::HelperProvider(self.helper.clone()));
-        }
         (handle, events)
     }
 
@@ -12210,7 +12381,6 @@ impl App {
         let (handle, events) = self.spawn_agent();
         let agent = std::mem::replace(&mut self.agent, handle);
         let events = std::mem::replace(&mut self.events, events);
-        let helpers = self.take_live_helpers();
         self.parked.push(Parked {
             path: self.current_session.clone(),
             workspace: self.workspace.clone(),
@@ -12238,7 +12408,6 @@ impl App {
             woken: std::mem::take(&mut self.woken_turn),
             waiting: std::mem::take(&mut self.waiting),
             waiting_taken: self.waiting_taken,
-            helpers,
         });
         self.running = false;
         self.stop_asked = false;
@@ -12315,11 +12484,8 @@ impl App {
             let shown = crate::mask::hide_keys(&self.answer).into_owned();
             self.append_answer(&shown);
         }
-        // (the helpers it has at work have their cards, and are not rows of the calls)
-        let helping: Vec<String> = parked.helpers.iter().filter_map(|(card, _)| card.helper_call().map(str::to_string)).collect();
-        self.restore_live_helpers(parked.helpers);
         // (the calls it has under way, which its file does not know of yet)
-        let running: Vec<RunEntry> = self.tools_running.iter().filter(|(id, (tool, _))| !cards::is_asking(tool) && !helping.iter().any(|call| call == *id)).map(|(id, (tool, summary))| RunEntry::running(id.clone(), tool.clone(), summary.clone())).collect();
+        let running: Vec<RunEntry> = self.tools_running.iter().filter(|(_, (tool, _))| !cards::is_asking(tool)).map(|(id, (tool, summary))| RunEntry::running(id.clone(), tool.clone(), summary.clone())).collect();
         if self.settings.compact_tools && !running.is_empty() {
             let at = self.open_run();
             self.runs[at].entries = running;
@@ -13127,24 +13293,63 @@ impl App {
             draw_text(device, name, RECT { left: area.left + s(ds::space::M), right, ..area }, self.fonts.body, if selected { theme::text() } else { theme::soft() }, ONE_LINE);
             return;
         }
+        // The models list's own rows: words over a part of it, low in their row, and a model whose bundles fold under it.
+        let model_row = if self.panel == Panel::Models { self.model_rows.get(item.itemID as usize) } else { None };
+        if let Some(ModelRow::Heading(_)) = model_row {
+            draw_text(device, &row.title, RECT { left: area.left + s(ds::space::M), right: area.right - s(ds::space::M), top: area.top + s(ds::space::M), bottom: area.bottom - s(ds::space::XS) }, self.fonts.small, theme::faint(), ONE_LINE | DT_BOTTOM);
+            return;
+        }
         if selected || self.list_hover == Some(item.itemID as usize) {
             rounded(device, RECT { left: area.left + s(ds::space::HAIR), right: area.right - s(ds::space::HAIR), top: area.top + s(ds::space::PIXEL), bottom: area.bottom - s(ds::space::PIXEL) }, s(ds::radius::CONTROL), Some(theme::raised()), None);
         }
         let mut left = area.left + s(ds::space::M);
+        let bundle_at = match model_row {
+            Some(ModelRow::Bundle { at, under }) => {
+                if *under {
+                    left += s(ds::space::XL);
+                }
+                Some(*at)
+            }
+            Some(ModelRow::Family { open, .. }) => {
+                let mark = if *open { "\u{25be}" } else { "\u{25b8}" };
+                let across = s(ds::space::L);
+                draw_text(device, mark, RECT { left, right: left + across, ..area }, self.fonts.body, theme::muted(), ONE_LINE);
+                left += across;
+                None
+            }
+            _ => Some(item.itemID as usize),
+        };
         if row.active {
             let dot = s(ds::space::S);
             rounded(device, rect(left, (area.top + area.bottom - dot) / 2, dot, dot), dot / 2, Some(theme::accent()), None);
             left += dot + s(ds::space::S);
         }
         let middle = (area.top + area.bottom) / 2;
+        // (a model on this PC says so at the row's end: the one in use, and those whose files are here)
+        let mut right = area.right - s(ds::space::M);
+        if self.panel == Panel::Models {
+            let chip = match bundle_at.and_then(|at| self.catalog_have.get(at)) {
+                Some(Have::InUse) => Some((t("In use"), Some(theme::accent()), None, theme::on_accent())),
+                Some(Have::Here) => Some((t("Downloaded"), Some(theme::surface()), Some(theme::good()), theme::good())),
+                _ => None,
+            };
+            if let Some((words, fill, border, color)) = chip {
+                let across = text_width(self.fonts.small, words) + 2 * s(ds::space::S);
+                let tall = s(ds::size::TEXT_LINE);
+                let pill = rect(right - across, middle - tall / 2, across, tall);
+                rounded(device, pill, tall / 2, fill, border);
+                draw_text(device, words, pill, self.fonts.small, color, DT_CENTER | ONE_LINE);
+                right = pill.left - s(ds::space::S);
+            }
+        }
         // (a model short of graphics memory here: greyed, and there to choose)
-        let short = self.panel == Panel::Models && self.catalog.get(item.itemID as usize).is_some_and(|entry| !entry.runs);
+        let short = self.panel == Panel::Models && bundle_at.and_then(|at| self.catalog.get(at)).is_some_and(|entry| !entry.runs);
         let (title_color, detail_color) = if short { (theme::faint(), theme::faint()) } else { (theme::text(), theme::muted()) };
         if row.detail.is_empty() {
-            draw_text(device, &row.title, RECT { left, right: area.right - s(ds::space::M), ..area }, self.fonts.body, title_color, ONE_LINE);
+            draw_text(device, &row.title, RECT { left, right, ..area }, self.fonts.body, title_color, ONE_LINE);
         } else {
-            draw_text(device, &row.title, RECT { left, right: area.right - s(ds::space::M), top: area.top + s(ds::space::XS), bottom: middle + s(ds::space::PIXEL) }, self.fonts.body, title_color, ONE_LINE);
-            draw_text(device, &row.detail, RECT { left, right: area.right - s(ds::space::M), top: middle, bottom: area.bottom - s(ds::space::XS) }, self.fonts.small, detail_color, ONE_LINE);
+            draw_text(device, &row.title, RECT { left, right, top: area.top + s(ds::space::XS), bottom: middle + s(ds::space::PIXEL) }, self.fonts.body, title_color, ONE_LINE);
+            draw_text(device, &row.detail, RECT { left, right, top: middle, bottom: area.bottom - s(ds::space::XS) }, self.fonts.small, detail_color, ONE_LINE);
         }
     }
 
@@ -13586,9 +13791,6 @@ impl App {
                 if self.settings.active == self.settings.providers[at].name {
                     self.settings.active = provider.name.clone();
                 }
-                if self.settings.helper == self.settings.providers[at].name {
-                    self.settings.helper = provider.name.clone();
-                }
                 self.settings.providers[at] = provider;
             }
             None => {
@@ -13598,8 +13800,6 @@ impl App {
         }
         self.save();
         self.fill_providers();
-        // (the helper's own connection may be the one changed)
-        self.connect_helper();
         match left_behind {
             Some(words) => self.problem_in_panel(&words),
             None => self.say_in_panel(t("Saved.")),
@@ -13613,41 +13813,6 @@ impl App {
         if starts_the_engine(self.engine_waits, self.setup_holds_off_the_engine(), self.engine_failed_at.map(|at| at.elapsed())) {
             self.connect();
         }
-    }
-
-    /// Connects the model explore's helper reads with, where the settings name another connection than the one in use, and hands it to every agent; with
-    /// none, or until it is connected, or if it cannot be, the helper reads with the conversation's model. One that is connected already, from the same
-    /// settings, is kept.
-    unsafe fn connect_helper(&mut self) {
-        let wanted = self.settings.helper_provider().cloned();
-        if wanted.is_some() && wanted == self.helper_for && self.helper.is_some() {
-            return;
-        }
-        self.helper_generation += 1;
-        self.set_helper(None);
-        self.helper_for = wanted.clone();
-        self.helper_said = (String::new(), false);
-        let Some(provider) = wanted else { return };
-        self.helper_said = (tf("Connecting {0}.", &[&provider.name]), false);
-        let (poster, generation) = (self.poster.clone(), self.helper_generation);
-        std::thread::spawn(move || {
-            let began = std::time::Instant::now();
-            let result = helper_client(&provider);
-            let ms = began.elapsed().as_millis() as u64;
-            poster.send(match result {
-                Ok((client, model, window)) => Note::HelperConnected { generation, provider: client, model, window, ms },
-                Err(error) => Note::HelperFailed { generation, name: provider.name.clone(), error, ms },
-            });
-        });
-    }
-
-    /// The helper's model for every agent, the ones on screen and the ones parked, and for those still to come.
-    fn set_helper(&mut self, helper: Option<(Arc<dyn Provider>, String, u64)>) {
-        for parked in &self.parked {
-            let _ = parked.agent.commands.send(Command::HelperProvider(helper.clone()));
-        }
-        let _ = self.agent.commands.send(Command::HelperProvider(helper.clone()));
-        self.helper = helper;
     }
 
     /// Starts using the active provider: stops what the last one needed and connects on another thread.
@@ -13667,6 +13832,7 @@ impl App {
         self.straydog = false;
         self.connecting_engine = None;
         self.model.clear();
+        self.served_model = None;
         self.provider_models.clear();
         self.rate = None;
         self.window_tokens = 0;
@@ -13691,7 +13857,7 @@ impl App {
                 std::thread::spawn(move || {
                     let result = anthropic_client(&provider);
                     poster.send(match result {
-                        Ok((client, model, window)) => Note::Connected { generation, model, window, straydog: false, vision: None, provider: Arc::new(client) },
+                        Ok((client, model, window)) => Note::Connected { generation, model, window, straydog: false, vision: None, provider: Arc::new(client), served: None },
                         Err(error) => Note::ConnectFailed(generation, error),
                     });
                 });
@@ -13762,7 +13928,7 @@ impl App {
                         client.vision = info.vision;
                     }
                     poster.send(match result {
-                        Ok(info) => Note::Connected { generation, model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
+                        Ok(info) => Note::Connected { generation, served: info.straydog.then(|| info.model.clone()), model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
                         Err(error) => Note::ConnectFailed(generation, engine::in_plain_words(&error)),
                     });
                 });
@@ -13779,7 +13945,7 @@ impl App {
                         described(client)
                     })();
                     poster.send(match result {
-                        Ok((client, info)) => Note::Connected { generation, model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
+                        Ok((client, info)) => Note::Connected { generation, served: info.straydog.then(|| info.model.clone()), model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
                         Err(error) => Note::ConnectFailed(generation, error),
                     });
                 });
@@ -13799,7 +13965,7 @@ impl App {
                         Ok(provider.model)
                     };
                     poster.send(match model {
-                        Ok(model) => Note::Connected { generation, model, window: codex::context_fallback(), straydog: false, vision: None, provider: Arc::new(client) },
+                        Ok(model) => Note::Connected { generation, model, window: codex::context_fallback(), straydog: false, vision: None, provider: Arc::new(client), served: None },
                         Err(error) => Note::ConnectFailed(generation, error),
                     });
                 });
@@ -14012,9 +14178,7 @@ impl App {
         set_text(self.transcript, "");
         self.last_answer.clear();
         // (what the panel on the right showed of the session before is of it)
-        self.steps = None;
         self.timeline_session_changed();
-        self.helpers_live.clear();
         self.shown.clear();
         self.answers.clear();
         self.user_cards.clear();
@@ -14100,7 +14264,7 @@ impl App {
                         self.mark_answer(text, &written_words(message), Some(index));
                     }
                     for call in message.tool_calls.iter().flatten() {
-                        // A question put to the person, a plan and a helper's look are cards of their own, with what came of them.
+                        // A question put to the person and a plan are cards of their own, with what came of them.
                         if let Some((_, card)) = kept_cards.iter().find(|(id, _)| *id == call.id) {
                             self.flush_told_calls(&mut told);
                             self.write_card(card);
@@ -14172,18 +14336,6 @@ impl App {
             Event::ToolEnded { id, .. } => {
                 parked.tools_running.remove(&id);
             }
-            Event::HelperStarted { id, task, file, .. } => {
-                let number = file.as_deref().and_then(|name| session::helper_number(Path::new(name)));
-                parked.helpers.push((Card::helper_begun(&id, &task, number), std::time::Instant::now()));
-            }
-            Event::HelperStep { id, step, most, tool, summary, tokens, elapsed } => {
-                if let Some((card, told_at)) = parked.helpers.iter_mut().find(|(card, _)| card.helper_call() == Some(id.as_str())) {
-                    card.helper_step(step, most, &tool, &summary, tokens, elapsed.as_millis() as u64);
-                    *told_at = std::time::Instant::now();
-                }
-            }
-            // (a helper that ended while it was out of sight is in the file the session is shown from)
-            Event::HelperEnded { id, .. } => parked.helpers.retain(|(card, _)| card.helper_call() != Some(id.as_str())),
             Event::TurnStarted => parked.running = true,
             Event::Woken(_) => {
                 parked.running = true;
@@ -14595,22 +14747,11 @@ impl App {
                     self.tools_running.insert(id, (tool, summary));
                 }
             }
-            // (a look by a helper takes minutes: its card says what it is on, and how long it has gone on)
-            Event::HelperStarted { id, task, file, .. } => self.helper_begin(id, task, file),
-            Event::HelperStep { id, step, most, tool, summary, tokens, elapsed } => self.helper_step_told(&id, step, most, &tool, &summary, tokens, elapsed),
             // (a program's call: the timeline has it, above; the conversation shows the program's call as one)
             Event::ProgramStep { .. } => {}
-            Event::HelperEnded { id, how, steps, files, tokens, elapsed, helper } => self.helper_end_told(&id, &how, steps, files, tokens, elapsed, helper.map(|helper| helper.number)),
             Event::ToolEnded { id, .. } if self.tools_running.get(&id).is_some_and(|(tool, _)| cards::is_asking(tool)) => {
                 self.tools_running.remove(&id);
                 if self.tools_running.is_empty() && !self.waits_for_person() {
-                    self.set_activity(t("Thinking…").into());
-                }
-            }
-            // (a helper's call has its card: what the call came to is said there, and not in a row of the calls)
-            Event::ToolEnded { id, .. } if self.tools_running.get(&id).is_some_and(|(tool, _)| tool == "explore") && self.has_helper_card(&id) => {
-                self.tools_running.remove(&id);
-                if self.tools_running.is_empty() || !self.group_live_tools {
                     self.set_activity(t("Thinking…").into());
                 }
             }
@@ -14991,7 +15132,7 @@ impl App {
                 self.connection = text;
                 self.update_status();
             }
-            Note::Connected { generation, provider, model, window, straydog, vision } if generation == current => {
+            Note::Connected { generation, provider, model, window, straydog, vision, served } if generation == current => {
                 if straydog && self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
                     if let Some(started) = self.connecting_engine.as_deref() { engine_updates::mark_ready(&self.folder, started); }
                 }
@@ -15002,6 +15143,7 @@ impl App {
                 self.vision = vision;
                 self.connection = if straydog { "ready · Straydog".into() } else { "ready".into() };
                 self.model = model.clone();
+                self.served_model = served;
                 self.window_tokens = window;
                 self.straydog = straydog;
                 for parked in &self.parked {
@@ -15009,8 +15151,6 @@ impl App {
                 }
                 self.provider = Some((provider.clone(), model.clone(), window));
                 let _ = self.agent.commands.send(Command::Provider(provider, model, window));
-                // (which connection is the helper's own depends on the one in use)
-                self.connect_helper();
                 self.update_status();
                 self.send_effort();
                 if !self.attachments.is_empty() || self.queued.iter().any(|item| !item.images.is_empty()) {
@@ -15086,23 +15226,7 @@ impl App {
                 self.engine = Some(started);
             }
             // Dropped, it stops: the person moved on while it started.
-            Note::HelperConnected { generation, provider, model, window, ms } if generation == self.helper_generation => {
-                let outcome = format!("ok: {model}, {window} tokens");
-                self.helper_said = (tf("Explore reads with {0}.", &[&model]), false);
-                self.set_helper(Some((provider, model, window)));
-                let _ = self.agent.commands.send(Command::Connection { at: dogmind_agent::trajectory::now(), what: "helper".into(), ms, outcome });
-                if self.panel == Panel::Providers {
-                    self.layout();
-                }
-            }
-            Note::HelperFailed { generation, name, error, ms } if generation == self.helper_generation => {
-                self.helper_said = (tf("{0} could not be reached, and explore reads with the model in use: {1}", &[&name, &error]), true);
-                let _ = self.agent.commands.send(Command::Connection { at: dogmind_agent::trajectory::now(), what: "helper".into(), ms, outcome: format!("failed: {error}") });
-                if self.panel == Panel::Providers {
-                    self.layout();
-                }
-            }
-            Note::EngineStarted(..) | Note::Status(..) | Note::Models(..) | Note::Connected { .. } | Note::ConnectFailed(..) | Note::HelperConnected { .. } | Note::HelperFailed { .. } => {}
+            Note::EngineStarted(..) | Note::Status(..) | Note::Models(..) | Note::Connected { .. } | Note::ConnectFailed(..) => {}
             Note::Attached { path, result } => self.file_attached(path, result),
             Note::Thumb { path, room, decoded } => self.thumb_came(path, room, decoded),
             Note::Sessions(mut sessions) => {
@@ -15216,7 +15340,8 @@ impl App {
                     self.set_panel(Panel::Permissions);
                 }
             }
-            Note::Catalog(result) if self.panel == Panel::Setup => {
+            Note::Catalog(said_by, result) if self.panel == Panel::Setup => {
+                self.keep_catalog(said_by, &result);
                 // The first screen's first row, and it is not offered first if it cannot run.
                 let said = match &result {
                     Ok(catalog) => catalog.refusal.as_ref().map(|refusal| refusal.short().to_string()),
@@ -15230,37 +15355,41 @@ impl App {
                     InvalidateRect(self.list, std::ptr::null(), 1);
                 }
             }
-            Note::Catalog(result) => {
+            Note::Catalog(said_by, result) => {
+                let same = self.keep_catalog(said_by, &result);
                 if self.panel != Panel::Models {
                     return;
                 }
-                match result {
-                    Ok(catalog) => {
+                // (the list shown from what was kept, and the engine says the same again: what the person has chosen in it stays, and only what it says of the machine is new)
+                if same && self.catalog_from_kept {
+                    if let Ok(catalog) = result {
                         if let Some(bytes) = catalog.gpu_vram_bytes {
                             self.vram_max_steps = vram_steps_for_bytes(bytes);
                             self.vram_steps = self.vram_steps.min(self.vram_max_steps);
                         }
-                        InvalidateRect(self.vram_slider, std::ptr::null(), 0);
-                        self.catalog = catalog.entries;
                         self.machine_line = catalog.machine;
-                        self.refusal = catalog.refusal;
-                        self.show_setup_button();
-                        self.list_rows = self.catalog.iter().map(|entry| ListRow {
-                            title: if entry.origin.is_empty() { entry.name.clone() } else { format!("{}  ·  {}", entry.name, entry.origin) },
-                            detail: entry.detail.clone(),
-                            active: false,
-                        }).collect();
-                        self.fill_list();
-                        let at = opening_row(&self.catalog, self.vision_installed().as_ref().map(|installed| &installed.bundle));
-                        SendMessageW(self.list, LB_SETCURSEL, at, 0);
-                        self.offer_context(Some(at));
-                        self.update_licence_link();
-                        self.update_vision_chip();
-                        self.update_drafter_segments();
-                        if self.panel_log == t("Asking Straydog...") { self.panel_log.clear(); }
+                        self.layout();
+                        InvalidateRect(if self.modal_open { self.pane } else { self.window }, std::ptr::null(), 0);
+                    }
+                    return;
+                }
+                // (shown from what was kept, and the engine says otherwise now, as what it recommends follows the free memory: the model chosen in the list stays chosen)
+                let chosen = if self.catalog_from_kept { self.chosen_model().and_then(|at| self.catalog.get(at)).map(|entry| entry.bundle.clone()) } else { None };
+                self.catalog_from_kept = false;
+                match result {
+                    Ok(catalog) => {
+                        self.show_catalog(catalog);
+                        if let Some(at) = chosen.and_then(|bundle| self.catalog.iter().position(|entry| entry.bundle == bundle)) {
+                            self.fill_models(Some(at));
+                            self.offer_context(Some(at));
+                            self.update_licence_link();
+                            self.update_vision_chip();
+                            self.update_drafter_segments();
+                        }
                     }
                     Err(error) => {
                         self.catalog.clear();
+                        self.catalog_have.clear();
                         self.list_rows.clear();
                         self.fill_list();
                         self.refusal = Some(Refusal::DoesNotStart(error));
@@ -15569,7 +15698,7 @@ impl App {
             self.problem_in_panel(&error);
             return;
         }
-        let Some(entry) = self.list_selection().and_then(|at| self.catalog.get(at)).cloned() else {
+        let Some(entry) = self.chosen_model().and_then(|at| self.catalog.get(at)).cloned() else {
             self.problem_in_panel(t("Choose a model from the list."));
             return;
         };
@@ -15810,9 +15939,6 @@ impl App {
             (Panel::Providers, 3) => {
                 if let Some(at) = self.selected_provider.filter(|&at| at < self.settings.providers.len() && self.settings.providers.len() > 1) {
                     let gone = self.settings.providers.remove(at);
-                    if gone.name == self.settings.helper {
-                        self.settings.helper.clear();
-                    }
                     let left_behind = settings::remove_key(crate::keys::store(), &gone.api_key);
                     let was_active = gone.name == self.settings.active;
                     if was_active {
@@ -15825,7 +15951,6 @@ impl App {
                     if was_active {
                         self.connect();
                     }
-                    self.connect_helper();
                     // (the connection is gone either way: what could not go with it is told, where a person looks)
                     if let Some(words) = left_behind {
                         if self.panel == Panel::Chat { self.say(&words) } else { self.problem_in_panel(&words) }
@@ -16095,7 +16220,6 @@ impl App {
             (self.preview_reload, t("Reload")),
             (self.preview_browser, t("Open in browser")),
             (self.preview_close, t("Close the preview")),
-            (self.steps_close, t("Close the steps")),
             (self.find_previous, t("Previous")),
             (self.find_next, t("Next")),
             (self.find_close, t("Close")),
@@ -16215,14 +16339,6 @@ impl App {
                 let shown = ProviderConfig { name: get_text(self.fields[0]), kind: self.kind, base_url: String::new(), model: String::new(), api_key: String::new() };
                 self.show_provider_fields(&shown);
             }
-            _ if (M_HELPER..M_HELPER + HELPER_CHOICES).contains(&id) => {
-                let offered = self.settings.helper_choices();
-                self.settings.helper = if id == M_HELPER { String::new() } else { offered.get(id - M_HELPER - 1).cloned().unwrap_or_default() };
-                self.save();
-                self.connect_helper();
-                self.update_toggles();
-                self.layout();
-            }
             _ if id >= M_PROVIDER && id - M_PROVIDER < self.settings.providers.len() => {
                 self.settings.active = self.settings.providers[id - M_PROVIDER].name.clone();
                 self.save();
@@ -16256,7 +16372,7 @@ impl App {
                 self.popup(self.mode_chip, &items);
             }
             ID_EFFORT_CHIP => {
-                let model = model_of_effort(&self.settings, &self.model).to_string();
+                let model = model_of_effort(&self.settings, &self.model, self.served_model.as_deref()).to_string();
                 let mut items: Vec<(usize, String, bool)> = self.efforts().iter().enumerate().filter(|(_, (known, _))| effort_offered(&model, *known))
                     .map(|(at, (known, name))| (M_EFFORT + at, t(name).to_string(), *known == self.settings.effort.as_deref())).collect();
                 items.push((0, String::new(), false));
@@ -16846,9 +16962,40 @@ unsafe fn list_row_at(window: HWND, position: LPARAM) -> Option<usize> {
     (PtInRect(&area, point) != 0).then_some(index)
 }
 
-unsafe fn paint_side_list(app: &mut App, window: HWND, base: WNDPROC, device: HDC, client: RECT) {
-    FillRect(device, &client, app.brushes[1]);
+/// A list's background, its rows and its thin bar, in `device`: the background is the one the list asks its parent for, as it would erase with it.
+unsafe fn paint_list(app: &mut App, window: HWND, base: WNDPROC, device: HDC, client: RECT) {
+    let brush = SendMessageW(GetParent(window), WM_CTLCOLORLISTBOX, device as WPARAM, window as LPARAM) as HBRUSH;
+    FillRect(device, &client, if brush.is_null() { app.brushes[1] } else { brush });
     with_thin_bar(app, window, base, WM_PRINTCLIENT, device as WPARAM, PRF_CLIENT as LPARAM);
+}
+
+/// The narrowest and the widest the sidebar is dragged to, in the units of a screen of 96 dpi.
+const SIDEBAR_LEAST: i32 = 200;
+const SIDEBAR_MOST: i32 = 480;
+/// What a sidebar dragged wider leaves the conversation beside it, at the least.
+const SIDEBAR_LEAVES: i32 = 520;
+/// How far either side of the sidebar's edge the pointer takes hold of it.
+const SIDEBAR_EDGE: i32 = 4;
+
+/// The sidebar's width in a window `width` across: as wide as the person made it (`chosen`, at 96 dpi), within its least and most, and never so wide
+/// that the conversation has less than its share beside it.
+fn sidebar_width_for(chosen: i32, width: i32, dpi: u32) -> i32 {
+    let s = |value: i32| scale(dpi, value);
+    let most = s(SIDEBAR_MOST).min(width - s(SIDEBAR_LEAVES)).max(s(SIDEBAR_LEAST));
+    s(chosen).clamp(s(SIDEBAR_LEAST), most)
+}
+
+/// Where the pointer is in `window`, in its client's units.
+unsafe fn pointer_in(window: HWND) -> (i32, i32) {
+    let mut point: POINT = std::mem::zeroed();
+    GetCursorPos(&mut point);
+    ScreenToClient(window, &mut point);
+    (point.x, point.y)
+}
+
+/// The width at 96 dpi of a sidebar dragged to `x` on a screen of `dpi`, within its least and most.
+fn sidebar_chosen_at(x: i32, dpi: u32) -> i32 {
+    (x * 96 / dpi.max(1) as i32).clamp(SIDEBAR_LEAST, SIDEBAR_MOST)
 }
 
 /// The list boxes, with hover and, in the sidebar, a click that knows where it fell.
@@ -16857,15 +17004,18 @@ unsafe extern "system" fn list_subclass(window: HWND, message: u32, wparam: WPAR
     let base = std::mem::transmute::<isize, WNDPROC>(app.list_procedure);
     let is_side = window == app.side;
     let is_tree = window == app.tree_list;
+    // (the sidebar's and the settings' lists are drawn whole in a bitmap and then shown: erased first and drawn row by row on the screen, as a list
+    // box does, the settings' list flickered at each scroll, press and search)
+    let buffered = is_side || window == app.list;
     match message {
-        WM_ERASEBKGND if is_side => 1,
-        WM_PRINTCLIENT if is_side => {
+        WM_ERASEBKGND if buffered => 1,
+        WM_PRINTCLIENT if buffered => {
             let mut client: RECT = std::mem::zeroed();
             GetClientRect(window, &mut client);
-            paint_side_list(app, window, base, wparam as HDC, client);
+            paint_list(app, window, base, wparam as HDC, client);
             0
         }
-        WM_PAINT if is_side => {
+        WM_PAINT if buffered => {
             let mut paint: PAINTSTRUCT = std::mem::zeroed();
             let target = BeginPaint(window, &mut paint);
             let mut client: RECT = std::mem::zeroed();
@@ -16875,11 +17025,11 @@ unsafe extern "system" fn list_subclass(window: HWND, message: u32, wparam: WPAR
                 let bitmap = CreateCompatibleBitmap(target, client.right, client.bottom);
                 if !device.is_null() && !bitmap.is_null() {
                     let previous = SelectObject(device, bitmap);
-                    paint_side_list(app, window, base, device, client);
+                    paint_list(app, window, base, device, client);
                     BitBlt(target, 0, 0, client.right, client.bottom, device, 0, 0, SRCCOPY);
                     SelectObject(device, previous);
                 } else {
-                    paint_side_list(app, window, base, target, client);
+                    paint_list(app, window, base, target, client);
                 }
                 DeleteObject(bitmap);
                 DeleteDC(device);
@@ -16979,6 +17129,83 @@ fn vram_steps_for_bytes(bytes: u64) -> i32 {
 
 /// The row the Models page opens on: the model set up, when the list has it, so that what the page offers for it (its faster-writing data, its
 /// pictures, its context) acts on it from the start; the first row, the one Straydog recommends, when none is set up or the list does not have it.
+/// What of a model of the catalog is on this PC, in the order the models page lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Have {
+    /// The model set up: what this PC's Straydog runs.
+    InUse,
+    /// Its files are where setup puts them.
+    Here,
+    None,
+}
+
+/// What of `entry` is on this PC: the bundle set up, or one whose files are where setup puts it (`DIR/<model>/<provider>-<quant>`, a `.gguf` in it).
+fn have_of(entry: &CatalogEntry, set_up: Option<&engine::Bundle>, root: Option<&Path>) -> Have {
+    let Some(bundle) = entry.bundle.as_ref() else { return Have::None };
+    if set_up.is_some_and(|set_up| entry.is(set_up)) {
+        return Have::InUse;
+    }
+    let (Some(root), Some(model), Some(provider)) = (root, bundle.model.as_deref(), bundle.provider.as_deref()) else { return Have::None };
+    let folder = root.join(model).join(format!("{provider}-{}", bundle.quant));
+    let here = std::fs::read_dir(folder).is_ok_and(|files| files.flatten().any(|file| file.path().extension().is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))));
+    if here { Have::Here } else { Have::None }
+}
+
+/// A row of the models list: words over a part of it, a model whose bundles are folded under it (or open), or a bundle of the catalog (`under` its model's row).
+#[derive(Clone, Debug, PartialEq)]
+enum ModelRow {
+    Heading(&'static str),
+    Family { model: String, open: bool, bundles: usize, least: u64, most: u64 },
+    Bundle { at: usize, under: bool },
+}
+
+/// The models list: what is on this PC first, under its words, the model in use at the top; then the rest by model, each folded unless it is `open` or holds the
+/// bundle `chosen`, and a model of one bundle as that bundle. A search shows every bundle whose words have it, as they come.
+fn model_rows(catalog: &[CatalogEntry], have: &[Have], open: &HashSet<String>, query: &str, chosen: Option<usize>) -> Vec<ModelRow> {
+    let query = query.trim().to_lowercase();
+    if !query.is_empty() {
+        return catalog.iter().enumerate().filter(|(_, entry)| [&entry.name, &entry.origin, &entry.detail].iter().any(|words| words.to_lowercase().contains(&query))).map(|(at, _)| ModelRow::Bundle { at, under: false }).collect();
+    }
+    let have_at = |at: usize| have.get(at).copied().unwrap_or(Have::None);
+    let mut rows = Vec::new();
+    let mut here: Vec<usize> = (0..catalog.len()).filter(|at| have_at(*at) != Have::None).collect();
+    here.sort_by_key(|at| have_at(*at));
+    if !here.is_empty() {
+        rows.push(ModelRow::Heading("On this PC"));
+        rows.extend(here.iter().map(|at| ModelRow::Bundle { at: *at, under: false }));
+    }
+    let rest: Vec<usize> = (0..catalog.len()).filter(|at| have_at(*at) == Have::None).collect();
+    if rest.is_empty() {
+        return rows;
+    }
+    rows.push(ModelRow::Heading("To download"));
+    // (by model, in the order their first bundles come)
+    let mut families: Vec<(String, Vec<usize>)> = Vec::new();
+    for at in rest {
+        let Some(model) = catalog[at].bundle.as_ref().and_then(|bundle| bundle.model.clone()) else {
+            rows.push(ModelRow::Bundle { at, under: false });
+            continue;
+        };
+        match families.iter_mut().find(|(known, _)| *known == model) {
+            Some((_, bundles)) => bundles.push(at),
+            None => families.push((model, vec![at])),
+        }
+    }
+    for (model, bundles) in families {
+        if let [only] = bundles[..] {
+            rows.push(ModelRow::Bundle { at: only, under: false });
+            continue;
+        }
+        let sizes: Vec<u64> = bundles.iter().filter_map(|at| catalog[*at].download_bytes).collect();
+        let is_open = open.contains(&model) || chosen.is_some_and(|chosen| bundles.contains(&chosen));
+        rows.push(ModelRow::Family { model, open: is_open, bundles: bundles.len(), least: sizes.iter().copied().min().unwrap_or(0), most: sizes.iter().copied().max().unwrap_or(0) });
+        if is_open {
+            rows.extend(bundles.iter().map(|at| ModelRow::Bundle { at: *at, under: true }));
+        }
+    }
+    rows
+}
+
 fn opening_row(catalog: &[CatalogEntry], set_up: Option<&engine::Bundle>) -> usize {
     set_up.and_then(|bundle| catalog.iter().position(|entry| entry.is(bundle))).unwrap_or(0)
 }
@@ -17467,6 +17694,39 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             }
             0
         }
+        // The sidebar's edge, dragged: the sidebar is as wide as the pointer makes it, and stays so.
+        WM_LBUTTONDOWN if app.on_side_edge((lparam & 0xFFFF) as i16 as i32) => {
+            app.side_grab = Some((lparam & 0xFFFF) as i16 as i32 - app.sidebar_width);
+            SetCapture(window);
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE));
+            0
+        }
+        WM_MOUSEMOVE if app.side_grab.is_some() => {
+            let x = (lparam & 0xFFFF) as i16 as i32 - app.side_grab.unwrap_or(0);
+            let chosen = sidebar_chosen_at(x, app.dpi);
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE));
+            if app.settings.sidebar_width != Some(chosen) {
+                app.settings.sidebar_width = Some(chosen);
+                app.layout();
+                InvalidateRect(window, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONUP if app.side_grab.is_some() => {
+            app.side_grab = None;
+            ReleaseCapture();
+            app.save();
+            0
+        }
+        WM_CAPTURECHANGED if app.side_grab.is_some() => {
+            app.side_grab = None;
+            app.save();
+            0
+        }
+        WM_SETCURSOR if wparam as HWND == window && (lparam & 0xFFFF) as u32 == HTCLIENT && app.on_side_edge(pointer_in(window).0) => {
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE));
+            1
+        }
         // (a press anywhere else in the window puts the workspace picker away)
         WM_LBUTTONDOWN if app.picker_open => {
             app.close_picker();
@@ -17599,7 +17859,6 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         WM_TIMER if wparam == TIMER_DOTS => {
             app.rate_tick();
             app.run_tick();
-            app.helper_tick();
             app.timeline_tick();
             app.spinner_tick();
             0
@@ -17658,6 +17917,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 draw_text(item.hDC, &get_text(app.composer_cue), item.rcItem, app.fonts.body, theme::faint(), DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
                 return 1;
             }
+            // A list drawn in a bitmap is drawn there only. A row its list box drew on the screen by itself, for the focus or a selection, was erased and
+            // drawn again where it stood, and blinked: the sidebar's top row (the list box's focus after each refill) at each press of a session. A selection
+            // is drawn in the next paint; no row shows the focus.
+            if (item.hwndItem == app.side || item.hwndItem == app.list) && item.itemAction & ODA_DRAWENTIRE == 0 {
+                if item.itemAction & ODA_SELECT != 0 {
+                    InvalidateRect(item.hwndItem, &item.rcItem, 0);
+                }
+                return 1;
+            }
             if item.itemID != u32::MAX {
                 if item.hwndItem == app.side {
                     app.draw_side_row(item);
@@ -17699,6 +17967,17 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 }
                 if code == EN_CHANGE as usize && lparam as HWND == app.fields[1] && app.panel == Panel::Tools && app.mcp_form.is_some() {
                     app.mcp_kind_changed();
+                }
+                // (the models list, searched as it is typed)
+                if code == EN_CHANGE as usize && lparam as HWND == app.fields[1] && app.panel == Panel::Models {
+                    let typed = get_text(app.fields[1]);
+                    if typed != app.model_query {
+                        app.model_query = typed;
+                        let chosen = app.model_chosen;
+                        app.fill_models(chosen);
+                        app.show_setup_button();
+                        app.layout();
+                    }
                 }
                 return 0;
             }
@@ -17767,7 +18046,6 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     }
                 }
                 ID_PREVIEW_CLOSE => app.close_preview(),
-                ID_STEPS_CLOSE => app.steps_close(),
                 ID_FIND_PREVIOUS => app.find_go(false),
                 ID_FIND_NEXT => app.find_go(true),
                 ID_FIND_CLOSE => app.close_find(),
@@ -17865,13 +18143,6 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     app.on_menu(M_THEME + (id - ID_THEME_SEGMENT) as usize);
                     app.update_toggles();
                 }
-                ID_HELPER_SELECT => {
-                    let offered = app.settings.helper_choices();
-                    let chosen = app.settings.helper_provider().and_then(|provider| offered.iter().position(|name| *name == provider.name)).map_or(0, |at| at + 1);
-                    let names: Vec<&str> = std::iter::once("The model in use").chain(offered.iter().map(String::as_str)).take(HELPER_CHOICES).collect();
-                    app.choices(app.helper_select, M_HELPER, &names, chosen);
-                    app.update_toggles();
-                }
                 ID_MODE_SELECT => {
                     let mode = app.current_mode();
                     let chosen = MODES.iter().position(|(known, _)| *known == mode).unwrap_or(0);
@@ -17945,7 +18216,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 }
                 ID_REMOVE_ALL => app.set_panel(Panel::ConfirmRemove),
                 ID_MODEL_LICENCE => {
-                    if let Some(licence) = app.list_selection().and_then(|at| app.catalog.get(at)).and_then(|entry| entry.licence.clone()) {
+                    if let Some(licence) = app.chosen_model().and_then(|at| app.catalog.get(at)).and_then(|entry| entry.licence.clone()) {
                         open_in_browser(&licence.terms);
                     }
                 }
@@ -18012,7 +18283,25 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     }
                 }
                 ID_LIST if code == LBN_SELCHANGE as usize && app.panel == Panel::Models => {
-                    let selected = app.list_selection();
+                    // (a model's row opens or folds its bundles, and words choose nothing: the bundle chosen before stays chosen)
+                    match app.list_selection().and_then(|row| app.model_rows.get(row).cloned()) {
+                        Some(ModelRow::Family { model, open, .. }) => {
+                            if open { app.models_open.remove(&model); } else { app.models_open.insert(model); }
+                            let chosen = app.model_chosen;
+                            app.fill_models(chosen);
+                            if chosen.is_none() {
+                                SendMessageW(app.list, LB_SETCURSEL, usize::MAX, 0);
+                            }
+                        }
+                        Some(ModelRow::Heading(_)) => {
+                            let chosen = app.model_chosen;
+                            app.fill_models(chosen);
+                        }
+                        Some(ModelRow::Bundle { at, .. }) => app.model_chosen = Some(at),
+                        None => {}
+                    }
+                    let selected = app.chosen_model();
+                    app.show_setup_button();
                     app.offer_context(selected);
                     app.update_licence_link();
                     app.update_vision_chip();
@@ -18169,13 +18458,6 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
     }
     if message.message == WM_LBUTTONDOWN {
         keys_in_use(false);
-    }
-    if message.message == WM_MOUSEWHEEL && app.panel == Panel::Chat && app.steps.is_some() {
-        let (x, y) = ((message.lParam & 0xFFFF) as i16 as i32, ((message.lParam >> 16) & 0xFFFF) as i16 as i32);
-        if WindowFromPoint(POINT { x, y }) == app.steps_view {
-            app.steps_wheel(message.wParam);
-            return true;
-        }
     }
     if (message.message == WM_MOUSEWHEEL || message.message == WM_MOUSEHWHEEL) && app.timeline_shown() {
         let (x, y) = ((message.lParam & 0xFFFF) as i16 as i32, ((message.lParam >> 16) & 0xFFFF) as i16 as i32);
@@ -18536,8 +18818,6 @@ fn hidden_shown(event: Event) -> Event {
     let event = keys_hidden(event);
     match event {
         Event::ToolStarted { id, tool, summary } if markdown::has_marks(&summary) => Event::ToolStarted { id, tool, summary: markdown::show_hidden(&summary).into_owned() },
-        Event::HelperStarted { id, task, most, file } if markdown::has_marks(&task) => Event::HelperStarted { id, task: markdown::show_hidden(&task).into_owned(), most, file },
-        Event::HelperStep { id, step, most, tool, summary, tokens, elapsed } if markdown::has_marks(&summary) => Event::HelperStep { id, step, most, tool, summary: markdown::show_hidden(&summary).into_owned(), tokens, elapsed },
         Event::ProgramStep { id, call, tool, summary } if markdown::has_marks(&summary) => Event::ProgramStep { id, call, tool, summary: markdown::show_hidden(&summary).into_owned() },
         Event::ToolEnded { id, ok, declined, elapsed, output, images } if markdown::has_marks(&output) => Event::ToolEnded { id, ok, declined, elapsed, output: markdown::show_hidden(&output).into_owned(), images },
         other => other,
@@ -18551,10 +18831,7 @@ fn keys_hidden(event: Event) -> Event {
     };
     match event {
         Event::ToolStarted { id, tool, summary } => Event::ToolStarted { id, tool, summary: hide(summary) },
-        Event::HelperStarted { id, task, most, file } => Event::HelperStarted { id, task: hide(task), most, file },
-        Event::HelperStep { id, step, most, tool, summary, tokens, elapsed } => Event::HelperStep { id, step, most, tool, summary: hide(summary), tokens, elapsed },
         Event::ProgramStep { id, call, tool, summary } => Event::ProgramStep { id, call, tool, summary: hide(summary) },
-        Event::HelperEnded { id, how: agent::HelperEnd::Failed(why), steps, files, tokens, elapsed, helper } => Event::HelperEnded { id, how: agent::HelperEnd::Failed(hide(why)), steps, files, tokens, elapsed, helper },
         Event::ToolEnded { id, ok, declined, elapsed, output, images } => Event::ToolEnded { id, ok, declined, elapsed, output: hide(output), images },
         other => other,
     }
@@ -18689,6 +18966,7 @@ pub(crate) fn tool_name(tool: &str) -> &str {
         "web_search" => "Web search",
         "web_read" => "Read the web",
         "check_page" => "Check a page",
+        // (no longer a tool: as older versions' calls show in the sessions they kept)
         "explore" => "Look into",
         "run_code" => "Run a program",
         "describe_tools" => "Describe tools",
@@ -19069,13 +19347,9 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         let class = WNDCLASSW { lpfnWndProc: Some(diff_procedure), hInstance: instance, lpszClassName: diff_class.as_ptr(), hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), ..std::mem::zeroed() };
         RegisterClassW(&class);
         let diff_view = CreateWindowExW(0, diff_class.as_ptr(), std::ptr::null(), WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0, window, std::ptr::null_mut(), instance, std::ptr::null());
-        let steps_class = wide("DogSteps");
-        let class = WNDCLASSW { lpfnWndProc: Some(helper_view::steps_procedure), hInstance: instance, lpszClassName: steps_class.as_ptr(), hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), ..std::mem::zeroed() };
-        RegisterClassW(&class);
         let slider_class = wide("DogSlider");
         let class = WNDCLASSW { lpfnWndProc: Some(model_slider_procedure), hInstance: instance, lpszClassName: slider_class.as_ptr(), hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), ..std::mem::zeroed() };
         RegisterClassW(&class);
-        let steps_view = CreateWindowExW(0, steps_class.as_ptr(), std::ptr::null(), WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP, 0, 0, 0, 0, window, std::ptr::null_mut(), instance, std::ptr::null());
         let (modal_class, pane_class) = (wide("DogModal"), wide("DogPane"));
         for name in [&modal_class, &pane_class] {
             let class = WNDCLASSW { lpfnWndProc: Some(modal_procedure), hInstance: instance, lpszClassName: name.as_ptr(), hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW), ..std::mem::zeroed() };
@@ -19188,6 +19462,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             transcript_area: rect(0, 0, 0, 0),
             thumb: None,
             thumb_grab: None,
+            side_grab: None,
             shown: Vec::new(),
             replaying: false,
             transcript_rect: (0, 0, 0),
@@ -19196,6 +19471,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             composing: false,
             composer_procedure: 0,
             straydog: false,
+            served_model: None,
             modal,
             pane,
             modal_close: make_button(modal, ID_MODAL_CLOSE, "x", ButtonKind::Icon, theme::background()),
@@ -19211,7 +19487,6 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             help_section: 0,
             theme_segments: std::array::from_fn(|at| make_button(pane, ID_THEME_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
             mode_select: make_button(pane, ID_MODE_SELECT, "", ButtonKind::Select, theme::background()),
-            helper_select: make_button(pane, ID_HELPER_SELECT, "", ButtonKind::Select, theme::background()),
             key_replace: make_button(pane, ID_KEY_REPLACE, "", ButtonKind::Secondary, theme::background()),
             key_remove: make_button(pane, ID_KEY_REMOVE, "", ButtonKind::Secondary, theme::background()),
             advanced_button: make_button(pane, ID_ADVANCED, "", ButtonKind::Ghost, theme::background()),
@@ -19324,10 +19599,6 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             waiting_hits: Vec::new(),
             waiting_times: Vec::new(),
             provider: None,
-            helper: None,
-            helper_for: None,
-            helper_generation: 0,
-            helper_said: (String::new(), false),
             held_notices: HashMap::new(),
             failed_sessions: HashSet::new(),
             turn_failed: false,
@@ -19361,6 +19632,9 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             preview: None,
             preview_file: None,
             preview_url: None,
+            kept_catalog: None,
+            catalog_from_kept: false,
+            list_to_choice: false,
             preview_lines: None,
             preview_written: None,
             preview_loaded: 0,
@@ -19372,10 +19646,6 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             preview_reload: make_button(window, ID_PREVIEW_RELOAD, "rotate-cw", ButtonKind::Icon, theme::sidebar()),
             preview_browser: make_button(window, ID_PREVIEW_BROWSER, "external-link", ButtonKind::Icon, theme::sidebar()),
             preview_close: make_button(window, ID_PREVIEW_CLOSE, "x", ButtonKind::Icon, theme::sidebar()),
-            steps: None,
-            steps_view,
-            steps_close: make_button(window, ID_STEPS_CLOSE, "x", ButtonKind::Icon, theme::sidebar()),
-            helpers_live: HashMap::new(),
             todos: Vec::new(),
             git: None,
             web_seen: false,
@@ -19554,6 +19824,11 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             session_slow: HashMap::new(),
             rate: None,
             catalog: Vec::new(),
+            catalog_have: Vec::new(),
+            model_rows: Vec::new(),
+            models_open: HashSet::new(),
+            model_query: String::new(),
+            model_chosen: None,
             machine_line: String::new(),
             refusal: None,
             leaving: Leaving::No,
@@ -19620,6 +19895,11 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         engine_updates::prefer_bundled_if_newer(&app.folder);
         // What this copy runs, to see a new build come in over it.
         app.builds = std::env::current_exe().ok().into_iter().chain(engine::find(&app.settings)).map(|path| { let now = stamp(&path); (path, now) }).collect();
+        // (asked once behind the start, for the models page to open on it: the first run of a new engine takes Windows' look at it, a second or more)
+        if let Some(straydog) = engine::find(&app.settings) {
+            let poster = app.poster.clone();
+            std::thread::spawn(move || { let said = engine::load_catalog(&straydog); poster.send(Note::Catalog(straydog, said)) });
+        }
         SetTimer(window, TIMER_UPDATE, 5000, None);
         SetTimer(window, TIMER_RELEASES, FIRST_RELEASE_LOOK_MS, None);
         app.tidy_updates();
@@ -19829,9 +20109,6 @@ mod read_folder_words_tests {
     }
 }
 
-/// What the page says of the explore helper's model while nothing is to be said of its connection.
-const HELPER_WORDS: &str = "The explore tool's helper reads files and reports what it found. Another model here leaves the conversation's model and its cache alone; a cloud model is sent what the helper reads.";
-
 /// A Claude connection's client, its model and that model's context.
 fn anthropic_client(provider: &ProviderConfig) -> Result<(Anthropic, String, u64), String> {
     let key = provider.key()?.ok_or(t("Claude needs an API key"))?;
@@ -19852,29 +20129,6 @@ fn described(mut client: Client) -> Result<(Client, llm::ServerInfo), String> {
     client.app_role = info.app_role();
     client.vision = info.vision;
     Ok((client, info))
-}
-
-/// The explore helper's own connection: its provider, model and context. A server is not waited for while it loads; it is used once it answers.
-fn helper_client(provider: &ProviderConfig) -> Result<(Arc<dyn Provider>, String, u64), String> {
-    match provider.kind {
-        Kind::Anthropic => anthropic_client(provider).map(|(client, model, window)| (Arc::new(client) as Arc<dyn Provider>, model, window)),
-        Kind::Server => {
-            let (client, info) = described(Client::new(&provider.base_url, provider.key()?)?)?;
-            let model = if provider.model.is_empty() { info.model } else { provider.model.clone() };
-            Ok((Arc::new(client), model, info.context))
-        }
-        Kind::Codex => {
-            crate::machine::refresh_path();
-            let client = Codex::default();
-            let model = if provider.model.is_empty() {
-                client.models().map_err(|error| error.to_string())?.into_iter().next().ok_or_else(|| t("this plan offers no models").to_string())?
-            } else {
-                provider.model.clone()
-            };
-            Ok((Arc::new(client), model, codex::context_fallback()))
-        }
-        Kind::Embedded => Err(t("the PC's own engine is the conversation's").to_string()),
-    }
 }
 
 #[cfg(test)]
@@ -20029,6 +20283,65 @@ mod tests {
         assert_eq!(default_context_steps(Some(deepseek), 1024), 256);
         assert_eq!(model_slider_step_at(-100, 340, 800, 8), 0);
         assert_eq!(model_slider_step_at(340, 340, 800, 8), 800);
+    }
+
+    /// The sidebar dragged wider or narrower stays within its least and most, at any dpi, and leaves the conversation its share of a narrow window.
+    #[test]
+    fn the_sidebar_is_as_wide_as_it_was_dragged_within_its_bounds() {
+        assert_eq!(sidebar_width_for(320, 1600, 96), 320);
+        assert_eq!(sidebar_width_for(320, 1600, 144), 480, "the same width on a screen of 150%");
+        assert_eq!(sidebar_width_for(100, 1600, 96), SIDEBAR_LEAST);
+        assert_eq!(sidebar_width_for(900, 1600, 96), SIDEBAR_MOST);
+        // (a narrow window keeps its conversation, down to the sidebar's least)
+        assert_eq!(sidebar_width_for(480, 900, 96), 900 - SIDEBAR_LEAVES);
+        assert_eq!(sidebar_width_for(480, 600, 96), SIDEBAR_LEAST);
+        // (where the pointer let go, back at 96 dpi)
+        assert_eq!(sidebar_chosen_at(450, 144), 300);
+        assert_eq!(sidebar_chosen_at(10, 96), SIDEBAR_LEAST);
+        assert_eq!(sidebar_chosen_at(2000, 96), SIDEBAR_MOST);
+    }
+
+    /// The models list: what is on this PC first under its words, then the rest by model, a model of several bundles folded unless it is open or holds the
+    /// bundle chosen, one of one bundle as that bundle; a search lists what has the words, with nothing folded and no words over it. And a bundle's files are
+    /// found where setup puts them.
+    #[test]
+    fn the_models_list_has_what_is_here_first_and_the_rest_folded_by_model() {
+        let list = r#"{"machine":{"gpus":[{"name":"A","total_bytes":17179869184}]},"bundles":[
+            {"model":"Qwen3.8-Flash-Next","provider":"Unsloth","quant":"UD-IQ1_S","runs":true,"recommended":true,"download_bytes":72000000000},
+            {"model":"DeepSeek-V4.1-Flash-1017","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"download_bytes":275000000000},
+            {"model":"Qwen3.8-Flash-Next","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"download_bytes":74000000000},
+            {"model":"Qwen3.8-Flash-Next","provider":"ISTA-DASLab","quant":"IQ3_S","runs":true,"download_bytes":90000000000},
+            {"model":"Qwen4-35B-A3B","provider":"Unsloth","quant":"UD-Q4_K_XL","runs":true,"download_bytes":37000000000}]}"#;
+        let catalog = engine::parse_list(list, true).unwrap().entries;
+        // (by model and quantization: IQ2_XS is DeepSeek's as well as Qwen3.8's)
+        let at = |quant: &str| catalog.iter().position(|entry| entry.bundle.as_ref().is_some_and(|bundle| bundle.quant == quant && bundle.model.as_deref() != Some("DeepSeek-V4.1-Flash-1017"))).unwrap();
+        let mut have = vec![Have::None; catalog.len()];
+        have[at("IQ2_XS")] = Have::InUse;
+        have[at("UD-Q4_K_XL")] = Have::Here;
+        let rows = model_rows(&catalog, &have, &HashSet::new(), "", None);
+        assert_eq!(rows[..3], [ModelRow::Heading("On this PC"), ModelRow::Bundle { at: at("IQ2_XS"), under: false }, ModelRow::Bundle { at: at("UD-Q4_K_XL"), under: false }][..]);
+        assert_eq!(rows[3], ModelRow::Heading("To download"));
+        // (Qwen3.8's other two folded under it, DeepSeek's one as itself)
+        assert!(rows[4..].contains(&ModelRow::Family { model: "Qwen3.8-Flash-Next".into(), open: false, bundles: 2, least: 72_000_000_000, most: 90_000_000_000 }), "{rows:?}");
+        assert!(rows.contains(&ModelRow::Bundle { at: catalog.iter().position(|entry| entry.name.starts_with("DeepSeek")).unwrap(), under: false }));
+        assert!(!rows.contains(&ModelRow::Bundle { at: at("IQ3_S"), under: true }), "folded");
+        // (unfolded by the person, or holding the bundle chosen)
+        let open: HashSet<String> = ["Qwen3.8-Flash-Next".to_string()].into();
+        assert!(model_rows(&catalog, &have, &open, "", None).contains(&ModelRow::Bundle { at: at("IQ3_S"), under: true }));
+        assert!(model_rows(&catalog, &have, &HashSet::new(), "", Some(at("IQ3_S"))).contains(&ModelRow::Bundle { at: at("IQ3_S"), under: true }));
+        // (a search: the bundles with the words, nothing over them)
+        assert_eq!(model_rows(&catalog, &have, &HashSet::new(), " iq3 ", None), [ModelRow::Bundle { at: at("IQ3_S"), under: false }]);
+        assert!(model_rows(&catalog, &have, &HashSet::new(), "nothing like it", None).is_empty());
+        // Where setup puts a bundle: DIR/<model>/<provider>-<quant>, a .gguf in it.
+        let dir = crate::in_container::tempdir().unwrap();
+        let qwen4 = &catalog[at("UD-Q4_K_XL")];
+        assert_eq!(have_of(qwen4, None, Some(dir.path())), Have::None);
+        let folder = dir.path().join("Qwen4-35B-A3B").join("Unsloth-UD-Q4_K_XL");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(have_of(qwen4, None, Some(dir.path())), Have::None, "a folder with no model file in it");
+        std::fs::write(folder.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"), b"x").unwrap();
+        assert_eq!(have_of(qwen4, None, Some(dir.path())), Have::Here);
+        assert_eq!(have_of(qwen4, qwen4.bundle.as_ref(), Some(dir.path())), Have::InUse);
     }
 
     /// The Models page opens on the model set up, not on the first row: the faster-writing data chosen there acts on the model only while its row
@@ -20210,12 +20523,20 @@ mod tests {
         let mut settings = Settings::default();
         settings.providers = vec![provider("a", "deepseek-v4.1"), provider("b", ""), provider("c", "gpt-5")];
         settings.active = "a".into();
-        assert_eq!(model_of_effort(&settings, "gpt-5"), "deepseek-v4.1", "what the provider is set to");
+        assert_eq!(model_of_effort(&settings, "gpt-5", None), "deepseek-v4.1", "what the provider is set to");
         settings.active = "b".into();
-        assert_eq!(model_of_effort(&settings, "DeepSeek-V4.1"), "DeepSeek-V4.1", "set to none: what the connection settled on");
-        assert_eq!(efforts_for(model_of_effort(&settings, "DeepSeek-V4.1"))[5].1, "Max");
+        assert_eq!(model_of_effort(&settings, "DeepSeek-V4.1", None), "DeepSeek-V4.1", "set to none: what the connection settled on");
+        assert_eq!(efforts_for(model_of_effort(&settings, "DeepSeek-V4.1", None))[5].1, "Max");
         settings.active = "c".into();
-        assert_eq!(efforts_for(model_of_effort(&settings, "DeepSeek-V4.1"))[5].1, "Extra high");
+        assert_eq!(efforts_for(model_of_effort(&settings, "DeepSeek-V4.1", None))[5].1, "Extra high");
+        // a Straydog server set to the name "Straydog": what it says it runs, where that is a model known here, and the provider's name where it is not
+        settings.providers.push(provider("lan", "Straydog"));
+        settings.active = "lan".into();
+        assert_eq!(model_of_effort(&settings, "Straydog", Some("Qwen4-35B-A3B-Straydog")), "Qwen4-35B-A3B-Straydog");
+        assert!(!effort_offered(model_of_effort(&settings, "Straydog", Some("Qwen4-35B-A3B-Straydog")), Some("medium")), "no Medium for Qwen4");
+        assert_eq!(efforts_for(model_of_effort(&settings, "Straydog", Some("DeepSeek-V4.1-Flash-Straydog")))[5].1, "Max");
+        assert_eq!(model_of_effort(&settings, "Straydog", Some("some-other-model")), "Straydog", "a model not known here: as before");
+        assert_eq!(model_of_effort(&settings, "Straydog", None), "Straydog");
     }
 
     #[test]

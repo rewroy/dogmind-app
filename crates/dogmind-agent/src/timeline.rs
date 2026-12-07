@@ -1217,7 +1217,8 @@ mod tests {
         assert_eq!(said.turns[0].steps[1].calls.len(), 0);
     }
 
-    /// Read from the files, an explore's call has the steps of its helper's own conversation: why in the helper's words, and what it called.
+    /// Read from the files, an explore's call (as versions that had the tool kept one) has the steps of its helper's own conversation: why in the helper's
+    /// words, and what it called.
     #[test]
     fn an_explore_call_read_from_the_files_has_its_helpers_steps() {
         let dir = crate::in_container::tempdir().unwrap();
@@ -1225,11 +1226,16 @@ mod tests {
         for message in [Message::text("system", "s"), user("find"), assistant("", "", vec![call("e1", "explore", json!({"task": "Where is the needle?"}))]), Message::tool_result("e1", "At a.txt:1."), assistant("Done", "", vec![])] {
             session.append(&message).unwrap();
         }
-        let (mut helper, _) = session::Session::create_helper(&Default::default(), &session.path, dir.path(), "2026-11-05 10:00:02 +09:00").unwrap();
+        // (the helper's conversation, written as a session is, under the name those versions gave it beside the session)
+        let made = dir.path().join("made");
+        let mut helper = session::Session::create(&made, dir.path(), "2026-11-05 10:00:02 +09:00", "helper").unwrap();
         for message in [Message::text("system", "h"), user("Where is the needle?"), assistant("I will search for it.", "", vec![call("h1", "search_files", json!({"pattern": "needle"}))]), Message::tool_result("h1", "a.txt:1"), assistant("", "It is in a.txt, so I answer.", vec![])] {
             helper.append(&message).unwrap();
         }
-        let helper_file = helper.path.file_name().unwrap().to_string_lossy().into_owned();
+        let (made_file, kept) = (helper.path.clone(), session::helper_file_of(&session.path, 1));
+        drop(helper);
+        std::fs::rename(&made_file, &kept).unwrap();
+        let helper_file = kept.file_name().unwrap().to_string_lossy().into_owned();
         let helper_line = json!({"t": "2026-11-05T10:00:02.100+09:00", "ev": "request", "turn": 1, "req": "20261105-100000/2", "role": "helper", "started": "2026-11-05T10:00:02.100+09:00", "ms": 500, "content_chars": 0, "calls": ["search_files"], "end": "tool_calls", "helper_file": helper_file});
         let lines = [turn_start(1, "2026-11-05T10:00:00.000+09:00", 4), request(1, 1, "2026-11-05T10:00:01.000+09:00", 1000, 0, &["explore"], "tool_calls"), helper_line,
                      tool(1, 1, "e1", "explore", "2026-11-05T10:00:02.000+09:00", None), request(1, 3, "2026-11-05T10:00:05.000+09:00", 1000, 4, &[], "stop")];

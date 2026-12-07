@@ -26,22 +26,6 @@ use crate::trajectory::{self, Clock, RequestNote, Trajectory};
 use crate::web::WebSettings;
 
 const MAX_ITERATIONS: usize = 300;
-/// An `explore` helper's requests: past these it is asked to answer with what it has, and has as many more as this to do so.
-const HELPER_STEPS: usize = 20;
-/// What a second `explore` in one answer is told, and not run: each takes minutes while the agent that asked waits, and two of a DeepSeek session took 1,248 s of its 25 minutes.
-/// The effort a helper's requests ask for, where the agent's ask for one.
-const HELPER_EFFORT: &str = "low";
-/// What a second explore in one turn is told. A server with one place to generate in runs a helper beside the conversation only in turn with it: each helper is
-/// minutes of the same GPU, reading again what the conversation had read. In the comparison runs a model sent four, one after another, used some 1,100 s of a
-/// 1,500 s task on them, and answered nothing; with one helper the same task was answered in 901 s.
-const ONE_HELPER: &str = "not run: this turn's explore is used up, as each helper takes minutes of the one server while you wait. Go on yourself from what it found, with search_files and read_file.";
-/// How long a helper looks before it is told to answer with what it has. Two of them took 726 s and 522 s of a request's 25 minutes on a local model, and the
-/// turn ran out before its own answer: the agent that asked is waiting all that time, and has the rest of the work to do.
-const HELPER_TIME: Duration = Duration::from_secs(240);
-const HELPER_PAST_ENOUGH: usize = 2;
-/// What its answer brings back into the conversation, in bytes: the 4,000 characters it is told of, in Japanese too. (At 8 KB, a real
-/// review's answer of ten findings lost four from its middle.)
-const HELPER_ANSWER: usize = 16 * 1024;
 const TRANSIENT_RETRIES: u32 = 3;
 /// How long in all a turn keeps its request for a server that says it is restarting (a model's load is minutes, and so is a proxy's answer of 502 while one is replaced behind it).
 const RESTART_WAIT: Duration = Duration::from_secs(600);
@@ -160,16 +144,6 @@ fn limits_for(provider: &dyn Provider, window: u64) -> tools::Limits {
     if provider.wide_tools() && window >= WIDE_TOOLS_WINDOW { tools::Limits::WIDE } else { tools::Limits::LOCAL }
 }
 
-/// The model a helper reads with: the conversation's, or the one of its own the app named.
-struct HelperModel {
-    provider: Arc<dyn Provider>,
-    model: String,
-    window: u64,
-    limits: tools::Limits,
-    /// Whether it is another than the conversation's.
-    own: bool,
-}
-
 fn window_in_use(provided: u64) -> (u64, &'static str) {
     let asked = if cfg!(debug_assertions) { std::env::var("DOGMIND_TEST_WINDOW").ok().and_then(|text| text.trim().parse::<u64>().ok()) } else { None };
     window_with(provided, asked)
@@ -225,9 +199,6 @@ pub enum Command {
     WarmPrefix,
     /// The provider to use from now on, its model and its context (0: not known yet).
     Provider(Arc<dyn Provider>, String, u64),
-    /// The model the explore tool's helper reads with from now on, as [`Command::Provider`] says one; None: the conversation's own. The conversation stays
-    /// on its own model either way: only what the helper reads and says goes to this one.
-    HelperProvider(Option<(Arc<dyn Provider>, String, u64)>),
     /// How this agent waits for a server that restarts or stays away, from now on (a test shortens them for its own agent alone).
     Waits(Waits),
     /// How a connection to the provider went, for the trajectory: `at` is when it ended (a time as the trajectory writes them), `what` is `connect` or `loading_wait`.
@@ -318,41 +289,6 @@ pub const ANSWERED: &str = "the person answered: ";
 pub const PLAN_APPROVED: &str = "the person approved the plan, and plan mode is over: carry the plan out now, in this turn";
 pub const PLAN_CHANGE: &str = "the person wants the plan changed, and plan mode goes on: ";
 
-/// How an `explore` helper ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HelperEnd {
-    Answered,
-    /// The person's Stop on the helper, or on the turn.
-    Stopped,
-    /// It could not go on: why.
-    Failed(String),
-}
-
-/// What an `explore` call returns when the person stopped the helper alone: the agent that asked goes on without an answer.
-pub const HELPER_STOPPED: &str = "stopped by the person";
-
-/// The person's Stop on an `explore` helper alone, which the window says without a word to the agent: the turn goes on, and the helper's call ends with [`HELPER_STOPPED`].
-#[derive(Default)]
-pub struct HelperStop {
-    asked: Mutex<Option<String>>,
-}
-
-impl HelperStop {
-    /// Stop the helper of this call.
-    pub fn stop(&self, id: &str) {
-        *self.asked.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id.to_string());
-    }
-
-    fn asked(&self, id: &str) -> bool {
-        self.asked.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_deref() == Some(id)
-    }
-
-    /// A Stop that came after its helper had ended is for no other.
-    fn forget(&self) {
-        *self.asked.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    }
-}
-
 /// The answer in the result of an `ask_user` call that the session kept; none when the call failed, or was stopped before it was answered.
 pub fn answer_in(result: &str) -> Option<&str> {
     result.strip_prefix(ANSWERED)
@@ -409,13 +345,6 @@ pub enum Event {
     /// More of the arguments of a tool call the model is still writing: `index` is which of its answer. Told every so often, and at once for a new call.
     ToolWriting { index: usize, tool: String, piece: String },
     ToolStarted { id: String, tool: String, summary: String },
-    /// An `explore` helper has begun (`id` is the call's): its task as a line, the most requests it can have, and the name of the file its conversation is kept in beside the session
-    /// (none when it could not be kept).
-    HelperStarted { id: String, task: String, most: u32, file: Option<String> },
-    /// The helper calls a tool: in which of its requests (`step`, of `most`), the tool and what it is on (the path, or the pattern), what its context has come to in tokens, and how long it has worked.
-    HelperStep { id: String, step: u32, most: u32, tool: String, summary: String, tokens: u64, elapsed: Duration },
-    /// The helper is done, whichever way: `steps` requests that called a tool, `files` different files it read, and what the call's record of it is (`helper`, none when it was not kept).
-    HelperEnded { id: String, how: HelperEnd, steps: u32, files: u32, tokens: u64, elapsed: Duration, helper: Option<crate::message::HelperRef> },
     /// A program that is running (`id` is its `run_code` call's) calls a tool: its `call`-th, the tool, and what it is on. Its calls are not calls of
     /// the window's own (no `ToolStarted`): they are its program's steps.
     ProgramStep { id: String, call: u32, tool: String, summary: String },
@@ -562,8 +491,6 @@ pub struct Handle {
     pub interject: Arc<Mutex<Vec<String>>>,
     /// What the session has going on or waiting while no turn runs: the window lists it and stops any of it (`Background::stop`) without a word to the agent.
     pub background: Arc<Background>,
-    /// The person's Stop on a helper alone: the window sets it while a turn is at work.
-    pub helper_stop: Arc<HelperStop>,
 }
 
 pub struct Config {
@@ -616,8 +543,6 @@ pub fn start(config: Config, events: Sender<Event>, wake: Box<dyn Fn() + Send>) 
     let shared = live.clone();
     let background = Arc::new(Background::default());
     let kept = background.clone();
-    let helper_stop = Arc::new(HelperStop::default());
-    let helper_stops = helper_stop.clone();
     std::thread::spawn(move || {
         let mut agent = Agent::new(config, events, wake, flag);
         agent.bench.background = background.clone();
@@ -627,18 +552,11 @@ pub fn start(config: Config, events: Sender<Event>, wake: Box<dyn Fn() + Send>) 
             agent.place = Some(place);
         }
         agent.interject = added;
-        agent.helper_stop = helper_stops;
         agent.live = shared;
         agent.load_extras();
         agent.run(inbox);
     });
-    Handle { commands, cancel, live, interject, background: kept, helper_stop }
-}
-
-/// What a model wrote before any tool call it wrote out in its own markup (DeepSeek's DSML, a `<tool_call>`): a server that was not
-/// offered tools, or did not read them as calls, passes them on as words.
-fn without_call_markup(text: &str) -> &str {
-    CALL_MARKS.iter().filter_map(|mark| text.find(mark)).min().map_or(text, |at| &text[..at])
+    Handle { commands, cancel, live, interject, background: kept }
 }
 
 /// How a model's own markup for a tool call begins.
@@ -797,6 +715,19 @@ fn as_run(tool: &str, arguments: &Value, workspace: &Path) -> Option<Value> {
 
 /// What the gate makes of a call, and for a command whose line is changed before it runs, what it makes of both lines: a person approves the line that runs, so that
 /// is weighed as well as the line as written, which is the one the rules and "always" go by. The second is what the person is shown, with the line as written in it.
+/// The tools whose answers hold nothing of this PC: the web's, the model's own lists and notes, a skill's words and the servers' descriptions of their tools.
+const NOTHING_OF_THIS_PC: [&str; 13] = ["web_search", "web_read", "todo", "present", "skill", "remember", "forget", "ask_user", "submit_plan", "set_goal", "goal_status", "finish_goal", "wake_at"];
+
+/// Whether what `tool` answers may hold something of this PC: any tool but those that cannot, a server's and one added later included.
+fn reads_this_pc(tool: &str) -> bool {
+    !NOTHING_OF_THIS_PC.contains(&tool) && tool != crate::prompt::DESCRIBE_TOOLS
+}
+
+/// Whether these messages hold something of this PC: a picture the person attached, or what a tool that reads it answered.
+fn holds_this_pc(messages: &[Message]) -> bool {
+    messages.iter().any(|message| (message.role == "user" && !message.images.is_empty()) || message.tool_calls.iter().flatten().any(|call| reads_this_pc(&call.function.name)))
+}
+
 fn weigh(gate: &Gate, tool: &str, arguments: &Value, workspace: &Path) -> (Verdict, Option<Value>) {
     let written = gate.check(tool, arguments, workspace);
     let Some(mut shown) = as_run(tool, arguments, workspace) else { return (written, None) };
@@ -1202,40 +1133,7 @@ fn looks_like_a_try(path: &str) -> bool {
     file.starts_with('_') || ["tmp", "temp", "probe", "scratch", "debug"].iter().any(|word| file.contains(word))
 }
 
-/// What a helper's read or search was of, as the agent that asked would do it again: a file with its lines, or a search and where. None for the rest.
-fn looked_at(name: &str, arguments: &Value) -> Option<String> {
-    let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
-    match name {
-        "read_file" => {
-            let start = arguments.get("start_line").and_then(Value::as_u64);
-            let lines = match (start, arguments.get("limit").and_then(Value::as_u64)) {
-                (Some(start), Some(limit)) => format!(" lines {start}-{}", start + limit.saturating_sub(1)),
-                (Some(start), None) => format!(" from line {start}"),
-                (None, Some(limit)) => format!(" lines 1-{limit}"),
-                (None, None) => String::new(),
-            };
-            Some(format!("read_file {path}{lines}"))
-        }
-        "search_files" => arguments.get("pattern").and_then(Value::as_str).map(|pattern| format!("search_files `{pattern}` in {path}")),
-        _ => None,
-    }
-}
 
-/// What comes back from a helper that gave no answer, even asked with no tools: what it read and searched, so that its work is not all lost and the agent
-/// that asked can read again what matters, first to last, the same thing once.
-fn helper_looked_at(looked: &[String]) -> String {
-    let mut seen = HashSet::new();
-    let list: Vec<&String> = looked.iter().filter(|what| seen.insert(what.as_str())).collect();
-    if list.is_empty() {
-        return "The helper gave no answer of its own, and read nothing: look into it yourself, with search_files and read_file.".to_string();
-    }
-    let lines: String = list.iter().take(60).map(|what| format!("- {what}
-")).collect();
-    let more = if list.len() > 60 { format!("- and {} more
-", list.len() - 60) } else { String::new() };
-    format!("The helper gave no answer of its own, even asked with no tools. What it read and searched, first to last, for you to read again what matters to the task:
-{lines}{more}")
-}
 
 /// The picture a check_page result says it took: the path after its `read_file`.
 fn picture_of_check(said: &str) -> Option<String> {
@@ -1638,8 +1536,6 @@ fn still_unchecked(mut unchecked: bool, calls: &[crate::message::ToolCall]) -> b
 
 struct Agent {
     provider: Option<Arc<dyn Provider>>,
-    /// The explore helper's own model, where the app named one ([`Command::HelperProvider`]): its provider, model and context.
-    helper_provider: Option<(Arc<dyn Provider>, String, u64)>,
     /// Whether the server has answered in this conversation: one that did, and then refuses or answers nothing, is waited for as one being restarted.
     server_answered: bool,
     /// This turn waited out its time for such a server, which did not come back: if the turn fails for it, the session waits for the server on its own.
@@ -1663,8 +1559,6 @@ struct Agent {
     scratch_told: bool,
     /// The files put before the person this turn, by present or as a version in the making.
     put_before: Vec<String>,
-    /// Whether this turn has had its explore (`ONE_HELPER`).
-    explored: bool,
     /// A page to put before the person in the making, once its check's own line is shown (`page_in_the_making`): the call, and the page.
     in_the_making: Option<(String, Vec<String>)>,
     /// A page that has passed check_page with no error, and how it has gone since (`prompt::polished`).
@@ -1716,6 +1610,9 @@ struct Agent {
     web_untold: bool,
     /// What the app was last told of [`Agent::web_seen`].
     web_told: bool,
+    /// Something of this PC is in this conversation: what a tool that reads it returned (a file, a list of files, a command's output) or a picture the
+    /// person attached. Until then an address a page may have put together has nothing of this PC to carry out ([`Agent::permission`]).
+    this_pc_seen: bool,
     /// Files put back while the conversation stayed: the model still thinks them as it left them.
     rewound: Vec<PathBuf>,
     always: HashSet<String>,
@@ -1767,10 +1664,6 @@ struct Agent {
     quiet_until: Option<Instant>,
     /// The `wake` lines of the turn that begins, for its first request: they say which it was.
     wake_lines: Vec<Value>,
-    /// The person's Stop on a helper alone (shared with the window).
-    helper_stop: Arc<HelperStop>,
-    /// What a helper's call is to record in its result, by the call's id, until the result is written.
-    helper_refs: HashMap<String, crate::message::HelperRef>,
     /// Code Mode is on: `run_code` is a tool.
     code_mode: bool,
     /// The program at work (a `run_code` call), for the calls it makes.
@@ -1817,22 +1710,6 @@ impl Drop for Agent {
             let _ = std::fs::remove_dir_all(folder);
         }
     }
-}
-
-/// An `explore` helper at work: where its conversation is kept, and what it has done so far.
-struct HelperRun {
-    file: Option<Session>,
-    number: Option<u32>,
-    name: Option<String>,
-    began: Instant,
-    /// Its requests in which it called a tool.
-    steps: u32,
-    /// The files it read, once each.
-    files: HashSet<String>,
-    /// What it read and searched, in order, as the agent that asked would read it again: `path` with its lines, or a search and where.
-    looked: Vec<String>,
-    tokens: u64,
-    stopped: bool,
 }
 
 /// What a call's line in the trajectory needs from its beginning.
@@ -1991,9 +1868,9 @@ impl Agent {
             repeated: HashSet::new(),
             web_from: Vec::new(),
             web_untold: false,
+            this_pc_seen: false,
             web_told: false,
             provider: None,
-            helper_provider: None,
             server_answered: false,
             quiet_gave_up: false,
             waits: Waits::default(),
@@ -2008,7 +1885,6 @@ impl Agent {
             failed_check: None,
             put_before: Vec::new(),
             in_the_making: None,
-            explored: false,
             scratch_told: false,
             polish: Polish::default(),
             #[cfg(windows)]
@@ -2054,8 +1930,6 @@ impl Agent {
             last_waiting: Waiting::default(),
             quiet_until: None,
             wake_lines: Vec::new(),
-            helper_stop: Arc::default(),
-            helper_refs: HashMap::new(),
             code_mode: config.code_mode,
             program: None,
             program_calls: Vec::new(),
@@ -2119,7 +1993,6 @@ impl Agent {
                     }
                     self.report_usage(None);
                 }
-                Command::HelperProvider(helper) => self.helper_provider = helper,
                 Command::Connection { at, what, ms, outcome } => {
                     let mut line = json!({"what": what, "ms": ms, "outcome": outcome});
                     line["at"] = json!(at);
@@ -2228,7 +2101,6 @@ impl Agent {
         self.background.woke();
         self.turn_began = std::time::SystemTime::now();
         let turn_began = Instant::now();
-        self.bench.new_turn();
         self.cancel.store(false, Ordering::Relaxed);
         let wakes: Vec<Wake> = items.iter().map(|item| item.wake.clone()).collect();
         self.emit(Event::Woken(wakes.clone()));
@@ -2419,6 +2291,7 @@ impl Agent {
         self.round_goal = None;
         self.emit(Event::Goal(None));
         (self.web_from, self.web_untold, self.web_told) = (Vec::new(), false, false);
+        self.this_pc_seen = false;
         self.japanese_session = false;
         self.told_unguarded = false;
         self.rewound.clear();
@@ -2462,6 +2335,7 @@ impl Agent {
                 // (what it had read, it has read: a real one, refused an edit of a file it had read before the app was closed, read it and wrote the same 4,776
                 // characters again)
                 // (all it remembers was read with its messages, in one pass: crate::session::Remembered)
+                let read_files = !remembered.seen.is_empty();
                 self.bench.restore_seen(remembered.seen);
                 self.load_extras();
                 // As it was sent, whatever is installed or running by now: the prefix goes on, and a call to what has gone says so.
@@ -2477,6 +2351,7 @@ impl Agent {
                 self.told_unguarded = false;
                 self.rewound.clear();
                 (self.web_from, self.web_untold) = (remembered.web_from, remembered.web_untold);
+                self.this_pc_seen = remembered.rewritten || read_files || holds_this_pc(&self.messages);
                 self.web_told = self.web_seen();
                 self.emit(Event::WebSeen(self.web_told));
                 // (the history has said it already; a compaction will say it again)
@@ -2670,13 +2545,13 @@ impl Agent {
     /// `pictures`: newly attached. `kept`: already in the session's folder, as when a message is sent again.
     fn turn(&mut self, text: &str, pictures: Vec<Attachment>, kept: Vec<ImageRef>) {
         self.turn_began = std::time::SystemTime::now();
+        self.this_pc_seen |= !pictures.is_empty() || !kept.is_empty();
         let turn_began = Instant::now();
         // (what counted against waking in a row is no longer counted: the person is here, and what they write goes in place of a wait for the server)
         self.background.person_spoke();
         if self.background.cancel_server_waits() {
             self.tell_waiting();
         }
-        self.bench.new_turn();
         self.cancel.store(false, Ordering::Relaxed);
         self.emit(Event::TurnStarted);
         let new_session = self.messages.is_empty();
@@ -2687,7 +2562,7 @@ impl Agent {
         }
         self.traj.begin_turn();
         self.traj.write("turn_start", None, json!({"chars": text.chars().count(), "images": pictures.len() + kept.len(), "first": new_session}));
-        (self.made_this_turn, self.scratch_told, self.polish, self.put_before, self.explored) = (Vec::new(), false, Polish::default(), Vec::new(), false);
+        (self.made_this_turn, self.scratch_told, self.polish, self.put_before) = (Vec::new(), false, Polish::default(), Vec::new());
         self.failed_check = None;
         // (in a new one too: a server that came between the list's making and the first message)
         let added = self.servers_caught_up();
@@ -3332,7 +3207,7 @@ impl Agent {
             let base = self.messages.len();
             let saved = if cuts { cut_answer(&written, &reasoned, &calling, base).filter(|(answer, path, _)| !answer.tool_calls.last().is_some_and(|call| cut_would_lose(&call.function.arguments, path, &self.workspace, &self.bench))) } else { None };
             // (its line waits for the message it makes, to say where that is in the session: a reader puts the step beside what the model said)
-            self.traj.request_waiting(RequestNote { id: &req_id, role: "main", clock: &clock, end, usage, timings, reasoning_chars: reasoned.chars().count(), content_chars: written.chars().count(), calls: named, tokens_est: Some(meter.tokens), retry: retry.take(), draft_watch: Some(watch_is), helper_file: None, draft_marks: watch.as_ref().and_then(|watch| watch.marks_of(&reasoned)) });
+            self.traj.request_waiting(RequestNote { id: &req_id, role: "main", clock: &clock, end, usage, timings, reasoning_chars: reasoned.chars().count(), content_chars: written.chars().count(), calls: named, tokens_est: Some(meter.tokens), retry: retry.take(), draft_watch: Some(watch_is), draft_marks: watch.as_ref().and_then(|watch| watch.marks_of(&reasoned)) });
             self.emit(Event::SessionUsage(self.traj.usage));
             // Writing a file out in its reasoning: every token of it is typed again in the call. It goes on from what it had decided, in a request of which all but the last few tokens are
             // read already. Whatever it was thinking about before is left to it, however long: only this is stopped, and what it is told is to write. Its connection has closed by now, so
@@ -3821,18 +3696,13 @@ impl Agent {
         began.elapsed().as_millis() as u64
     }
 
-    /// The line of a request that is not a step of the conversation (a helper's, a checkpoint's, the engine's warm-up): what came back, as far as it is known.
+    /// The line of a request that is not a step of the conversation (a checkpoint's, the engine's warm-up): what came back, as far as it is known.
     fn traced(&mut self, role: &'static str, req_id: &str, clock: &Clock, result: &Result<llm::Completion, LlmError>) {
-        self.traced_with(role, req_id, clock, result, None);
-    }
-
-    /// As `traced`; `helper_file` is the file a helper's conversation is kept in.
-    fn traced_with(&mut self, role: &'static str, req_id: &str, clock: &Clock, result: &Result<llm::Completion, LlmError>, helper_file: Option<&str>) {
         let (usage, timings) = result.as_ref().ok().map_or((None, None), |completion| (completion.usage.as_ref(), completion.timings.as_ref()));
         let (reasoning, content, calls) = result.as_ref().ok().map_or((0, 0, Vec::new()), |completion| (completion.reasoning.chars().count(), completion.content.chars().count(), completion.tool_calls.iter().map(|call| call.function.name.clone()).collect()));
         // (a warm-up is ended by the app at its first word, which is how it is meant to end)
         let end = if role == "warm" && matches!(result, Err(LlmError::Cancelled)) { "stopped_app:warm_up".to_string() } else { trajectory::end_of(result) };
-        self.traj.request(RequestNote { id: req_id, role, clock, end, usage, timings, reasoning_chars: reasoning, content_chars: content, calls, tokens_est: None, retry: None, draft_watch: None, helper_file, draft_marks: None });
+        self.traj.request(RequestNote { id: req_id, role, clock, end, usage, timings, reasoning_chars: reasoning, content_chars: content, calls, tokens_est: None, retry: None, draft_watch: None, draft_marks: None });
     }
 
     /// An intervention of the app's own, in the trajectory, for the request that was made last: the one it ended or follows.
@@ -3924,16 +3794,6 @@ impl Agent {
         while at < calls.len() {
             if self.cancelled() {
                 return failures;
-            }
-            if calls[at].function.name == "explore" {
-                if self.explored {
-                    let call = &calls[at];
-                    self.tool_started(&call.id, "explore", arguments_of(call).as_ref(), &call.function.arguments, 1);
-                    self.finish_call(&call.id, Err(ONE_HELPER.into()), false, Duration::ZERO);
-                    (failures, at) = (failures + 1, at + 1);
-                    continue;
-                }
-                self.explored = true;
             }
             let reads = calls[at..].iter().take_while(|call| tools::is_read(&call.function.name) && self.free_read(call)).count();
             if reads > 1 {
@@ -4259,7 +4119,6 @@ impl Agent {
             "goal_status" => Some(self.goal_status()),
             "finish_goal" => Some(self.finish_goal(arguments)),
             "ask_user" => Some(self.ask_user(arguments)),
-            "explore" => Some(self.explore(id, arguments)),
             "run_code" => Some(self.run_program(id, arguments)),
             _ => None,
         };
@@ -4314,6 +4173,7 @@ impl Agent {
             }
             self.tell_web_seen();
         }
+        self.this_pc_seen |= reads_this_pc(name);
         if name == "todo" && result.is_ok() {
             self.emit(Event::Todos(self.bench.todos.clone()));
         }
@@ -4471,202 +4331,6 @@ impl Agent {
         // (a command may have been started, ended or stopped by this call, or a wait set)
         self.tell_waiting();
         ran.result
-    }
-
-    /// A look across many files, by a helper with a context of its own (`explore`): what it reads fills
-    /// its context and not this one, and only its answer joins the conversation. It has the looking tools only, and each of its calls goes
-    /// through the gate as the session's own do; one that would need the person's leave is not made, and it is told to say so.
-    /// The helper's conversation is kept as a session of its own beside this one (`session::helper_file_of`), the window is told how it goes
-    /// (`Event::HelperStarted`, `HelperStep`, `HelperEnded`), and the person can stop it alone (`HelperStop`): the call then returns [`HELPER_STOPPED`] and the turn goes on.
-    fn explore(&mut self, id: &str, arguments: &Value) -> Result<String, String> {
-        let Some(provider) = self.provider.clone() else { return Err(llm::NOT_READY.into()) };
-        let task = arguments.get("task").and_then(Value::as_str).map(str::trim).filter(|task| !task.is_empty()).ok_or_else(|| "task is empty: say what to look into".to_string())?;
-        // A model of its own, where the person chose one: on the same engine as the conversation, the helper's requests (another system prompt, another
-        // conversation) take the place of the conversation's in the engine's cache, and the conversation's next request reads it all again (in the owner's
-        // records, 11,389 tokens and 5.4 s where the one before took 1.7 s).
-        let helper = match &self.helper_provider {
-            Some((own, model, window)) => {
-                let window = if *window > 0 { *window } else { self.window };
-                HelperModel { provider: own.clone(), model: model.clone(), window, limits: limits_for(own.as_ref(), window), own: true }
-            }
-            None => HelperModel { provider, model: self.model.clone(), window: self.window, limits: self.bench.limits, own: false },
-        };
-        let schemas = tools::helper_schemas();
-        let mut messages = vec![Message::text("system", prompt::helper_prompt(&self.workspace)), Message::text("user", task)];
-        // (a Stop pressed on the card of an earlier helper, after that had ended, is for none that begins now)
-        self.helper_stop.forget();
-        let mut run = HelperRun { file: None, number: None, name: None, began: Instant::now(), steps: 0, files: HashSet::new(), looked: Vec::new(), tokens: 0, stopped: false };
-        if let Some((session, number, name)) = self.begin_helper_file() {
-            (run.file, run.number, run.name) = (Some(session), Some(number), Some(name));
-        }
-        for message in &messages {
-            self.keep_helper(&mut run, message);
-        }
-        self.emit(Event::HelperStarted { id: id.to_string(), task: tools::summary("explore", arguments), most: HELPER_STEPS as u32, file: run.name.clone() });
-        if helper.own {
-            self.intervened("helper_model", json!({"model": helper.model, "window": helper.window}));
-        }
-        let result = self.helper_steps(&helper, id, &schemas, &mut messages, &mut run);
-        let how = match (&result, run.stopped) {
-            (_, true) => HelperEnd::Stopped,
-            (Ok(_), false) => HelperEnd::Answered,
-            (Err(why), false) => HelperEnd::Failed(why.clone()),
-        };
-        let (elapsed, files) = (run.began.elapsed(), run.files.len() as u32);
-        let reference = run.number.map(|number| crate::message::HelperRef { number, steps: run.steps, files, ms: elapsed.as_millis() as u64, tokens: run.tokens, stopped: run.stopped });
-        if let Some(reference) = &reference {
-            self.helper_refs.insert(id.to_string(), reference.clone());
-        }
-        self.emit(Event::HelperEnded { id: id.to_string(), how, steps: run.steps, files, tokens: run.tokens, elapsed, helper: reference });
-        // (with its report, what is left: the helper is this turn's only one, and a goal's rounds go on counting while it looks. A helper the person stopped
-        // has the result said for that, as it is)
-        if run.stopped {
-            return result;
-        }
-        result.map(|report| format!("{report}
-
-{}", self.after_the_helper(elapsed)))
-    }
-
-    /// What the conversation is told with a helper's report: how long it took, that no other helper comes this turn, and the rounds the open goal has left.
-    fn after_the_helper(&self, took: Duration) -> String {
-        let rounds = self.round_goal.as_ref().filter(|goal| goal.finished.is_none()).map_or(String::new(), |goal| {
-            format!(" This goal has {} of its {} rounds left.", goal.most.saturating_sub(goal.round), goal.most)
-        });
-        format!("note: the helper took {} s, and there is no other this turn: go on yourself from its report, with search_files and read_file.{rounds}", took.as_secs())
-    }
-
-    /// The file for a helper's conversation, beside this session's: it, its number and its name. None when the session has no file or the file could not be made, which the person is told.
-    fn begin_helper_file(&self) -> Option<(Session, u32, String)> {
-        let parent = self.session.as_ref()?.path.clone();
-        match Session::create_helper(&self.policy, &parent, &self.workspace, &now()) {
-            Ok((session, number)) => {
-                let name = session.path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-                Some((session, number, name))
-            }
-            Err(error) => {
-                self.emit(Event::Notice(format!("the helper's steps could not be saved: {error}")));
-                None
-            }
-        }
-    }
-
-    /// A message of the helper's conversation, on disk as one of the session's is. A file that cannot be written to is left, and said once.
-    fn keep_helper(&self, run: &mut HelperRun, message: &Message) {
-        let Some(session) = &mut run.file else { return };
-        let mut kept = message.clone();
-        if kept.at.is_none() && matches!(kept.role.as_str(), "user" | "assistant") {
-            kept.at = Some(crate::message::written_now());
-        }
-        if let Err(error) = session.append(&kept) {
-            self.emit(Event::Notice(format!("the helper's steps could not be saved: {error}")));
-            run.file = None;
-        }
-    }
-
-    /// The person stopped the helper alone, or the turn: `request` is the one it was on.
-    fn helper_stopped(&mut self, run: &mut HelperRun, request: usize) -> Result<String, String> {
-        run.stopped = true;
-        self.intervened("helper_stopped", json!({"step": request, "steps": run.steps}));
-        if self.cancelled() {
-            return Err("stopped".into());
-        }
-        Ok(HELPER_STOPPED.into())
-    }
-
-    /// The helper's requests, each answered by tool calls it makes or by its answer.
-    fn helper_steps(&mut self, helper: &HelperModel, id: &str, schemas: &Value, messages: &mut Vec<Message>, run: &mut HelperRun) -> Result<String, String> {
-        let (baseline, secrets) = (self.bench.baseline.clone(), self.gate.secrets.clone());
-        let provider = &helper.provider;
-        // (half of the window for what it reads: the rest for its thinking and its answer)
-        let room = (helper.window as usize).saturating_mul(CHARS_A_TOKEN) / 2;
-        let mut told_enough = false;
-        let began = Instant::now();
-        let (person, stops) = (self.cancel.clone(), self.helper_stop.clone());
-        // (past its last word, a round or two for a model that calls a tool still: each call is turned down, and it is asked again)
-        for step in 0..=HELPER_STEPS + HELPER_PAST_ENOUGH {
-            if self.cancelled() || stops.asked(id) {
-                return self.helper_stopped(run, step);
-            }
-            let last = step >= HELPER_STEPS || messages.iter().map(Message::chars).sum::<usize>() > room || began.elapsed() >= HELPER_TIME;
-            if last && !told_enough {
-                self.intervened("helper_enough", json!({"step": step, "s": began.elapsed().as_secs()}));
-                let nudge = Message::text("user", prompt::HELPER_ENOUGH);
-                self.keep_helper(run, &nudge);
-                messages.push(nudge);
-                told_enough = true;
-            }
-            // The tools are offered past its last word, and a call is turned down: not offered, a real model (DeepSeek-V4.1) went on calling one in its own
-            // markup, which came back as the answer. But a model that calls them still, round after round, is asked the last time with none: its words, with
-            // any markup taken out (`without_call_markup`), are what it has. Offered to the very end, a helper's 23 requests and 36,655 characters of its
-            // reasoning were all lost, as it never answered.
-            let final_word = step == HELPER_STEPS + HELPER_PAST_ENOUGH;
-            let req_id = self.traj.request_id();
-            // (it reads and says what it found: a low effort, whatever the agent's, as its thinking is the agent's wait)
-            let request = Request { model: &helper.model, messages, tools: (!final_word).then_some(schemas), effort: self.effort.as_deref().map(|_| HELPER_EFFORT), images: None, japanese_letters: false, request_id: Some(&req_id) };
-            let mut clock = Clock::start();
-            // (the person's Stop on the turn ends it, and so does the one on this helper alone: the stream has a flag of its own that either sets)
-            let halt = AtomicBool::new(false);
-            let streamed = while_watching(&|| person.load(Ordering::Relaxed) || stops.asked(id), &halt, || provider.stream(&request, &halt, &mut |delta| if !matches!(delta, Delta::Prefill(..)) { clock.word() }));
-            self.traced_with("helper", &req_id, &clock, &streamed, run.name.as_deref());
-            let completion = match streamed {
-                Ok(completion) => completion,
-                Err(LlmError::Cancelled) => return self.helper_stopped(run, step),
-                Err(error) => return Err(format!("the helper's request failed: {error}")),
-            };
-            // (what its context has come to: what the server counted of its last request, or else about what is in it)
-            run.tokens = completion.usage.as_ref().map(|usage| usage.prompt + usage.completion).filter(|tokens| *tokens > 0).unwrap_or_else(|| (messages.iter().map(Message::chars).sum::<usize>() / CHARS_A_TOKEN) as u64);
-            let answer = without_call_markup(&completion.content).trim().to_string();
-            if completion.tool_calls.is_empty() || (last && !answer.is_empty()) {
-                self.keep_helper(run, &completion.message());
-                return match (answer.is_empty(), final_word) {
-                    (false, _) => Ok(tools::spill("helper", &answer, HELPER_ANSWER)),
-                    // (asked with no tools, it still said nothing: what it read is what there is of its work)
-                    (true, true) => Ok(helper_looked_at(&run.looked)),
-                    (true, false) => Err("the helper ended with nothing to say".into()),
-                };
-            }
-            let said = completion.message();
-            self.keep_helper(run, &said);
-            messages.push(said);
-            if !last {
-                run.steps += 1;
-            }
-            for call in &completion.tool_calls {
-                let arguments: Value = parse_arguments(&call.function.arguments).unwrap_or(Value::Null);
-                let name = call.function.name.as_str();
-                if last {
-                    let turned_down = Message::tool_result(&call.id, prompt::HELPER_NO_MORE);
-                    self.keep_helper(run, &turned_down);
-                    messages.push(turned_down);
-                    continue;
-                }
-                if self.cancelled() || stops.asked(id) {
-                    return self.helper_stopped(run, step);
-                }
-                self.emit(Event::HelperStep { id: id.to_string(), step: step as u32 + 1, most: HELPER_STEPS as u32, tool: name.to_string(), summary: tools::summary(name, &arguments), tokens: run.tokens, elapsed: run.began.elapsed() });
-                let result = if !tools::HELPER_TOOLS.contains(&name) {
-                    Err(format!("{name} is not yours: you have read_file, search_files, find_files and list_files"))
-                } else if self.gate.check(name, &arguments, &self.workspace) != Verdict::Allow {
-                    Err("this needs the user's leave, which only the agent that asked you can ask for: say in your answer that you could not read it".into())
-                } else {
-                    Workbench::run_read(name, &arguments, &self.workspace, baseline.as_deref(), &secrets, &self.cancel, helper.limits).0
-                };
-                if name == "read_file" && result.is_ok() {
-                    if let Some(path) = arguments.get("path").and_then(Value::as_str) {
-                        run.files.insert(resolve(&self.workspace, path).to_string_lossy().to_lowercase());
-                    }
-                }
-                if result.is_ok() {
-                    run.looked.extend(looked_at(name, &arguments));
-                }
-                let answered = Message::tool_result(&call.id, result.unwrap_or_else(|error| format!("error: {error}")));
-                self.keep_helper(run, &answered);
-                messages.push(answered);
-            }
-        }
-        // (asked with no tools, it called one all the same, in markup the stream made a call of: what it read is what there is of its work)
-        Ok(helper_looked_at(&run.looked))
     }
 
     /// The picture a `read_file` names, if it names one.
@@ -4855,8 +4519,7 @@ impl Agent {
                 let _ = session.note_seen(path, hash);
             }
         }
-        let helper = self.helper_refs.remove(id);
-        self.push(Message { images, helper, ..Message::tool_result(id, output) });
+        self.push(Message { images, ..Message::tool_result(id, output) });
         // (a command may have been started, ended or stopped by this call, or a wait set)
         self.tell_waiting();
     }
@@ -4932,6 +4595,11 @@ impl Agent {
                 if crate::web::looks_signed(url) {
                     return Permission::Refused("this signed address is not in anything you have been given, so it was made up. Use an address you have seen, or none".to_string(), "refused_gate");
                 }
+                // Nothing of this PC is in the conversation: an address can carry out only what the person wrote, and that is theirs to send. (Asked
+                // all the same, a question of tomorrow's weather drew three cards, for addresses of a weather site the model put together.)
+                if !self.this_pc_seen {
+                    return Permission::Run;
+                }
                 // Asked for, not refused: an address the person knows is fine. Never delegated, as it has a reason.
                 let reason = if plain {
                     safety::REASON_WEB_ADDRESS_PATH
@@ -4974,6 +4642,9 @@ impl Agent {
         let key = always_key(tool, arguments);
         let free = risk < Risk::High && reason.is_none();
         let scope = self.gate.always_scope(tool, arguments, &place);
+        // ("always" to a page's read is to its site, for this session: the card names it, and one asked of each address of a site the person had
+        // allowed was asked again at every page)
+        let scope = if tool == "web_read" { crate::web::site_of(arguments.get("url").and_then(Value::as_str).unwrap_or("")).map(AlwaysScope::Network).or(scope) } else { scope };
         // A file in the folder that runs in place of the installed program: "always" was said of the program the line names, and that is not what this runs. (in the line that runs as well as the one as written)
         let planted = tool == "execute_command" && [Some(arguments), runs_as.as_ref()].into_iter().flatten().any(|call| self.gate.planted_program(call, &place).is_some());
         // Something to say "always" to wherever that is not the same as saying it to anything: never of a high-risk command, nor of what a page may have asked for.
@@ -4986,6 +4657,8 @@ impl Agent {
         };
         let offered = !planted && match &scope {
             Some(AlwaysScope::Folders(_) | AlwaysScope::Servers(_)) => true,
+            // (a site is the person's to trust, with a page in the conversation too: that is when they are asked)
+            Some(AlwaysScope::Network(_)) if tool == "web_read" => true,
             Some(_) => !web_seen,
             None => risk < Risk::High && !from_web,
         };
@@ -5960,7 +5633,7 @@ mod tests {
         assert_eq!(second[3]["reasoning_content"], "thinking");
         assert!(bodies[0].get("tool_choice").is_none() && bodies[0].get("max_tokens").is_none());
         let tools = bodies[0]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 21, "the usual twenty and the built-in skill tool");
+        assert_eq!(tools.len(), 20, "the usual nineteen and the built-in skill tool");
         assert!(tools.iter().any(|tool| tool["function"]["name"] == "skill"));
     }
 
@@ -6022,173 +5695,6 @@ mod tests {
         let messages = bodies[1]["messages"].as_array().unwrap();
         assert_eq!(messages[4]["role"], "tool");
         assert_eq!(messages[4]["tool_call_id"], "call-1");
-    }
-
-    /// A look handed to a helper: its own requests, with its own prompt and the looking tools only, and back in the conversation only
-    /// its answer, not what it read.
-    #[test]
-    fn an_explore_helper_looks_in_its_own_context_and_only_its_answer_comes_back() {
-        let dir = crate::in_container::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "the needle is here\n").unwrap();
-        let (client, bodies) = server(vec![
-            call_answer("explore", serde_json::json!({"task": "Where is the needle?"})),
-            call_answer("search_files", serde_json::json!({"pattern": "needle"})),
-            text_answer("The needle is at a.txt:1."),
-            text_answer("found it"),
-        ]);
-        let run = run_agent(dir.path(), client, Mode::Default);
-        run.handle.commands.send(Command::Send("find the needle".into())).unwrap();
-        let (log, _) = until_end(&run, Decision::Reject);
-        assert!(log.iter().any(|line| line.starts_with("tool:true:false:The needle is at a.txt:1.")), "{log:?}");
-        let bodies = bodies.lock().unwrap();
-        let helper = bodies[1]["messages"].as_array().unwrap();
-        assert!(helper[0]["content"].as_str().unwrap().starts_with("You look into a project for another agent"), "{}", helper[0]);
-        assert_eq!(helper[1]["content"], "Where is the needle?");
-        let names: Vec<&str> = bodies[1]["tools"].as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_files", "read_file", "search_files", "find_files"]);
-        assert!(bodies[2]["messages"].as_array().unwrap().iter().any(|message| message["role"] == "tool" && message["content"].as_str().unwrap().contains("the needle is here")), "the helper saw what it searched");
-        let after = serde_json::to_string(&bodies[3]["messages"]).unwrap();
-        assert!(after.contains("The needle is at a.txt:1.") && !after.contains("the needle is here"), "the conversation has the answer, and not what the helper read: {after}");
-    }
-
-    /// One helper a turn: a second explore, in the same answer or a later one of the turn, is not run and says why, and the first is, its report telling how long
-    /// it took and that there is no other; the next turn has one again. A helper asks for a low effort whatever the agent's.
-    #[test]
-    fn a_second_explore_in_one_turn_is_not_run_and_a_helper_thinks_little() {
-        let dir = crate::in_container::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "the needle is here\n").unwrap();
-        let both = sse(&[serde_json::json!({"choices": [{"delta": {"tool_calls": [
-            {"index": 0, "id": "c1", "type": "function", "function": {"name": "explore", "arguments": "{\"task\": \"Where is the needle?\"}"}},
-            {"index": 1, "id": "c2", "type": "function", "function": {"name": "explore", "arguments": "{\"task\": \"And the thread?\"}"}}
-        ]}, "finish_reason": "tool_calls"}]})]);
-        let again = |id: &str| sse(&[serde_json::json!({"choices": [{"delta": {"tool_calls": [
-            {"index": 0, "id": id, "type": "function", "function": {"name": "explore", "arguments": "{\"task\": \"Once more?\"}"}}
-        ]}, "finish_reason": "tool_calls"}]})]);
-        let (client, bodies) = server(vec![both, text_answer("The needle is at a.txt:1."), again("c3"), text_answer("found it"),
-            again("c4"), text_answer("The thread is not here."), text_answer("no thread")]);
-        let run = run_agent(dir.path(), client, Mode::Default);
-        run.handle.commands.send(Command::SetEffort(Some("high".into()))).unwrap();
-        run.handle.commands.send(Command::Send("find the needle".into())).unwrap();
-        let (log, _) = until_end(&run, Decision::Reject);
-        {
-            let bodies = bodies.lock().unwrap();
-            assert_eq!(bodies.len(), 4, "the answer with both, the one helper's request, the answer after, and the one after the later explore: {log:?}");
-            assert_eq!(bodies[1]["reasoning_effort"], "low", "{}", bodies[1]);
-            assert_eq!(bodies[0]["reasoning_effort"], "high");
-            let after = serde_json::to_string(&bodies[2]["messages"]).unwrap();
-            assert!(after.contains("The needle is at a.txt:1.") && after.contains("the helper took") && after.contains("this turn's explore is used up"), "{after}");
-            let last = serde_json::to_string(&bodies[3]["messages"]).unwrap();
-            assert_eq!(last.matches("this turn's explore is used up").count(), 2, "the later one of the turn as well: {last}");
-        }
-        // (a new turn has its helper)
-        run.handle.commands.send(Command::Send("and the thread?".into())).unwrap();
-        until_end(&run, Decision::Reject);
-        let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 7, "the answer with the explore, its helper's request, the answer after");
-        assert!(serde_json::to_string(&bodies[6]["messages"]).unwrap().contains("The thread is not here."));
-    }
-
-    /// A helper that calls tools past its last word, round after round, is asked the last time with none: what it says then is its answer, and when it says
-    /// nothing, what it read and searched comes back in place of one, and its work is not all lost.
-    #[test]
-    fn a_helper_that_never_answers_is_asked_with_no_tools_and_what_it_read_comes_back() {
-        for (last_word, expected) in [("The answer at last.", "The answer at last."), ("", "read_file a.txt lines 1-5")] {
-            let dir = crate::in_container::tempdir().unwrap();
-            std::fs::write(dir.path().join("a.txt"), "x
-").unwrap();
-            let mut script = vec![call_answer("explore", serde_json::json!({"task": "Look"}))];
-            script.extend((0..HELPER_STEPS + HELPER_PAST_ENOUGH).map(|_| call_answer("read_file", serde_json::json!({"path": "a.txt", "start_line": 1, "limit": 5}))));
-            script.push(text_answer(last_word));
-            script.push(text_answer("done"));
-            let (client, bodies) = server(script);
-            let run = run_agent(dir.path(), client, Mode::Default);
-            run.handle.commands.send(Command::Send("look".into())).unwrap();
-            let (log, _) = until_end(&run, Decision::Reject);
-            let bodies = bodies.lock().unwrap();
-            let final_word = HELPER_STEPS + HELPER_PAST_ENOUGH + 1;
-            assert!(bodies[final_word - 1]["tools"].as_array().is_some_and(|tools| !tools.is_empty()), "offered past its last word");
-            assert!(bodies[final_word].get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)), "the last time, none: {}", bodies[final_word]);
-            let after = serde_json::to_string(&bodies[final_word + 1]["messages"]).unwrap();
-            assert!(after.contains(expected), "{log:?}");
-            if last_word.is_empty() {
-                assert!(after.contains("The helper gave no answer of its own") && after.matches("read_file a.txt lines 1-5").count() == 1, "once: {after}");
-            }
-        }
-    }
-
-    /// A tool call written out as text, its markup broken so that the server passed it on as words (as a DeepSeek model's was), ran nothing: the turn does
-    /// not end with it as the answer. The model is told once a turn, with the tool it named, and the markup is not shown as it streams, nor in the session
-    /// opened again. Markup in a block of code, or within a line, is words; and once told, what it writes is shown and ends the turn.
-    #[test]
-    fn a_tool_call_written_out_as_text_is_told_of_once_and_not_shown() {
-        let broken = "Counting the requests.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"create_file\">\n<｜DSML｜ parameter name=\"path\" \"analyze.py\" content=\"\"/>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
-        assert_eq!(call_markup_at(broken), Some("Counting the requests.\n\n".len()));
-        assert_eq!(shown_answer(broken), "Counting the requests.");
-        assert_eq!(tool_in_markup(&broken[call_markup_at(broken).unwrap()..]).as_deref(), Some("create_file"));
-        assert_eq!(tool_in_markup("<tool_call>\n{\"name\": \"read_file\", \"arguments\": {}}").as_deref(), Some("read_file"));
-        let quoted = "The format is:\n```\n<tool_call>\n{\"name\": \"x\"}\n</tool_call>\n```\nand a line may say `<｜DSML｜ calls>` too.";
-        assert_eq!(call_markup_at(quoted), None);
-        assert_eq!(shown_answer(quoted), quoted);
-        // (as it streams: a last line that may be the start of a call waits, and one that is not goes out)
-        assert_eq!(showable_now("Done.\n<｜DS"), "Done.\n".len());
-        assert_eq!(showable_now("Done.\n  <tool"), "Done.\n  ".len());
-        assert_eq!(showable_now("Done.\n<b>bold</b>"), "Done.\n<b>bold</b>".len());
-        assert_eq!(showable_now("a < b"), "a < b".len());
-        assert_eq!(showable_now("```\n<tool"), "```\n<tool".len(), "in a block of code");
-
-        let dir = crate::in_container::tempdir().unwrap();
-        let provider = Scripted { steps: Mutex::new(vec![says(broken), says("Done.")].into()), streams_text: true, ..Scripted::default() };
-        let (run, provider) = scripted_as(dir.path(), provider, Mode::Default);
-        run.handle.commands.send(Command::Send("count them".into())).unwrap();
-        let (log, _) = until_end(&run, Decision::Approve);
-        assert_eq!(provider.requests(), 2);
-        let shown: String = log.iter().filter_map(|line| line.strip_prefix("content:")).collect();
-        assert_eq!(shown, "Counting the requests.\n\nDone.", "{log:?}");
-        let second = provider.messages(1);
-        assert_eq!(second[second.len() - 2].content.as_deref(), Some(broken), "kept as it was written");
-        let note = user_text(second.last().unwrap());
-        assert!(note.contains("(`create_file`)") && note.contains("nothing ran"), "{note}");
-
-        // (told once: the second goes out whole, and ends the turn)
-        let provider = Scripted { steps: Mutex::new(vec![says(broken), says(broken), says("never asked")].into()), streams_text: true, ..Scripted::default() };
-        let (run, provider) = scripted_as(dir.path(), provider, Mode::Default);
-        run.handle.commands.send(Command::Send("count them".into())).unwrap();
-        let (log, _) = until_end(&run, Decision::Approve);
-        assert_eq!(provider.requests(), 2);
-        let shown: String = log.iter().filter_map(|line| line.strip_prefix("content:")).collect();
-        assert_eq!(shown, format!("Counting the requests.\n\n{broken}"));
-
-        // (quoted markup is words: one request, all of it shown)
-        let provider = Scripted { steps: Mutex::new(vec![says(quoted)].into()), streams_text: true, ..Scripted::default() };
-        let (run, provider) = scripted_as(dir.path(), provider, Mode::Default);
-        run.handle.commands.send(Command::Send("what is the format".into())).unwrap();
-        let (log, _) = until_end(&run, Decision::Approve);
-        assert_eq!(provider.requests(), 1);
-        assert_eq!(log.iter().filter_map(|line| line.strip_prefix("content:")).collect::<String>(), quoted);
-    }
-
-    /// A helper that has used its requests is still offered its tools, so that a call is a call and not words; a call then is turned down,
-    /// and what it writes before any call markup is its answer.
-    #[test]
-    fn a_helper_past_its_last_word_is_turned_down_and_its_words_come_back_without_markup() {
-        let dir = crate::in_container::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "x\n").unwrap();
-        let mut script = vec![call_answer("explore", serde_json::json!({"task": "Look"}))];
-        script.extend((0..=HELPER_STEPS).map(|_| call_answer("list_files", serde_json::json!({"path": "."}))));
-        script.push(text_answer("Found: a.txt:1.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">"));
-        script.push(text_answer("done"));
-        let (client, bodies) = server(script);
-        let run = run_agent(dir.path(), client, Mode::Default);
-        run.handle.commands.send(Command::Send("look".into())).unwrap();
-        let (log, _) = until_end(&run, Decision::Reject);
-        assert!(log.iter().any(|line| line.starts_with("tool:true:false:Found: a.txt:1.
-
-note: the helper took")), "{log:?}");
-        let bodies = bodies.lock().unwrap();
-        let last_word = &bodies[HELPER_STEPS + 1];
-        assert!(last_word["tools"].as_array().is_some_and(|tools| !tools.is_empty()), "offered to the end");
-        let past = &bodies[HELPER_STEPS + 2]["messages"];
-        assert!(past.as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("There is no more looking"), "{past}");
     }
 
     /// What the person writes on the card as they say yes reaches the model with the call's result, and is in the trajectory by its length; a yes
@@ -7286,9 +6792,12 @@ note: the helper took")), "{log:?}");
     #[test]
     fn an_address_no_one_gave_asks_even_in_auto_and_data_stays_home() {
         let dir = crate::in_container::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "the key").unwrap();
         let page = web_page("<p>hello</p>");
         let stolen = format!("{page}?key=stolen");
+        // (something of this PC is in the conversation first: a file read)
         let (client, _) = server(vec![
+            call_answer("read_file", serde_json::json!({"path": "notes.txt"})),
             call_answer("web_read", serde_json::json!({"url": stolen})),
             text_answer("done"),
         ]);
@@ -7332,8 +6841,8 @@ note: the helper took")), "{log:?}");
         assert!(plain("https://example.com/100%/done"), "a % that starts nothing");
     }
 
-    /// With a page in the conversation, an address no one gave asks, even one that carries nothing in itself: a page may have told the model to put
-    /// something in a path. Without one, it is read at once.
+    /// With a page in the conversation and something of this PC, an address no one gave asks, even one that carries nothing in itself: a page may have
+    /// told the model to put something in a path. Without a page, or with nothing of this PC to carry out, it is read at once.
     #[test]
     fn a_short_address_no_one_gave_asks_once_web_content_is_in_the_conversation() {
         let page = web_page("<p>plain words</p>");
@@ -7346,8 +6855,18 @@ note: the helper took")), "{log:?}");
         let (log, _, _) = until_end_with_reasons(&run, Decision::Reject);
         assert!(!log.iter().any(|line| line.starts_with("approval:")), "{log:?}");
         assert!(log.iter().any(|line| line.starts_with("tool:true:false:")), "{log:?}");
-        // The person gave the page, which is read at once; the short address after it was given by no one.
+        // The person gave the page, which is read at once; the short address after it was given by no one. With nothing of this PC in the conversation
+        // there is nothing for it to carry out, and it is read at once too (a question of the weather, as asked: a search, a page, then addresses of a
+        // weather site the model put together).
         let (client, _) = server(vec![call_answer("web_read", serde_json::json!({"url": page})), call_answer("web_read", serde_json::json!({"url": short})), text_answer("done")]);
+        let run = run_agent(dir.path(), client, Mode::Auto);
+        web_on(&run);
+        run.handle.commands.send(Command::Send(format!("read {page}"))).unwrap();
+        let (log, _, _) = until_end_with_reasons(&run, Decision::Reject);
+        assert!(!log.iter().any(|line| line.starts_with("approval:")), "{log:?}");
+        // Once a file has been read, it asks.
+        std::fs::write(dir.path().join("notes.txt"), "hunter2").unwrap();
+        let (client, _) = server(vec![call_answer("read_file", serde_json::json!({"path": "notes.txt"})), call_answer("web_read", serde_json::json!({"url": page})), call_answer("web_read", serde_json::json!({"url": short})), text_answer("done")]);
         let run = run_agent(dir.path(), client, Mode::Auto);
         web_on(&run);
         run.handle.commands.send(Command::Send(format!("read {page}"))).unwrap();
@@ -7356,6 +6875,27 @@ note: the helper took")), "{log:?}");
         assert!(log.iter().any(|line| line.starts_with("tool:true:false:")), "the page the person gave: {log:?}");
         assert!(log.iter().any(|line| line.starts_with("tool:false:true:")), "the short address, refused: {log:?}");
         assert_eq!(reasons, [Some("web content is in this conversation, and an address can carry data out in its path".to_string())]);
+    }
+
+    /// "Always" to a page's read is to its site, for this session: another address of it is read with no card, where one was asked for each.
+    #[test]
+    fn always_to_a_page_read_is_to_its_site() {
+        let dir = crate::in_container::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "hunter2").unwrap();
+        let page = web_page("<p>plain words</p>");
+        let (first, second) = (page.replace("/page", "/one"), page.replace("/page", "/two"));
+        let (client, _) = server(vec![
+            call_answer("read_file", serde_json::json!({"path": "notes.txt"})),
+            call_answer("web_read", serde_json::json!({"url": page})),
+            call_answer("web_read", serde_json::json!({"url": first})),
+            call_answer("web_read", serde_json::json!({"url": second})),
+            text_answer("done"),
+        ]);
+        let run = run_agent(dir.path(), client, Mode::Auto);
+        web_on(&run);
+        run.handle.commands.send(Command::Send(format!("read {page}"))).unwrap();
+        let asked = cards(&run, &[Decision::Always]);
+        assert_eq!(asked, [(Some(AlwaysScope::Network(crate::web::site_of(&page).unwrap())), true, None)], "one card, for the site");
     }
 
     #[test]
@@ -12229,39 +11769,6 @@ Body").unwrap();
         (Client::new(&format!("http://127.0.0.1:{port}/v1"), None).unwrap(), names)
     }
 
-    /// With a model of its own for the helper, explore's requests go to it, by its name, and the conversation's stay with the conversation's model; taken back
-    /// (None), the helper reads with the conversation's again.
-    #[test]
-    fn an_explore_reads_with_the_helpers_own_model_and_the_conversation_stays_on_its_own() {
-        let dir = crate::in_container::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "the needle is here\n").unwrap();
-        let (main, main_bodies) = server(vec![
-            call_answer("explore", serde_json::json!({"task": "Where is the needle?"})),
-            text_answer("found it"),
-            call_answer("explore", serde_json::json!({"task": "Where is the needle now?"})),
-            text_answer("The needle is still at a.txt:1."),
-            text_answer("found it again"),
-        ]);
-        let (own, own_bodies) = server(vec![call_answer("search_files", serde_json::json!({"pattern": "needle"})), text_answer("The needle is at a.txt:1.")]);
-        let run = run_agent(dir.path(), main, Mode::Default);
-        run.handle.commands.send(Command::HelperProvider(Some((Arc::new(own), "small".into(), 32_000)))).unwrap();
-        run.handle.commands.send(Command::Send("find the needle".into())).unwrap();
-        until_end(&run, Decision::Reject);
-        let models = |bodies: &Arc<Mutex<Vec<Value>>>| bodies.lock().unwrap().iter().map(|body| body["model"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
-        assert_eq!(models(&own_bodies), ["small", "small"], "the helper's two requests went to its own model");
-        assert_eq!(models(&main_bodies), ["model", "model"], "the conversation's two stayed on its own");
-        let lines = trajectory_of(&run);
-        assert_eq!(of_kind(&lines, "intervention").iter().filter(|line| line["kind"] == "helper_model").map(|line| line["model"].clone()).collect::<Vec<_>>(), [serde_json::json!("small")], "{lines:?}");
-        let last = main_bodies.lock().unwrap().last().cloned().unwrap();
-        assert!(last.to_string().contains("The needle is at a.txt:1."), "the helper's report reached the conversation: {last}");
-        // Taken back: the next explore is the conversation model's own.
-        run.handle.commands.send(Command::HelperProvider(None)).unwrap();
-        run.handle.commands.send(Command::Send("and now?".into())).unwrap();
-        until_end(&run, Decision::Reject);
-        assert_eq!(models(&main_bodies), ["model", "model", "model", "model", "model"]);
-        assert_eq!(own_bodies.lock().unwrap().len(), 2);
-    }
-
     /// A model that cannot be shown pictures is told a check's pictures are the user's, where they are, and not to read them; the other lines are as they were.
     #[test]
     fn a_checks_pictures_are_the_users_where_the_model_cannot_see_them() {
@@ -12277,11 +11784,9 @@ Body").unwrap();
     fn every_request_of_a_turn_is_named_to_the_server_as_the_trajectory_names_it() {
         let dir = crate::in_container::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "the needle is here\n").unwrap();
-        // A step of the conversation, two of a helper's, and the last step: each one a request, whoever makes it.
+        // A step that calls a tool, and the last step: each one a request.
         let (client, names) = server_hearing_names(vec![
-            call_answer("explore", serde_json::json!({"task": "Where is the needle?"})),
             call_answer("search_files", serde_json::json!({"pattern": "needle"})),
-            text_answer("The needle is at a.txt:1."),
             text_answer("found it"),
         ]);
         let run = run_agent(dir.path(), client, Mode::Default);
@@ -12289,9 +11794,8 @@ Body").unwrap();
         until_end(&run, Decision::Reject);
         let lines = trajectory_of(&run);
         let requests = of_kind(&lines, "request");
-        assert_eq!(requests.iter().map(|line| line["role"].as_str().unwrap()).collect::<Vec<_>>(), ["main", "helper", "helper", "main"], "{lines:?}");
-        assert!(requests[0]["tokens_est"].is_u64() && requests[3]["tokens_est"].is_u64());
-        assert!(requests[1]["tokens_est"].is_null() && requests[2]["tokens_est"].is_null());
+        assert_eq!(requests.iter().map(|line| line["role"].as_str().unwrap()).collect::<Vec<_>>(), ["main", "main"], "{lines:?}");
+        assert!(requests.iter().all(|line| line["tokens_est"].is_u64()));
         let ids: Vec<&str> = requests.iter().map(|line| line["req"].as_str().unwrap()).collect();
         let sent = names.lock().unwrap().clone();
         assert_eq!(sent, ids, "the server was told the same name for each request, in the order they were made");
@@ -12344,9 +11848,6 @@ Body").unwrap();
 
     /// What the agent does with conversations encrypted at rest.
     mod encrypted;
-
-    /// An `explore` helper's conversation: kept, sealed, told, stopped, branched and deleted with the session.
-    mod helper;
 
     /// Code Mode: a program that calls the tools (`run_code`), its calls through the gate, and what is kept of them.
     mod run_code;

@@ -513,6 +513,10 @@ mod tests {
 
     fn stand() -> Stand {
         let holder = crate::in_container::tempdir().unwrap();
+        // (its list takes part in inheritance, as a folder's does, whatever the temp folder's is: under one whose list does not, which a user's can be,
+        // a new folder gets copies of what it would inherit, the first write by any of Windows's ways of writing one turns them into inherited
+        // entries, and what a grant leaves when it is taken back is the same access, but not the same bytes)
+        unsafe { sandbox::Dacl::read(holder.path()).unwrap().taking_part_in_inheritance().write_alone(holder.path()).unwrap() };
         let base = std::fs::canonicalize(holder.path()).map_or(holder.path().to_path_buf(), |full| PathBuf::from(full.to_string_lossy().trim_start_matches("\\\\?\\")));
         let file = base.join("journal").join(FILE_NAME);
         TEST_FILE.with(|known| *known.borrow_mut() = Some(file.clone()));

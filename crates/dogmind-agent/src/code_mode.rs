@@ -767,9 +767,9 @@ fn gist(args: &serde_json::Value) -> String {
     if said.chars().count() > 80 { format!("{}…", said.chars().take(79).collect::<String>()) } else { said }
 }
 
-/// What a program cannot call: `run_code` itself, the tools that wait for the person's answer or decision (it has no one to ask), `explore` (a helper of its own) and `wake_at` (the session's
+/// What a program cannot call: `run_code` itself, the tools that wait for the person's answer or decision (it has no one to ask) and `wake_at` (the session's
 /// own clock). They are left out of what the model is told, and refused if called.
-pub const NOT_CALLABLE: [&str; 8] = ["run_code", "submit_plan", "ask_user", "explore", "wake_at", "set_goal", "goal_status", "finish_goal"];
+pub const NOT_CALLABLE: [&str; 7] = ["run_code", "submit_plan", "ask_user", "wake_at", "set_goal", "goal_status", "finish_goal"];
 
 /// The rules the model reads before the tools it can call from a program. (What a call returns is said: DeepSeek, asked to show code mode in two runs,
 /// took `tools.list_files({})` and `tools.search_files` for arrays each time, and spent one or two programs on `typeof` before it used them.)
@@ -1519,7 +1519,6 @@ mod tests {
             tool("read_file", Some("Read."), json!({"type": "object", "properties": {}})),
             tool("ask_user", Some("Ask."), json!({"type": "object", "properties": {}})),
             tool("run_code", Some("Run."), json!({"type": "object", "properties": {}})),
-            tool("explore", Some("Look."), json!({"type": "object", "properties": {}})),
             tool("wake_at", Some("Wake."), json!({"type": "object", "properties": {}})),
             tool("submit_plan", Some("Plan."), json!({"type": "object", "properties": {}})),
             tool("web_read", Some("Read a page."), json!({"type": "object", "properties": {}})),

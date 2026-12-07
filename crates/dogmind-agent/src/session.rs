@@ -247,8 +247,8 @@ fn lines_in(path: &Path) -> u64 {
 
 const HELPER_MARK: &str = ".helper-";
 
-/// The conversation of the `number`th `explore` helper of a session, beside it: `<session>.helper-<number>.jsonl`. It is written as a session is, by the same writer, so what the
-/// conversation key does for a session it does for this; it goes with the session when that is deleted (`remove_helpers`) and is carried by a branch of it (`fork`).
+/// Where versions that had the `explore` tool kept the conversation of a session's `number`th helper: beside it, `<session>.helper-<number>.jsonl`. No such file is
+/// written now; one that is there is not listed as a session of its own ([`is_helper`]), and goes with its session when that is deleted ([`remove_helpers`]).
 pub fn helper_file_of(parent: &Path, number: u32) -> PathBuf {
     parent.with_extension(format!("helper-{number}.jsonl"))
 }
@@ -277,11 +277,6 @@ pub fn helpers_of(parent: &Path) -> Vec<(u32, PathBuf)> {
         .filter_map(|path| helper_number(&path).map(|number| (number, path))).collect();
     found.sort();
     found
-}
-
-/// The helper file the `number`th helper of `parent` has, if it is there.
-pub fn helper_path(parent: &Path, number: u32) -> Option<PathBuf> {
-    Some(helper_file_of(parent, number)).filter(|path| path.is_file())
 }
 
 /// With a session that is deleted: its helpers' conversations go.
@@ -387,6 +382,8 @@ pub struct Remembered {
     /// Where what a stranger said came into it, and whether some of it cannot be told ([`web_sources`]).
     pub web_from: Vec<String>,
     pub web_untold: bool,
+    /// The conversation was written anew at some time (a compaction, a rewind): what it held before may be in what it holds now, in other words.
+    pub rewritten: bool,
 }
 
 /// [`Remembered`] as a file's lines come, each taken as the reader of its part took it.
@@ -401,12 +398,13 @@ struct Remembering {
     web_blocks: Vec<String>,
     web_plain: bool,
     damaged: bool,
+    rewritten: bool,
 }
 
 impl Remembering {
     fn new() -> Remembering {
         Remembering { seen: Default::default(), tools: None, added: None, goal: None, web_mark: serde_json::to_string(&Line::WebSeen).expect("a plain line serializes"),
-                      web_tools: Vec::new(), web_blocks: Vec::new(), web_plain: false, damaged: false }
+                      web_tools: Vec::new(), web_blocks: Vec::new(), web_plain: false, damaged: false, rewritten: false }
     }
 
     fn take(&mut self, entry: &Entry) {
@@ -414,6 +412,9 @@ impl Remembering {
             self.damaged = true;
             return;
         };
+        if line.starts_with("{\"kind\":\"snapshot\"") {
+            self.rewritten = true;
+        }
         if line.starts_with("{\"kind\":\"seen") {
             match serde_json::from_str(line) {
                 Ok(Line::Seen { path, hash }) => {
@@ -469,7 +470,7 @@ impl Remembering {
             }
         }
         let web_untold = self.web_plain && (self.damaged || web_from.is_empty());
-        Remembered { seen: self.seen, tools: self.tools, added: self.added, goal: self.goal.flatten(), web_from, web_untold }
+        Remembered { seen: self.seen, tools: self.tools, added: self.added, goal: self.goal.flatten(), web_from, web_untold, rewritten: self.rewritten }
     }
 }
 
@@ -599,21 +600,6 @@ impl Session {
         }
         session.write(&Line::Meta { workspace: workspace.to_path_buf(), created: now.to_string() })?;
         Ok(session)
-    }
-
-    /// The conversation of an `explore` helper, as a session of its own beside `parent` (`helper_file_of`), under the next number that is free; encrypted when `policy` says so, as a
-    /// session is. The number is returned with it.
-    pub fn create_helper(policy: &Policy, parent: &Path, workspace: &Path, now: &str) -> Result<(Session, u32), String> {
-        let writer = policy.writer()?;
-        let mut number = helpers_of(parent).last().map_or(1, |(last, _)| last + 1);
-        loop {
-            let path = helper_file_of(parent, number);
-            match OpenOptions::new().create_new(true).append(true).open(&path) {
-                Ok(file) => return Ok((Session::begin(path, file, workspace, now, writer.as_ref())?, number)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
-                Err(error) => return Err(format!("{}: {error}", path.display())),
-            }
-        }
     }
 
     /// The session's messages, and it ready to append to. A tool call left without its result (the app was closed
@@ -1044,16 +1030,6 @@ fn write_branch(copy: &mut Session, path: &Path, messages: &[Message], title: Op
     for tool in sources.iter().map(String::as_str).chain(untold.then_some(UNTOLD_SOURCE)) {
         copy.mark_web_from(tool, false)?;
     }
-    // The helpers the kept messages came from go with them, under the branch's own name and the numbers they had (the messages say them): copied as they are, line for line, so that
-    // an encrypted one needs no key to be copied and a line that did not open is not lost in the copy.
-    for number in messages.iter().filter_map(|message| message.helper.as_ref().map(|helper| helper.number)) {
-        let from = helper_file_of(path, number);
-        match fs::copy(&from, helper_file_of(&copy.path, number)) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !from.try_exists().unwrap_or(true) => {}
-            Err(error) => return Err(format!("{}: {error}", from.display())),
-        }
-    }
     let from = crate::images::folder_of(path);
     for image in messages.iter().flat_map(|message| &message.images) {
         // (one gone from the original is gone from the branch too: it says so where it would show)
@@ -1222,6 +1198,21 @@ mod tests {
         assert_eq!(Session::open(&path).unwrap().2.len(), 1);
     }
 
+    /// A conversation written anew (a compaction, a rewind) says so when it is opened again: what it held before may be in its summary.
+    #[test]
+    fn a_conversation_written_anew_is_remembered_so() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let mut session = Session::create(dir.path(), Path::new("C:/w"), "now", "20261206-1").unwrap();
+        session.append(&Message::text("user", "go")).unwrap();
+        let path = session.path.clone();
+        drop(session);
+        assert!(!Session::open_checked(&path).unwrap().remembered.rewritten);
+        let mut session = Session::open_checked(&path).unwrap().session;
+        session.snapshot(&[Message::text("user", "what was said, in short")]).unwrap();
+        drop(session);
+        assert!(Session::open_checked(&path).unwrap().remembered.rewritten);
+    }
+
     /// A conversation opened again remembers in its one pass what the reader of each part finds in a pass of its own: the files it had read
     /// (one forgotten), the tools it was offered and those added, the goal (set, cleared, set again) and where web content came from.
     #[test]
@@ -1246,7 +1237,7 @@ mod tests {
         drop(file);
         let opened = Session::open_checked(&path).unwrap();
         let (web_from, web_untold) = web_sources(&path);
-        let each = Remembered { seen: seen_of(&path), tools: tools_of(&path), added: added_of(&path), goal: goal_of(&path), web_from, web_untold };
+        let each = Remembered { seen: seen_of(&path), tools: tools_of(&path), added: added_of(&path), goal: goal_of(&path), web_from, web_untold, rewritten: false };
         assert_eq!(opened.remembered, each);
         assert_eq!((opened.remembered.goal.as_deref(), opened.remembered.seen.len()), (Some("second"), 1));
         assert!(opened.remembered.tools.is_some() && opened.remembered.added.is_some() && !opened.remembered.web_from.is_empty());

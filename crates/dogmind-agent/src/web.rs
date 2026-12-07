@@ -65,7 +65,24 @@ pub struct Extracted {
 pub struct Web {
     pub settings: WebSettings,
     known: HashSet<String>,
+    /// The addresses searches and pages gave, as they were written, the first of each: what a page that is not there is answered with, of its site.
+    found: Vec<String>,
     pages: HashMap<String, (String, Extracted)>,
+}
+
+/// How many found addresses are kept, and how many of a site a missing page is answered with.
+const MOST_FOUND: usize = 2000;
+const MOST_HINTS: usize = 5;
+
+/// The site of an address: its host and port, in lower case, without `www.`, who logs in or the port its scheme has anyway. None for what is no web address.
+pub fn site_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host).to_ascii_lowercase();
+    let usual = if scheme.eq_ignore_ascii_case("https") { ":443" } else { ":80" };
+    let host = host.strip_suffix(usual).unwrap_or(&host);
+    let host = host.strip_prefix("www.").unwrap_or(host).to_string();
+    (!host.is_empty()).then_some(host)
 }
 
 /// Addresses are compared without their scheme, fragment and final slash: `Example.com/a/` is `https://example.com/a#b`.
@@ -86,7 +103,23 @@ impl Web {
     /// What the web gave: results and links. An address a page names cannot hold what is on this machine.
     pub fn note_found(&mut self, text: &str) {
         let pattern = { static FOUND: std::sync::OnceLock<Regex> = std::sync::OnceLock::new(); FOUND.get_or_init(|| Regex::new(r#"https?://[^\s<>"'\)\]]+"#).expect("the pattern is valid")) };
-        self.known.extend(pattern.find_iter(text).map(|found| address_key(found.as_str())));
+        for found in pattern.find_iter(text) {
+            if self.known.insert(address_key(found.as_str())) && self.found.len() < MOST_FOUND {
+                self.found.push(found.as_str().to_string());
+            }
+        }
+    }
+
+    /// What a search or a page gave of `url`'s site, but `url` itself: the real addresses, where a made-up one is not there. Those that begin as it does
+    /// come first, the longer the more (the real one a made-up address was put together from is most often among them), and then the newest.
+    pub fn found_on_site(&self, url: &str) -> Vec<String> {
+        let Some(site) = site_of(url) else { return Vec::new() };
+        let key = address_key(url);
+        let shared = |found: &str| key.chars().zip(address_key(found).chars()).take_while(|(a, b)| a == b).count();
+        let mut on_site: Vec<(usize, usize, &String)> = self.found.iter().enumerate().filter(|(_, found)| site_of(found).as_deref() == Some(site.as_str()) && address_key(found) != key)
+            .map(|(at, found)| (shared(found), at, found)).collect();
+        on_site.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        on_site.into_iter().take(MOST_HINTS).map(|(_, _, found)| found.clone()).collect()
     }
 
     pub fn is_known(&self, url: &str) -> bool {
@@ -180,7 +213,12 @@ impl Web {
                 let answer = get(&url, &[], &self.settings, cancel)?;
                 match answer.status {
                     200..=299 => {}
-                    404 | 410 => return Err(format!("HTTP {} for {url}: this address does not exist. Do not guess variants of it; find the real one with web_search or from a page that links to it", answer.status)),
+                    404 | 410 => {
+                        // (the addresses of its site that searches and pages gave, where there are any: a made-up address is most often a real one's neighbour)
+                        let real = self.found_on_site(&url);
+                        let real = if real.is_empty() { String::new() } else { format!("\nAddresses of this site that searches and pages gave:\n{}", real.iter().map(|found| format!("- {found}")).collect::<Vec<_>>().join("\n")) };
+                        return Err(format!("HTTP {} for {url}: this address does not exist. Do not guess variants of it; find the real one with web_search or from a page that links to it{real}", answer.status));
+                    }
                     401 | 403 | 429 | 451 | 503 => return Err(format!("HTTP {} for {url}: the site refuses this reader. Do not try to get around that; tell the user, and they can open it themselves", answer.status)),
                     status => return Err(format!("HTTP {status} for {url}")),
                 }
@@ -1095,7 +1133,7 @@ pub fn schemas() -> Value {
         {"type": "function", "function": {"name": "web_search", "description": "Search the web, for current facts, documentation and errors. Results come back as marked data, as the Web Content section says.", "parameters": {"type": "object", "properties": {
             "queries": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3, "description": "Up to 3."},
             "max_results": {"type": "integer", "description": "Results a query, up to 10. Default 5."}}, "required": ["queries"]}}},
-        {"type": "function", "function": {"name": "web_read", "description": "Read one web page or text file as text, without running its scripts. It comes back as marked data, as the Web Content section says. An address from the user, a search or a page is read at once; any other asks the user.", "parameters": {"type": "object", "properties": {
+        {"type": "function", "function": {"name": "web_read", "description": "Read one web page or text file as text, without running its scripts. It comes back as marked data, as the Web Content section says. Read addresses from the user, a search's results or a page's links: one put together from memory is most often not there, so search first.", "parameters": {"type": "object", "properties": {
             "url": {"type": "string"},
             "start_char": {"type": "integer", "description": "Where to go on from, when the last answer said there is more."}}, "required": ["url"]}}}
     ])
@@ -1513,6 +1551,28 @@ mod tests {
         let settings = WebSettings { allow_local: true, ..WebSettings::default() };
         let answer = get(&format!("http://127.0.0.1:{port}/"), &[], &settings, &AtomicBool::new(false)).unwrap();
         assert_eq!(answer.body, b"plain words");
+    }
+
+    #[test]
+    fn a_missing_page_is_answered_with_the_real_addresses_of_its_site() {
+        assert_eq!(site_of("https://www.Weather.example:443/forecast/a/").as_deref(), Some("weather.example"));
+        assert_eq!(site_of("http://user@example.com/a?b").as_deref(), Some("example.com"));
+        assert_eq!(site_of("http://127.0.0.1:8080/dashboard").as_deref(), Some("127.0.0.1:8080"), "another port is another site");
+        assert_eq!(site_of("weather.example/forecast"), None);
+        let mut web = Web::default();
+        web.note_found("1. https://weather.example/leisure/north/park/week.html
+2. https://weather.example/columns/a/1.html
+3. https://example.com/x
+");
+        web.note_found("Links:
+- North: https://weather.example/forecast/north/
+- Warnings: https://weather.example/warn/north/
+");
+        let hints = web.found_on_site("https://weather.example/forecast/north/park/week.html");
+        assert_eq!(hints.first().map(String::as_str), Some("https://weather.example/forecast/north/"), "{hints:?}");
+        assert!(hints.contains(&"https://weather.example/leisure/north/park/week.html".to_string()), "{hints:?}");
+        assert!(!hints.iter().any(|hint| hint.contains("example.com")), "another site's: {hints:?}");
+        assert!(web.found_on_site("https://nowhere.example/a").is_empty());
     }
 
     #[test]

@@ -389,8 +389,10 @@ mod tests {
         }
         let folder = std::env::temp_dir();
         let (sender, receiver) = std::sync::mpsc::channel();
-        // (start takes the first quoted word for a title: an empty one first. The child writes with no pause, for far longer than the console is kept)
-        let line = format!("{0} /c start \"\" /b {0} /c \"for /l %i in (1,1,1000000) do @echo tick %i\" & exit 0", command());
+        // (start takes the first quoted word for a title: an empty one first. The child writes with no pause, for far longer than the console is kept. The shell
+        // waits two seconds before it ends, so that the child is writing by then: on a busy PC the child's first line came more than `QUIET` after the shell
+        // had ended, the console was closed as quiet, and "tick 1" was never read)
+        let line = format!("{0} /c start \"\" /b {0} /c \"for /l %i in (1,1,1000000) do @echo tick %i\" & ping -n 3 127.0.0.1 >nul & exit 0", command());
         let (pty, output) = Pty::spawn_line(&line, &[], &folder, 80, 24, move |code| {
             let _ = sender.send((code, Instant::now()));
         })

@@ -163,8 +163,6 @@ pub struct Live {
     file_turns: usize,
     /// Changes when what the rows are made of does (not with each piece of reasoning).
     version: u64,
-    /// An explore's helper at work: what it was asked, the step it is on of how many it may take, and what that step calls.
-    helper: Option<HelperLive>,
     /// A program at work (`id` is its `run_code` call's): the call it has come to, the tool and what that is on.
     program: Option<ProgramLive>,
 }
@@ -177,19 +175,9 @@ struct ProgramLive {
     summary: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct HelperLive {
-    id: String,
-    task: String,
-    step: u32,
-    most: u32,
-    tool: String,
-    summary: String,
-}
-
 impl Live {
     pub fn new(at: Instant) -> Live {
-        Live { phase: Phase::Idle, since: at, reasoning: String::new(), writing: Vec::new(), tools: Vec::new(), asked_at: None, pending_asked: None, pending_woken: false, begun: None, file_turns: 0, version: 0, helper: None, program: None }
+        Live { phase: Phase::Idle, since: at, reasoning: String::new(), writing: Vec::new(), tools: Vec::new(), asked_at: None, pending_asked: None, pending_woken: false, begun: None, file_turns: 0, version: 0, program: None }
     }
 
     /// The session on screen is another: nothing of the last is its.
@@ -233,19 +221,9 @@ impl Live {
 
     /// What an event changes. Whether it changed anything the view shows.
     pub fn note(&mut self, event: &Event, at: Instant) -> bool {
-        let before = (self.phase.clone(), self.reasoning.len(), self.writing.iter().map(|writing| writing.bytes).sum::<usize>(), self.tools.len(), self.helper.as_ref().map(|helper| helper.step), self.program.as_ref().map(|program| program.call));
+        let before = (self.phase.clone(), self.reasoning.len(), self.writing.iter().map(|writing| writing.bytes).sum::<usize>(), self.tools.len(), self.program.as_ref().map(|program| program.call));
         match event {
             Event::Woken(_) => self.pending_woken = true,
-            Event::HelperStarted { id, task, most, .. } => {
-                self.helper = Some(HelperLive { id: id.clone(), task: ask_line(task), step: 0, most: *most, tool: String::new(), summary: String::new() });
-                self.version += 1;
-            }
-            Event::HelperStep { id, step, most, tool, summary, .. } => {
-                if let Some(helper) = self.helper.as_mut().filter(|helper| helper.id == *id) {
-                    (helper.step, helper.most, helper.tool, helper.summary) = (*step, *most, tool.clone(), summary.clone());
-                    self.version += 1;
-                }
-            }
             // (a program's call is a step of the call that runs it, which is under way)
             Event::ProgramStep { id, call, tool, summary } => {
                 if self.tools.iter().any(|running| running.id == *id) {
@@ -253,14 +231,7 @@ impl Live {
                     self.version += 1;
                 }
             }
-            Event::HelperEnded { id, .. } => {
-                if self.helper.as_ref().is_some_and(|helper| helper.id == *id) {
-                    self.helper = None;
-                    self.version += 1;
-                }
-            }
             Event::TurnStarted => {
-                self.helper = None;
                 self.program = None;
                 self.reasoning.clear();
                 self.writing.clear();
@@ -357,7 +328,7 @@ impl Live {
             }
             _ => {}
         }
-        before != (self.phase.clone(), self.reasoning.len(), self.writing.iter().map(|writing| writing.bytes).sum::<usize>(), self.tools.len(), self.helper.as_ref().map(|helper| helper.step), self.program.as_ref().map(|program| program.call))
+        before != (self.phase.clone(), self.reasoning.len(), self.writing.iter().map(|writing| writing.bytes).sum::<usize>(), self.tools.len(), self.program.as_ref().map(|program| program.call))
     }
 
     /// Whether a call of this id is under way.
@@ -441,16 +412,6 @@ impl Live {
             }
             Phase::Answering => (Who::Model, t("Writing the answer").to_string(), self.since),
             Phase::Checking => (Who::App, t("Checking the calls").to_string(), self.since),
-            // (an explore's helper at work: its own model, the step it is on, and what that step calls)
-            Phase::Running if self.helper.is_some() => {
-                let helper = self.helper.as_ref().expect("a helper");
-                let words = if helper.step == 0 {
-                    tf("A helper explores: {0}", &[&helper.task])
-                } else {
-                    tf("A helper explores, step {0} of {1}: {2}", &[&helper.step, &helper.most, &call_words(&helper.tool, &helper.summary)])
-                };
-                (Who::Model, words, self.tools.iter().map(|running| running.since).min().unwrap_or(self.since))
-            }
             // (a program at work: what it is, and the call it has come to)
             Phase::Running if self.program.as_ref().is_some_and(|program| self.tools.iter().any(|running| running.id == program.id)) => {
                 let program = self.program.as_ref().expect("a program");
@@ -1933,25 +1894,10 @@ mod tests {
         assert!(live.program.is_none(), "it ends with its call");
     }
 
-    /// An explore's helper at work is what goes on now, step by step; read from the files, its steps are under its call when the step is open.
+    /// An explore's call in a session an older version kept: read from the files, its helper's steps are under the call when the step is open.
     #[test]
-    fn an_explore_helper_is_shown_now_at_its_step_and_after_with_its_steps_under_the_call() {
+    fn an_explore_helpers_steps_are_under_its_call() {
         let at = Instant::now();
-        let mut live = Live::new(at);
-        for event in [Event::TurnStarted, Event::RequestStarted, Event::ToolStarted { id: "e1".into(), tool: "explore".into(), summary: "Where is it?".into() },
-                      Event::HelperStarted { id: "e1".into(), task: "Where is it?".into(), most: 12, file: None }] {
-            live.note(&event, at);
-        }
-        let inputs = Inputs { running: true, ..Inputs::default() };
-        assert_eq!(live.now(&inputs, at).text, "A helper explores: Where is it?");
-        let step = Event::HelperStep { id: "e1".into(), step: 2, most: 12, tool: "read_file".into(), summary: "src/a.rs".into(), tokens: 900, elapsed: Duration::from_secs(3) };
-        assert!(live.note(&step, at), "a step of the helper is a change to show");
-        let now = live.now(&inputs, at);
-        assert_eq!((now.who, now.text), (Who::Model, format!("A helper explores, step 2 of 12: {}", call_words("read_file", "src/a.rs"))));
-        let ended = Event::HelperEnded { id: "e1".into(), how: dogmind_agent::agent::HelperEnd::Answered, steps: 2, files: 1, tokens: 900, elapsed: Duration::from_secs(4), helper: None };
-        live.note(&ended, at);
-        assert!(live.now(&inputs, at).text.starts_with("Running"), "the explore call itself, its helper done");
-        // Read from the files: the helper's steps under the call, when the step is open.
         let mut explore = call("e1", "explore", "Where is it?", "ok");
         explore.helper_steps = vec![
             HelperStep { why: Some(Why { text: "I will search for it.".into(), source: WhySource::Content }), calls: vec![("search_files".into(), Some("needle".into()))] },
