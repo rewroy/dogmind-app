@@ -937,8 +937,11 @@ impl Drop for Engine {
         let counted = Ending::begin();
         // (if the thread cannot be made, the closure is dropped unrun: the job it held ends the engine, and the count goes down with it)
         let _ = std::thread::Builder::new().name("engine-stop".into()).spawn(move || {
-            // (counted down last, after the end and the job, a panic too: whoever waits sees the engine gone)
+            // (counted down last, after the end and the job, a panic too: whoever waits sees the engine gone. Moved into locals declared after it, the
+            // child and the job are dropped before it when a panic unwinds; left as the closure's captures, they would be dropped after its locals.)
             let _counted = counted;
+            let mut child = child;
+            let job = job;
             end_gracefully(&mut child, stop, limit);
             let _ = child.wait();
             drop(child);
