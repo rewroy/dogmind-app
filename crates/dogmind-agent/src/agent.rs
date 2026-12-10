@@ -1182,6 +1182,9 @@ fn made_by_command(said: &str) -> Vec<String> {
 /// Where a model whose thinking was closed ended the thinking it wrote in its answer's text anyway.
 const THINK_END: &str = "</think>";
 
+/// How a server that does not take the model's thinking out of its text begins it there.
+const THINK_START: &str = "<think>";
+
 /// Dogmind's own records that commands and the tools may read: the folder of its conversations, each with its trajectory, the engine's log beside the rules, and
 /// the folder the app is installed in, whose version and files a session asked about the app looked at outside the sandbox. Not that folder where the app's
 /// data is in it or it is in the app's data: what it opened would be the settings too.
@@ -3087,6 +3090,9 @@ impl Agent {
             // characters with "</think>" at their end, and that was shown as its answer and kept as one. What comes before that mark is its thinking.)
             let mut held_back = thinking_closed;
             let mut thought_in_text = 0usize;
+            // (a server that leaves the model's thinking in its text, opened by "<think>": held back as a closed thinking is, its mark taken off; an answer that
+            // begins as the mark could is not shown until it is seen not to be one, a few characters)
+            let (mut opening, mut opened_in_text) = (!held_back, false);
             let request = Request { model: &self.model, messages: &self.messages, tools: Some(&self.tool_schemas), effort: self.effort.as_deref(), images: folder.as_deref(), japanese_letters: self.bench.in_japanese && self.needs_no_other_letters(), request_id: Some(&req_id) };
             let mut written = String::new();
             // (how much of what it has written is shown: a call written out as markup is held back, `showable_now`)
@@ -3157,7 +3163,18 @@ impl Agent {
                         clock.answering();
                         meter.count(text, now);
                         written.push_str(text);
-                        if !held_back {
+                        if opening {
+                            let lead = written.trim_start();
+                            if let Some(rest) = lead.strip_prefix(THINK_START) {
+                                written = rest.to_string();
+                                (opening, opened_in_text, held_back) = (false, true, true);
+                            } else if !lead.is_empty() && !THINK_START.starts_with(lead) {
+                                opening = false;
+                            }
+                        }
+                        if opening {
+                            Vec::new()
+                        } else if !held_back {
                             let end = if hide_markup { showable_now(&written) } else { written.len() };
                             if end > shown_to {
                                 let piece = written[shown_to..end].to_string();
@@ -3208,6 +3225,16 @@ impl Agent {
                     wake();
                 }
             }));
+            // Held back with no end mark, and cut before its end (the person's Stop, the length, the connection, a full context): what it had written is the thinking
+            // it was in the middle of. Shown as its answer, it was kept as one, and the next request read its half thought as what it had said.
+            let ended_of_itself = matches!(&result, Ok(completion) if completion.finish != "length");
+            let unclosed_thought = held_back && !ended_of_itself && !written.trim().is_empty();
+            if unclosed_thought {
+                let thought = std::mem::take(&mut written);
+                reasoned.push_str(&thought);
+                (held_back, thought_in_text, shown_to) = (false, thought.chars().count(), 0);
+                self.emit(Event::Reasoning(thought));
+            }
             // (held back and not thinking after all: it is shown now, as the answer it is; and so is a last line held back as the start of a call written out, which it was not)
             let shown_from = if held_back { 0 } else { shown_to };
             let end = if hide_markup { call_markup_at(&written).unwrap_or(written.len()) } else { written.len() };
@@ -3391,8 +3418,15 @@ impl Agent {
                 }
             };
             transient = 0;
-            // (what it thought in its text is its thinking in the conversation too, and its answer is what came after the mark)
-            if thought_in_text > 0 {
+            // (what it thought in its text is its thinking in the conversation too, and its answer is what came after the mark; one cut before the mark is all thinking)
+            if opened_in_text {
+                let lead = completion.content.trim_start();
+                completion.content = lead.strip_prefix(THINK_START).unwrap_or(lead).to_string();
+            }
+            if unclosed_thought {
+                let thought = std::mem::take(&mut completion.content);
+                completion.reasoning.push_str(&thought);
+            } else if thought_in_text > 0 {
                 if let Some(at) = completion.content.find(THINK_END) {
                     let thought = completion.content[..at].to_string();
                     completion.content = completion.content[at + THINK_END.len()..].trim_start().to_string();
@@ -11320,6 +11354,51 @@ Body").unwrap();
         assert!(kept["reasoning_content"].as_str().unwrap().starts_with("A page with sliders.\n```\nfloat h = 0.0;"), "{kept}");
         let note = second.last().unwrap()["content"].as_str().unwrap();
         assert!(note.contains("Your reasoning so far is above") && !note.contains("A page with sliders."), "{note}");
+    }
+
+    /// With its thinking closed, a model that thinks in its answer and is cut before "</think>" (here by the length) was in the middle of its thinking: what it
+    /// wrote is shown and kept as thinking, never as its answer, and the request after it reads none of it as said.
+    #[test]
+    fn thinking_in_the_answer_cut_before_its_mark_is_thinking() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let cut = sse(&[serde_json::json!({"choices": [{"delta": {"content": "the layout, the colours, the cards"}, "finish_reason": "length"}]})]);
+        let (client, bodies, _, _) = thinking_server(3, vec![cut, text_answer("on it")]);
+        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
+        run.handle.commands.send(Command::Send("write it".into())).unwrap();
+        let (log, _) = until_end(&run, Decision::Approve);
+        assert!(!log.iter().any(|line| line.starts_with("content:") && line.contains("the layout")), "{log:?}");
+        assert!(log.iter().any(|line| line == "reasoning:the layout, the colours, the cards"), "{log:?}");
+        let bodies = bodies.lock().unwrap();
+        let after = serde_json::to_string(&bodies[2]["messages"]).unwrap();
+        assert!(!after.contains("\"content\":\"the layout"), "{after}");
+        let lines = trajectory_of(&run);
+        assert!(of_kind(&lines, "intervention").iter().any(|line| line["kind"] == "thinking_in_text" && line["chars"] == 34), "{lines:?}");
+    }
+
+    /// A server that leaves the model's thinking in its text, opened by "<think>": the thinking is shown and kept as thinking, the answer after "</think>" as
+    /// the answer, neither mark in either; an answer that only begins with "<" is shown whole.
+    #[test]
+    fn thinking_opened_in_the_text_is_thinking() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let pieces = |parts: &[&str]| {
+            let mut events: Vec<Value> = parts.iter().map(|part| serde_json::json!({"choices": [{"delta": {"content": part}}]})).collect();
+            events.push(serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}));
+            sse(&events)
+        };
+        let (client, bodies) = server(vec![pieces(&["\n<th", "ink>the plan", "</think>", "Done."]), pieces(&["<3 thanks"])]);
+        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
+        run.handle.commands.send(Command::Send("do it".into())).unwrap();
+        let (log, _) = until_end(&run, Decision::Approve);
+        let shown: Vec<&String> = log.iter().filter(|line| line.starts_with("content:")).collect();
+        assert_eq!(shown, ["content:Done."], "{log:?}");
+        assert!(log.iter().any(|line| line == "reasoning:the plan"), "{log:?}");
+        run.handle.commands.send(Command::Send("and?".into())).unwrap();
+        let (log, _) = until_end(&run, Decision::Approve);
+        let shown: String = log.iter().filter_map(|line| line.strip_prefix("content:")).collect();
+        assert_eq!(shown, "<3 thanks", "{log:?}");
+        let bodies = bodies.lock().unwrap();
+        let kept = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+        assert!(kept.contains("\"content\":\"Done.\"") && !kept.contains("<think>") && !kept.contains("</think>"), "{kept}");
     }
 
     /// With its thinking closed, what a model writes before "</think>" in its answer is its thinking: shown as thinking, kept as thinking, and not as its answer;
