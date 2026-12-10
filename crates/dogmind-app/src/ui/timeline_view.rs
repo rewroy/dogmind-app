@@ -1163,6 +1163,15 @@ unsafe extern "system" fn timeline_procedure(window: HWND, message: u32, wparam:
     GetClientRect(window, &mut client);
     match message {
         WM_ERASEBKGND => 1,
+        WM_GETOBJECT if lparam as i32 == windows::Win32::UI::Accessibility::UiaRootObjectId => {
+            let name = app.timeline.selected.and_then(|key| {
+                app.timeline.rows.iter().find(|row| row.key == Some(key)).map(|row| {
+                    let detail = if !row.text.is_empty() { row.text.as_str() } else { row.label.as_str() };
+                    if detail.is_empty() { t("Timeline").to_string() } else { format!("{} — {detail}", t("Timeline")) }
+                })
+            }).unwrap_or_else(|| t("Timeline").to_string());
+            crate::paint::simple_uia_object(window, wparam, lparam, name, windows::Win32::UI::Accessibility::UIA_ListControlTypeId.0, true)
+        }
         WM_PAINT => {
             let mut paint: PAINTSTRUCT = std::mem::zeroed();
             let target = BeginPaint(window, &mut paint);

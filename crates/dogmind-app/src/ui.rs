@@ -3858,9 +3858,9 @@ impl App {
     }
 
     /// A table's cell is square, and RichEdit has no other: what is left of the page goes over the corners of each card in
-    /// view. Where a card is comes from its pixels, as the control alone knows its row's edges. They are looked for once, as this runs for
-    /// every paint and a pixel read from a window costs a tenth of a millisecond or more; a card seen whole keeps its shape from then on, and its
-    /// corners are only drawn where this paint, whose area is `dirty`, can have drawn over them: when the view scrolls they move with the rest.
+    /// view. Where a card is comes from its pixels, as the control alone knows its row's edges. Pixels are read in at most one
+    /// DIB capture per paint (`ViewPixels::of`), and corners are composited with cached premultiplied `GdiAlphaBlend` stamps
+    /// (4 blits per card instead of hundreds of `GetPixel`/`SetPixelV` calls).
     unsafe fn round_user_cards(&mut self, given: HDC, dirty: RECT) {
         if self.user_cards.is_empty() || self.panel != Panel::Chat {
             return;
@@ -3881,15 +3881,18 @@ impl App {
             let mut point = POINT { x: 0, y: 0 };
             SendMessageW(edit, EM_POSFROMCHAR_RICH, std::ptr::addr_of_mut!(point) as WPARAM, user_card.start as LPARAM);
             if point.y < client.bottom {
+                let px = view.get_or_insert_with(|| ViewPixels::of(device, client));
                 // A card that has grown since its shape was taken (the rows of a command's output keep coming) has the card's colour at its old foot and under it: the corners drawn at that foot
                 // are in the card now, and are filled with it; and the card is looked for again, as it is now.
                 if let Some(shape) = user_card.shape {
                     let card = shape.at(point);
                     let x = card.left + radius;
+                    let foot_here = px.at(x, card.bottom);
+                    let foot_below = px.at(x, card.bottom + 1);
                     if test_log_on() {
-                        test_log(&format!("card kept {},{},{},{} foot pixels {:06x} {:06x}", card.left, card.top, card.right, card.bottom, GetPixel(device, x, card.bottom), GetPixel(device, x, card.bottom + 1)));
+                        test_log(&format!("card kept {},{},{},{} foot pixels {:06x} {:06x}", card.left, card.top, card.right, card.bottom, foot_here, foot_below));
                     }
-                    if !test_stale_shapes() && card.bottom >= client.top && card.bottom + 1 < client.bottom && card_has_grown(GetPixel(device, x, card.bottom), GetPixel(device, x, card.bottom + 1), back) {
+                    if !test_stale_shapes() && card.bottom >= client.top && card.bottom + 1 < client.bottom && card_has_grown(foot_here, foot_below, back) {
                         let brush = CreateSolidBrush(back);
                         for area in foot_corners(&card, radius) {
                             FillRect(device, &area, brush);
@@ -3897,6 +3900,7 @@ impl App {
                         DeleteObject(brush);
                         user_card.shape = None;
                         user_card.looked_at = None;
+                        view = None;
                     }
                 }
                 let found = match user_card.shape {
@@ -3906,23 +3910,24 @@ impl App {
                         card.bottom_open = !overlaps(&RECT { left: card.left, top: card.bottom + 1 - radius, right: card.right + 1, bottom: card.bottom + 1 }, &dirty);
                         // (selected, it is not the colour of a card, and is left square as it was)
                         let middle = (card.top.max(client.top) + card.bottom.min(client.bottom - 1)) / 2;
-                        let in_view = !(card.top_open && card.bottom_open) && card.bottom >= client.top && GetPixel(device, point.x - 2, middle) == back;
+                        let px = view.get_or_insert_with(|| ViewPixels::of(device, client));
+                        let in_view = !(card.top_open && card.bottom_open) && card.bottom >= client.top && px.at(point.x - 2, middle) == back;
                         in_view.then_some((card, shape.page))
                     }
                     // (one pixel says when it is above the view, which is where it mostly is by now)
-                    None if GetPixel(device, point.x - 2, point.y.max(client.top + fade)) != back => None,
+                    None if view.get_or_insert_with(|| ViewPixels::of(device, client)).at(point.x - 2, point.y.max(client.top + fade)) != back => None,
                     None if user_card.looked_at.is_some_and(|at| at.elapsed().as_millis() < 250) => None,
                     None => {
                         user_card.looked_at = Some(std::time::Instant::now());
-                        let view = view.get_or_insert_with(|| ViewPixels::of(device, client));
-                        find_card(client, point, fade, radius, scale(self.dpi, 3), |x, y| view.at(x, y) == back).map(|mut card| {
-                            let page = view.at(card.left - 1, card.top + radius);
+                        let px = view.get_or_insert_with(|| ViewPixels::of(device, client));
+                        find_card(client, point, fade, radius, scale(self.dpi, 3), |x, y| px.at(x, y) == back).map(|mut card| {
+                            let page = px.at(card.left - 1, card.top + radius);
                             // With the view at the top of the text, the top of the view is the top of a card that reaches it.
                             card.top_open = card.top_open && scrolled.y > 0;
                             // (what goes on below where the card was found to end, or above where it begins, in a colour that is not the page's, is the card in the fade at an edge of the view: it is
                             // not rounded there, as its end is not in sight)
-                            card.bottom_open |= card.bottom + 1 < client.bottom && view.at(card.left + radius, card.bottom + 1) != page;
-                            card.top_open |= card.top > client.top && view.at(card.left + radius, card.top - 1) != page;
+                            card.bottom_open |= card.bottom + 1 < client.bottom && px.at(card.left + radius, card.bottom + 1) != page;
+                            card.top_open |= card.top > client.top && px.at(card.left + radius, card.top - 1) != page;
                             if test_log_on() {
                                 test_log(&format!("card found {},{},{},{} top_open={} bottom_open={}", card.left, card.top, card.right, card.bottom, card.top_open, card.bottom_open));
                             }
@@ -3934,22 +3939,7 @@ impl App {
                     }
                 };
                 if let Some((card, page)) = found {
-                    for j in 0..radius {
-                        for i in 0..radius {
-                            let cover = corner_cover(radius, i, j);
-                            if cover < 1.0 {
-                                let color = mix(page, back, cover);
-                                if !card.top_open {
-                                    SetPixelV(device, card.left + i, card.top + j, color);
-                                    SetPixelV(device, card.right - i, card.top + j, color);
-                                }
-                                if !card.bottom_open {
-                                    SetPixelV(device, card.left + i, card.bottom - j, color);
-                                    SetPixelV(device, card.right - i, card.bottom - j, color);
-                                }
-                            }
-                        }
-                    }
+                    paint_rounded_card_corners(device, &card, radius, page);
                 }
             }
             // Those above this one have scrolled out of view.
@@ -6120,6 +6110,7 @@ impl App {
 
     /// Words for a control when the pointer rests on it.
     unsafe fn tip(&self, window: HWND, words: &str) {
+        crate::paint::set_button_tip(window, words);
         let text = wide(words);
         let mut tool: TTTOOLINFOW = std::mem::zeroed();
         tool.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
@@ -16531,6 +16522,7 @@ impl App {
         self.tip(self.provider_up, t("Move up"));
         self.tip(self.provider_down, t("Move down"));
         self.terminal_words();
+        self.apply_text_size();
         self.update_chips();
         self.update_toggles();
         self.update_drafter_segments();
@@ -16930,7 +16922,17 @@ unsafe extern "system" fn transcript_subclass(window: HWND, message: u32, wparam
     if message == WM_PAINT {
         GetUpdateRect(window, &mut about_to_paint, 0);
     }
-    let result = if message == WM_MOUSEWHEEL && wparam & 0x0008 == 0 {
+    let result = if message == WM_MOUSEWHEEL && wparam & 0x0008 != 0 {
+        // Sync Ctrl+Wheel zoom with `settings.text_size` so transcript, composer, docs, and Settings stay aligned.
+        let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16;
+        if let Some(next) = step_text_size(app.settings.text_percent(), delta > 0) {
+            app.settings.text_size = next;
+            app.save();
+            app.apply_text_size();
+            app.update_toggles();
+        }
+        0
+    } else if message == WM_MOUSEWHEEL && wparam & 0x0008 == 0 {
         // RichEdit turns a notch into lines, and its lines here are of every height: a card, a table's row, the room of a picture, a gap of
         // six points. So a notch went far or hardly at all, and differently at another width of the window. It goes the same distance now,
         // in pixels, with what a fine wheel sends kept until it adds up. (With Ctrl it is the control's zoom, left to it.)
@@ -17178,6 +17180,115 @@ struct CardArea {
     bottom: i32,
     top_open: bool,
     bottom_open: bool,
+}
+
+/// Steps `settings.text_size` one rung up or down through `TEXT_SIZES`, returning `None` if already at the edge.
+fn step_text_size(current: u32, zoom_in: bool) -> Option<u32> {
+    let idx = TEXT_SIZES.iter().position(|(percent, _)| *percent == current).unwrap_or(1);
+    let next = if zoom_in { idx + 1 } else { idx.checked_sub(1)? };
+    TEXT_SIZES.get(next).map(|(percent, _)| *percent).filter(|&percent| percent != current)
+}
+
+/// Computes a 2*radius x 2*radius top-down 32-bit premultiplied BGRA corner mask sheet:
+/// quadrants are (0,0)=top-left, (r,0)=top-right, (0,r)=bottom-left, (r,r)=bottom-right.
+fn corner_mask_pixels(radius: i32, page: u32) -> Vec<u32> {
+    let r = radius.max(1) as usize;
+    let w = r * 2;
+    let mut pixels = vec![0u32; w * w];
+    let pr = page & 0xFF;
+    let pg = (page >> 8) & 0xFF;
+    let pb = (page >> 16) & 0xFF;
+    for j in 0..r {
+        for i in 0..r {
+            let cover = corner_cover(radius, i as i32, j as i32);
+            if cover < 1.0 {
+                let alpha = ((1.0 - cover) * 255.0).round().clamp(0.0, 255.0) as u32;
+                let br = (pr * alpha + 127) / 255;
+                let bg = (pg * alpha + 127) / 255;
+                let bb = (pb * alpha + 127) / 255;
+                let bgra = (alpha << 24) | (br << 16) | (bg << 8) | bb;
+                pixels[j * w + i] = bgra;
+                pixels[j * w + (w - 1 - i)] = bgra;
+                pixels[(w - 1 - j) * w + i] = bgra;
+                pixels[(w - 1 - j) * w + (w - 1 - i)] = bgra;
+            }
+        }
+    }
+    pixels
+}
+
+struct CornerStampCache {
+    radius: i32,
+    page: u32,
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+}
+
+impl Drop for CornerStampCache {
+    fn drop(&mut self) {
+        // SAFETY: handles belong to this cache and are valid while non-null.
+        unsafe {
+            if !self.dc.is_null() {
+                SelectObject(self.dc, self.old);
+                DeleteDC(self.dc);
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CORNER_STAMPS: std::cell::RefCell<Option<CornerStampCache>> = const { std::cell::RefCell::new(None) };
+}
+
+unsafe fn paint_rounded_card_corners(device: HDC, card: &CardArea, radius: i32, page: u32) {
+    if radius <= 0 {
+        return;
+    }
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    CORNER_STAMPS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let rebuild = slot.as_ref().is_none_or(|c| c.radius != radius || c.page != page);
+        if rebuild {
+            *slot = None;
+            let side = radius * 2;
+            let dc = CreateCompatibleDC(device);
+            if !dc.is_null() {
+                let mut info: BITMAPINFO = std::mem::zeroed();
+                info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                info.bmiHeader.biWidth = side;
+                info.bmiHeader.biHeight = -side;
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                let mut bits = std::ptr::null_mut();
+                let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+                if !bitmap.is_null() && !bits.is_null() {
+                    let pixels = corner_mask_pixels(radius, page);
+                    std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u32, pixels.len());
+                    let old = SelectObject(dc, bitmap);
+                    *slot = Some(CornerStampCache { radius, page, dc, bitmap, old });
+                } else {
+                    if !bitmap.is_null() {
+                        DeleteObject(bitmap);
+                    }
+                    DeleteDC(dc);
+                }
+            }
+        }
+        if let Some(cache) = slot.as_ref() {
+            if !card.top_open {
+                GdiAlphaBlend(device, card.left, card.top, radius, radius, cache.dc, 0, 0, radius, radius, blend);
+                GdiAlphaBlend(device, card.right - radius + 1, card.top, radius, radius, cache.dc, radius, 0, radius, radius, blend);
+            }
+            if !card.bottom_open {
+                GdiAlphaBlend(device, card.left, card.bottom - radius + 1, radius, radius, cache.dc, 0, radius, radius, radius, blend);
+                GdiAlphaBlend(device, card.right - radius + 1, card.bottom - radius + 1, radius, radius, cache.dc, radius, radius, radius, radius, blend);
+            }
+        }
+    });
 }
 
 /// The card around a point just before its text begins. `None`: it is not in view, or what is there is not one card's rectangle.
@@ -18974,8 +19085,11 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
         app.toggle_right_panel();
         return true;
     }
-    if term_panel::opens_a_terminal(key, crate::term::keymap::Mods { shift, ctrl: control, alt: GetKeyState(VK_MENU as i32) < 0 }) {
-        // Ctrl+`: a terminal, in the panel on the right
+    let term_mods = crate::term::keymap::Mods { shift, ctrl: control, alt: GetKeyState(VK_MENU as i32) < 0 };
+    if term_panel::opens_a_terminal(key, term_mods)
+        && !(message.hwnd == app.term.window && term_panel::is_jis_ctrl_at(key, term_mods, term_panel::unshifted_char_of(key)))
+    {
+        // Ctrl+`: a terminal, in the panel on the right (on JIS inside a focused terminal, Ctrl+@ passes through as NUL)
         app.terminal_command_new();
         return true;
     }
@@ -22313,5 +22427,44 @@ mod crypt_tests {
         taken.sort();
         assert_eq!(taken, ["conversation-key.json", "conversation-key.json.copy", "for-sandbox", "sessions", "settings.json", "workspace-sids.txt"]);
         assert!(settings::what_remove_leaves(data.path(), None).is_empty());
+    }
+
+    #[test]
+    fn ctrl_wheel_steps_text_size_across_settings_rungs() {
+        assert_eq!(step_text_size(90, false), None);
+        assert_eq!(step_text_size(90, true), Some(100));
+        assert_eq!(step_text_size(100, true), Some(115));
+        assert_eq!(step_text_size(115, true), Some(130));
+        assert_eq!(step_text_size(130, true), None);
+        assert_eq!(step_text_size(130, false), Some(115));
+    }
+
+    #[test]
+    fn corner_mask_pixels_are_symmetric_and_preserve_card_interior() {
+        let r = 8;
+        let page = 0x0010_2030; // COLORREF: R=0x30, G=0x20, B=0x10
+        let px = corner_mask_pixels(r, page);
+        let w = (r * 2) as usize;
+        assert_eq!(px.len(), w * w);
+        // Outer corner (0, 0) is fully opaque page colour (alpha=255, premultiplied BGRA = 0xFF302010).
+        let expected_corner = 0xFF30_2010u32;
+        assert_eq!(px[0], expected_corner);
+        assert_eq!(px[w - 1], expected_corner);
+        assert_eq!(px[(w - 1) * w], expected_corner);
+        assert_eq!(px[w * w - 1], expected_corner);
+        // Innermost pixel of top-left quadrant (r-1, r-1) is inside the rounded card -> alpha=0 (untouched).
+        assert_eq!(px[(r as usize - 1) * w + (r as usize - 1)], 0);
+    }
+
+    #[test]
+    fn jis_ctrl_at_is_detected_only_for_ctrl_without_shift_or_alt() {
+        use crate::term::keymap::Mods;
+        let ctrl = Mods { shift: false, ctrl: true, alt: false };
+        let ctrl_shift = Mods { shift: true, ctrl: true, alt: false };
+        let ctrl_alt = Mods { shift: false, ctrl: true, alt: true };
+        assert!(term_panel::is_jis_ctrl_at(VK_OEM_3, ctrl, Some('@')));
+        assert!(!term_panel::is_jis_ctrl_at(VK_OEM_3, ctrl, Some('`')));
+        assert!(!term_panel::is_jis_ctrl_at(VK_OEM_3, ctrl_shift, Some('@')));
+        assert!(!term_panel::is_jis_ctrl_at(VK_OEM_3, ctrl_alt, Some('@')));
     }
 }
