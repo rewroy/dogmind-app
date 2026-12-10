@@ -12353,7 +12353,13 @@ impl App {
     unsafe fn start_drafter_off(&mut self, installed: &crate::vision::Installed) {
         match drafter::turn_off(&engine::config_path(&self.folder)) {
             Ok(_) => {
-                let folder = installed.drafter.clone().unwrap_or_else(|| drafter::directory(installed, drafter::DrafterKind::Mtp));
+                let folder = installed.drafter.clone().unwrap_or_else(|| {
+                    if drafter::model_has_builtin_mtp(installed.bundle.model.as_deref()) {
+                        installed.model.clone()
+                    } else {
+                        drafter::directory(installed, drafter::DrafterKind::Mtp)
+                    }
+                });
                 let words = tf("The faster-writing data is off. Its file stays in {0}, and choosing it again needs no download.", &[&shown_path(&folder)]);
                 if self.panel == Panel::Chat { self.say(&words) } else { self.say_in_panel(&words) }
             }

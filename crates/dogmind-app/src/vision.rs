@@ -24,11 +24,16 @@ pub struct Installed {
 impl Installed {
     /// Which drafter the settings name, by its folder's name (`DrafterKind::named_by`).
     /// Returns `None` when `draft_max = 0` explicitly turns drafting off.
+    /// For models with a built-in MTP layer (such as Qwen4-35B-A3B), an older config with
+    /// neither `model_draft` nor `draft_max = 0` still runs built-in MTP, so this reports `Mtp`.
     pub fn drafter_kind(&self) -> Option<DrafterKind> {
         if self.draft_disabled {
             return None;
         }
-        self.drafter.as_deref().map(DrafterKind::named_by)
+        self.drafter
+            .as_deref()
+            .map(DrafterKind::named_by)
+            .or_else(|| crate::drafter::model_has_builtin_mtp(self.bundle.model.as_deref()).then_some(DrafterKind::Mtp))
     }
 }
 
@@ -384,5 +389,25 @@ mod tests {
         assert_eq!(read.drafter, Some(PathBuf::from(r#"C:\m\quote"dir"#)));
         assert!(read.draft_disabled);
         assert_eq!(read.drafter_kind(), None);
+    }
+
+    #[test]
+    fn legacy_qwen4_config_without_model_draft_or_draft_max_reports_builtin_mtp_and_turns_off() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let cfg = dir.path().join("engine.toml");
+        // Legacy 0.1.26 config created with --no-mtp: neither model_draft nor draft_max is written,
+        // yet Straydog runs Qwen4's built-in MTP layer unless draft_max = 0 is set.
+        std::fs::write(&cfg, "model = 'C:\\m\\Qwen4-35B-A3B\\UD-Q4_K_XL'\nmodel_name = \"Qwen4-35B-A3B\"\nprovider = \"Unsloth\"\nquant = \"UD-Q4_K_XL\"\n").unwrap();
+        let before = installed(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(before.drafter, None);
+        assert!(!before.draft_disabled);
+        assert_eq!(before.drafter_kind(), Some(DrafterKind::Mtp));
+
+        assert!(crate::drafter::turn_off(&cfg).unwrap());
+        let after_text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(after_text.contains("draft_max = 0"), "{after_text}");
+        let after = installed(&after_text).unwrap();
+        assert!(after.draft_disabled);
+        assert_eq!(after.drafter_kind(), None);
     }
 }

@@ -170,10 +170,15 @@ fn with_drafter(config: &str, directory: &Path) -> Option<String> {
     Some(lines.join("\n") + "\n")
 }
 
-/// Whether `config` names a model whose own GGUF holds a built-in MTP layer (Qwen4-35B-A3B),
+/// Whether `model` is a model whose own GGUF holds a built-in MTP layer (Qwen4-35B-A3B),
 /// so Straydog auto-enables MTP unless `draft_max = 0` is written explicitly.
+pub fn model_has_builtin_mtp(model: Option<&str>) -> bool {
+    model == Some("Qwen4-35B-A3B")
+}
+
 fn has_builtin_mtp(config: &str) -> bool {
-    crate::vision::value_of(config, "model_name").as_deref() == Some("Qwen4-35B-A3B")
+    model_has_builtin_mtp(crate::vision::value_of(config, "model_name").as_deref())
+        || crate::vision::installed(config).is_some_and(|i| model_has_builtin_mtp(i.bundle.model.as_deref()))
 }
 
 /// The settings with `model_draft` put aside by a `#` (its value stays there to read). When `write_zero` is true
