@@ -316,6 +316,7 @@ const ID_MCP_REMOVE: isize = 9625;
 const ID_MCP_CANCEL: isize = 9626;
 const ID_VISION: isize = 9903;
 const ID_VISION_DELETE: isize = 9904;
+const ID_ABOUT_REPORT: isize = 9919;
 const ID_DRAFTER_SEGMENT: isize = 9916; // ..+ 3
 const ID_VISION_OFFER: isize = 9905;
 const ID_UPDATE_OFFER: isize = 9906;
@@ -489,9 +490,10 @@ const M_PROVIDER: usize = 200; // and on
 const M_MODEL_CHOICE: usize = 9500; // and on
 
 /// What `/` offers, in this order.
-const COMMANDS: [(&str, &str); 48] = [
+const COMMANDS: [(&str, &str); 49] = [
     ("/setup", "Go through the first setup again"),
     ("/report", "Write what can be sent about a problem"),
+    ("/export", "Export this conversation as Markdown or JSON: /export [json]"),
     ("/help", "How to use this app"),
     ("/status", "Version, model, folder and connection"),
     ("/about", "Which versions these are"),
@@ -738,9 +740,10 @@ fn effort_offered(model: &str, known: Option<&str>) -> bool {
     !(is_qwen4(model) && known == Some("medium"))
 }
 
-/// Whether a model's name is one of those whose efforts are named their own way (Qwen4, DeepSeek) or Qwen3.8, which Straydog runs.
+/// Whether a model's name is one of those whose efforts are named their own way (Qwen4, DeepSeek, Inkling) or Qwen3.8, which Straydog runs.
 fn known_model(model: &str) -> bool {
-    is_qwen4(model) || is_deepseek(model) || model.to_ascii_lowercase().contains("qwen3")
+    let lower = model.to_ascii_lowercase();
+    is_qwen4(model) || is_deepseek(model) || lower.contains("qwen3") || lower.contains("inkling")
 }
 
 /// The model the efforts are named for: what a Straydog server says it runs, where that is a model known here (a connection set to the name "Straydog"
@@ -844,7 +847,11 @@ enum Note {
     Models(u64, Vec<String>),
     EngineStarted(u64, Engine),
     /// `served`: what a Straydog server says it runs (its /v1/models id), whatever name the connection asks for.
-    Connected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool>, served: Option<String> },
+    Connected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool>, served: Option<String>, info: Option<llm::ServerInfo> },
+    /// A pre-send check of a remote server found the same model and capabilities as before.
+    ServerUnchanged(u64),
+    /// A remote server changed its served model, context window, or capabilities since the last describe.
+    ServerRefreshed { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool>, served: Option<String>, info: llm::ServerInfo },
     ConnectFailed(u64, String),
     /// What a Straydog said it can run here, and which Straydog it was.
     Catalog(PathBuf, Result<Catalog, String>),
@@ -2259,6 +2266,10 @@ struct App {
     straydog: bool,
     /// What a Straydog server says it runs, by its /v1/models id: the effort menu is named for it ([`model_of_effort`]).
     served_model: Option<String>,
+    /// Last `ServerInfo` read from a remote server, used to detect live model or context switches.
+    server_info: Option<llm::ServerInfo>,
+    /// A pre-send probe of a remote server is currently in flight.
+    server_checking: bool,
     toggle_language: HWND,
     toggle_display: HWND,
     folder_chip: HWND,
@@ -2540,6 +2551,7 @@ struct App {
     diff_rows: Vec<diffview::Row>,
     diff_starts: Vec<usize>,
     diff_scroll: i32,
+    diff_wheel_rest: i32,
     diff_across: i32,
     /// Rows chosen, first and last as they were pointed at.
     diff_chosen: Option<(usize, usize)>,
@@ -2572,6 +2584,8 @@ struct App {
     /// Whether the model reads pictures: a switch in a dialog, a choice on the first screens.
     vision_chip: HWND,
     vision_delete: HWND,
+    about_report: HWND,
+    vision_switching: bool,
     vision_offer_button: HWND,
     /// For a model not yet there: whether to fetch its vision file with it.
     vision_wanted: bool,
@@ -2709,6 +2723,8 @@ struct App {
     thinking_revealed_at: std::time::Instant,
     /// The reply's keys, hidden as they come in pieces: what is shown of it (the reply itself is kept as it was written).
     stream_mask: crate::mask::StreamMask,
+    /// Streaming secret mask for reasoning/thinking text shown on screen.
+    reasoning_mask: crate::mask::StreamMask,
     /// When text last went in from it.
     revealed_at: std::time::Instant,
     /// `reveal` is going in now, at the end of a transcript whose paragraphs before it stay as they are.
@@ -4783,6 +4799,10 @@ impl App {
     /// The answer has been said: what is still held back goes out, and it can be copied. Ends also with a call beginning to be written, whose row comes under it.
     unsafe fn end_of_answer(&mut self) {
         self.thinking.clear();
+        let held_thinking = self.reasoning_mask.finish();
+        if self.settings.show_thinking && !held_thinking.is_empty() {
+            self.thinking_reveal.push_str(&held_thinking);
+        }
         // (a word held back, in case it was a key, goes out with the rest)
         let held = self.stream_mask.finish();
         self.reveal.push_str(&held);
@@ -6470,6 +6490,7 @@ impl App {
         match name {
             "help" => self.set_panel(Panel::Help),
             "report" => self.write_report(),
+            "export" => self.export_conversation(argument.trim()),
             "about" => self.set_panel(Panel::About),
             "status" => {
                 let straydog = engine::find(&self.settings);
@@ -6574,8 +6595,11 @@ impl App {
             "copy" => {
                 if self.last_answer.is_empty() {
                     self.say(t("There is no answer to copy yet."));
-                } else if self.copy_to_clipboard(&self.last_answer.clone()) {
-                    self.say(t("Copied the last answer."));
+                } else {
+                    let answer = self.last_answer.clone();
+                    if self.copy_to_clipboard(&answer) {
+                        self.say(t("Copied the last answer."));
+                    }
                 }
             }
             "diff" => {
@@ -7405,6 +7429,7 @@ impl App {
         show(self.speed_chip, self.panel == Panel::Models && !refused);
         show(self.vision_chip, self.panel == Panel::Models && !refused && self.vision_row().is_some());
         show(self.vision_delete, false);
+        show(self.about_report, false);
         show(self.licence_link, self.panel == Panel::Models && !refused && !get_text(self.licence_link).is_empty());
         show(self.toggle_display, matches!(self.panel, Panel::Setup | Panel::Welcome));
         let field_count: usize = match self.panel {
@@ -7629,6 +7654,7 @@ impl App {
         all.extend(self.skill_toggles.iter().copied());
         all.extend(self.memory_remove.iter().copied());
         all.push(self.vision_delete);
+        all.push(self.about_report);
         all.extend(self.read_folder_remove.iter().copied());
         all.extend([self.read_folder_add, self.read_folder_stop]);
         all.extend([self.toggle_thinking, self.toggle_safe, self.toggle_web, self.toggle_code_mode, self.toggle_compact, self.toggle_updates, self.toggle_straydog_updates, self.toggle_remember, self.toggle_keep, self.toggle_language, self.mode_select, self.key_replace, self.key_remove, self.advanced_button, self.variable_toggle, self.mcp_import, self.setup_again, self.remove_all]);
@@ -8408,6 +8434,7 @@ impl App {
                 let tall = text_height(self.fonts.small, what_it_does, form.width);
                 form.shapes.push(Shape::Text { area: rect(0, form.y, form.width, tall + s(ds::space::HAIR)), text: what_it_does.to_string(), font: FontKind::Small, color: theme::muted(), flags: DT_CENTER | DT_WORDBREAK });
                 form.y += tall + s(ds::space::HAIR) + s(ds::space::S);
+                form.link_centered(self.about_report);
                 form.link_centered(self.buttons[0]);
                 if !log.is_empty() {
                     let tall = text_height(self.fonts.small, &log, form.width);
@@ -9812,6 +9839,7 @@ impl App {
             Panel::About => {
                 self.panel_title = t("About").into();
                 self.read_engine_version();
+                set_text(self.about_report, t("Write a problem report"));
                 set_text(self.buttons[0], t("Licenses"));
                 self.set_button_kinds(&[ButtonKind::Link, ButtonKind::Secondary, ButtonKind::Link, ButtonKind::Link]);
                 self.update_toggles();
@@ -10389,9 +10417,15 @@ impl App {
         InvalidateRect(self.diff_view, std::ptr::null(), 0);
     }
 
-    /// Up and down, or with Shift across what is too long for the window.
+    /// Up and down, or with Shift across what is too long for the window (accumulates precision touchpad deltas).
     unsafe fn diff_wheel(&mut self, wparam: WPARAM) {
-        let notches = i32::from(((wparam >> 16) & 0xFFFF) as u16 as i16) / 120;
+        let delta = i32::from(((wparam >> 16) & 0xFFFF) as u16 as i16);
+        let total = self.diff_wheel_rest + delta;
+        let notches = total / 120;
+        self.diff_wheel_rest = total % 120;
+        if notches == 0 {
+            return;
+        }
         if wparam & 0x0004 != 0 { // MK_SHIFT in the wheel message
             self.diff_sideways(-notches);
         } else {
@@ -10666,7 +10700,7 @@ impl App {
             self.vram_steps = next.clamp(0, self.vram_max_steps);
         } else {
             self.context_follows_model = false;
-            self.context_steps = next.clamp(1, self.context_max_steps);
+            self.context_steps = next.clamp(0, self.context_max_steps);
         }
         InvalidateRect(window, std::ptr::null(), 0);
     }
@@ -11695,11 +11729,13 @@ impl App {
         }
         // (the switch turned off stops the app's look; the person's has a stop of its own, which nothing but the app's end sets)
         let cancel = if asked { Arc::new(AtomicBool::new(false)) } else { self.engine_update_cancel.clone() };
+        // Evaluate metered connection on this COM-initialized UI thread before spawning the worker.
+        let metered = !asked && crate::machine::connection_is_metered();
         let (poster, settings, data, inflight) = (self.poster.clone(), self.settings.clone(), self.folder.clone(), self.engine_update_inflight.clone());
         std::thread::spawn(move || {
             let progress = poster.clone();
             let mut said = None;
-            let look = engine_updates::look_and_stage(&settings, &data, &cancel, asked, &mut |version, done, total| {
+            let look = engine_updates::look_and_stage_with_metered(&settings, &data, &cancel, asked, metered, &mut |version, done, total| {
                 // (a note for each percent: the bytes come in pieces of a few kilobytes)
                 let percent = done * 100 / total.max(1);
                 if said != Some(percent) {
@@ -11778,6 +11814,60 @@ impl App {
             let made = std::fs::metadata(&straydog).and_then(|file| file.modified()).ok().and_then(|made| made.duration_since(std::time::UNIX_EPOCH).ok()).map(|since| since.as_secs());
             poster.send(Note::EngineVersion(engine::version(&straydog), made));
         });
+    }
+
+    /// Exports the current conversation to a Markdown (default) or JSON file with API keys masked.
+    unsafe fn export_conversation(&mut self, format_arg: &str) {
+        let Some(path) = self.current_session.clone() else {
+            self.say(t("There is no saved conversation to export yet."));
+            return;
+        };
+        let opened = match session::Session::open_checked(&path) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.say(&error);
+                return;
+            }
+        };
+        let as_json = format_arg.eq_ignore_ascii_case("json");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let ext = if as_json { "json" } else { "md" };
+        let dest = self.folder.join(format!("export-{stamp}.{ext}"));
+        let content = if as_json {
+            let items: Vec<serde_json::Value> = opened.messages.iter().filter(|m| m.role != "system").map(|m| {
+                serde_json::json!({
+                    "role": m.role,
+                    "content": m.content.as_deref().map(|s| crate::mask::hide_keys(s).into_owned()),
+                })
+            }).collect();
+            serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
+        } else {
+            let mut md = format!("# Conversation Export ({stamp})\n\n");
+            for msg in &opened.messages {
+                if msg.role == "system" {
+                    continue;
+                }
+                let heading = match msg.role.as_str() {
+                    "user" => "## User",
+                    "assistant" => "## Assistant",
+                    "tool" => "## Tool",
+                    other => other,
+                };
+                if let Some(text) = msg.content.as_deref().filter(|t| !t.trim().is_empty()) {
+                    md.push_str(heading);
+                    md.push_str("\n\n");
+                    md.push_str(&crate::mask::hide_keys(text));
+                    md.push_str("\n\n");
+                }
+            }
+            md
+        };
+        match std::fs::write(&dest, content) {
+            Ok(()) => self.say(&tf("Conversation exported to {0}.", &[&dest.display()])),
+            Err(error) => self.say(&format!("{}: {error}", dest.display())),
+        }
     }
 
     unsafe fn write_report(&mut self) {
@@ -11985,11 +12075,16 @@ impl App {
 
     /// The engine lets go of the file, it is moved, and the engine starts again if it is the one in use.
     unsafe fn vision_switch(&mut self, on: bool) {
+        if self.vision_switching {
+            return;
+        }
         if self.engine_is_busy() {
             let words = t("That can be done once the work under way has ended.");
             if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
             return;
         }
+        self.vision_switching = true;
+        self.connected = false;
         self.engine = None;
         let (poster, config) = (self.poster.clone(), engine::config_path(&self.folder));
         std::thread::spawn(move || {
@@ -12159,7 +12254,7 @@ impl App {
             return;
         };
         // (an MTP layer in the model's own file: nothing to fetch, the settings name the model's folder and the engine starts again with it)
-        if in_model {
+        if in_model && kind == drafter::DrafterKind::Mtp {
             match drafter::turn_on(&engine::config_path(&self.folder), &installed.model, kind) {
                 Ok(_) => {
                     self.update_drafter_segments();
@@ -12171,7 +12266,7 @@ impl App {
             return;
         }
         let config = std::fs::read_to_string(engine::config_path(&self.folder)).unwrap_or_default();
-        self.start_drafter_setup(drafter::folder_for(&config, &installed, kind), kind);
+        self.start_drafter_setup(drafter::folder_for(&config, &installed, kind), kind, installed.bundle.model.clone());
     }
 
     /// Whether a setup under way keeps an engine from running (see `setup_holds_off_the_engine`).
@@ -12181,13 +12276,13 @@ impl App {
 
     /// The drafter alone for the model that is there, with the progress, the cancel and the going on from where it stopped of the model's own download: its shards are not read again. The
     /// engine keeps running meanwhile. The settings take the drafter in when it is built (`Note::SetupDone`), and the engine starts again with it, when no work is under way.
-    unsafe fn start_drafter_setup(&mut self, folder: PathBuf, kind: drafter::DrafterKind) {
+    unsafe fn start_drafter_setup(&mut self, folder: PathBuf, kind: drafter::DrafterKind, model_name: Option<String>) {
         let Some(straydog) = engine::find(&self.settings) else {
             let words = engine::not_found_words();
             if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
             return;
         };
-        let args = drafter::fetch_arguments(kind, &folder);
+        let args = drafter::fetch_arguments_for(kind, &folder, model_name.as_deref());
         self.drafter_fetch = Some((folder, kind));
         self.run_setup(straydog, args, t("Getting the faster-writing data...").to_string());
         self.update_drafter_segments();
@@ -12238,7 +12333,7 @@ impl App {
         }
         self.update_drafter_segments();
         self.layout();
-        if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
+        if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) && !self.engine_waits && !self.connect_failed {
             self.engine = None;
             self.connect();
         }
@@ -12327,9 +12422,9 @@ impl App {
         self.show_attachments();
     }
 
-    /// Something waits to be sent to what is not connected yet.
+    /// Something waits to be sent to what is not connected yet, or waits on a remote server probe.
     fn waiting_to_connect(&self) -> bool {
-        !self.running && !self.connected && !self.queued.is_empty()
+        !self.running && (!self.connected || self.server_checking) && !self.queued.is_empty()
     }
 
     /// The square: the turn stops, or the wait for a connection does and what was written goes back in the composer.
@@ -12343,6 +12438,7 @@ impl App {
             KillTimer(self.window, TIMER_RECONNECT);
             self.generation.fetch_add(1, Ordering::SeqCst);
             self.connect_retrying = false;
+            self.server_checking = false;
             if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
                 // Dropped, it stops, and what it was loading leaves the memory.
                 self.engine = None;
@@ -13847,6 +13943,8 @@ impl App {
         self.connecting_engine = None;
         self.model.clear();
         self.served_model = None;
+        self.server_info = None;
+        self.server_checking = false;
         self.provider_models.clear();
         self.rate = None;
         self.window_tokens = 0;
@@ -13870,8 +13968,15 @@ impl App {
             Kind::Anthropic => {
                 std::thread::spawn(move || {
                     let result = anthropic_client(&provider);
+                    if let Ok((client, _, _)) = &result {
+                        if let Ok(models) = client.models() {
+                            if models.len() > 1 {
+                                poster.send(Note::Models(generation, models));
+                            }
+                        }
+                    }
                     poster.send(match result {
-                        Ok((client, model, window)) => Note::Connected { generation, model, window, straydog: false, vision: None, provider: Arc::new(client), served: None },
+                        Ok((client, model, window)) => Note::Connected { generation, model, window, straydog: false, vision: None, provider: Arc::new(client), served: None, info: None },
                         Err(error) => Note::ConnectFailed(generation, error),
                     });
                 });
@@ -13918,7 +14023,11 @@ impl App {
                 self.connecting_engine = Some(straydog.clone());
                 self.engine = None;
                 self.settle_keep_conversation();
-                let (settings, folder) = (self.settings.clone(), self.folder.clone());
+                let mut settings = self.settings.clone();
+                if !self.keep_conversation_allowed() {
+                    settings.no_prefix_cache = true;
+                }
+                let folder = self.folder.clone();
                 std::thread::spawn(move || {
                     let mut say = |text: String| poster.send(Note::Status(generation, text));
                     let mut client = match engine::start_alone(&straydog, &settings, &folder, &current, &mut say) {
@@ -13937,12 +14046,20 @@ impl App {
                     if let Ok(info) = &result {
                         client.suppresses_letters = info.suppresses_letters;
                         client.tool_writing = info.tool_writing;
+                        client.reasoning_off = info.reasoning_off;
                         client.image_digests = info.image_digests;
                         client.app_role = info.app_role();
                         client.vision = info.vision;
                     }
                     poster.send(match result {
-                        Ok(info) => Note::Connected { generation, served: info.straydog.then(|| info.model.clone()), model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
+                        Ok(info) => {
+                            let model = if provider.model.is_empty() { info.model.clone() } else { provider.model };
+                            let served = info.straydog.then(|| info.model.clone());
+                            let window = info.context;
+                            let straydog = info.straydog;
+                            let vision = info.vision;
+                            Note::Connected { generation, served, model, window, straydog, vision, provider: Arc::new(client), info: Some(info) }
+                        }
                         Err(error) => Note::ConnectFailed(generation, engine::in_plain_words(&error)),
                     });
                 });
@@ -13954,12 +14071,24 @@ impl App {
                         // A server that has no /health still answers its models.
                         if let Ok(Health::Loading(_)) = client.health() {
                             let mut say = |text: String| poster.send(Note::Status(generation, text));
-                            engine::wait_ready(&client, &current, &mut say)?;
+                            engine::wait_ready_reached(&client, &current, &mut say)?;
                         }
                         described(client)
                     })();
+                    if let Ok((_, info)) = &result {
+                        if info.models.len() > 1 {
+                            poster.send(Note::Models(generation, info.models.clone()));
+                        }
+                    }
                     poster.send(match result {
-                        Ok((client, info)) => Note::Connected { generation, served: info.straydog.then(|| info.model.clone()), model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
+                        Ok((client, info)) => {
+                            let model = if provider.model.is_empty() { info.model.clone() } else { provider.model };
+                            let served = info.straydog.then(|| info.model.clone());
+                            let window = info.context;
+                            let straydog = info.straydog;
+                            let vision = info.vision;
+                            Note::Connected { generation, served, model, window, straydog, vision, provider: Arc::new(client), info: Some(info) }
+                        }
                         Err(error) => Note::ConnectFailed(generation, error),
                     });
                 });
@@ -13979,7 +14108,7 @@ impl App {
                         Ok(provider.model)
                     };
                     poster.send(match model {
-                        Ok(model) => Note::Connected { generation, model, window: codex::context_fallback(), straydog: false, vision: None, provider: Arc::new(client), served: None },
+                        Ok(model) => Note::Connected { generation, model, window: codex::context_fallback(), straydog: false, vision: None, provider: Arc::new(client), served: None, info: None },
                         Err(error) => Note::ConnectFailed(generation, error),
                     });
                 });
@@ -14044,10 +14173,10 @@ impl App {
             self.layout();
             return;
         }
-        if self.running || !self.connected {
+        if self.running || !self.connected || self.server_checking {
             let running = self.running;
             self.queued.push(out);
-            if !running {
+            if !running && !self.server_checking {
                 if self.engine_waits || self.connect_failed {
                     self.connect();
                 }
@@ -14060,7 +14189,68 @@ impl App {
             self.layout();
             return;
         }
+        if self.should_probe_server() {
+            self.queued.push(out);
+            self.start_server_probe(true);
+            self.layout();
+            return;
+        }
         self.dispatch(out);
+    }
+
+    fn should_probe_server(&self) -> bool {
+        self.settings.active_provider().is_some_and(|provider| should_probe_server(provider.kind, self.straydog, &provider.base_url))
+    }
+
+    /// Queries a remote server's `/props` and `/v1/models` on a worker thread so a model switch or `n_ctx` change
+    /// updates the client capabilities, served model, and context window without requiring a manual reconnect.
+    unsafe fn start_server_probe(&mut self, for_send: bool) {
+        let Some(provider) = self.settings.active_provider().cloned() else { return };
+        if provider.kind != Kind::Server {
+            return;
+        }
+        if for_send {
+            self.server_checking = true;
+            self.update_buttons();
+        }
+        let generation = self.generation.load(Ordering::SeqCst);
+        let generations = self.generation.clone();
+        let current = move || generations.load(Ordering::SeqCst) == generation;
+        let poster = self.poster.clone();
+        let previous = self.server_info.clone();
+        std::thread::spawn(move || {
+            let probe = (|| -> Result<(Client, llm::ServerInfo), String> {
+                let client = Client::new(&provider.base_url, provider.key()?)?;
+                if let Ok(Health::Loading(_)) = client.health() {
+                    let mut say = |text: String| poster.send(Note::Status(generation, text));
+                    engine::wait_ready_reached(&client, &current, &mut say)?;
+                }
+                described_within(client, std::time::Duration::from_secs(3))
+            })();
+            match probe {
+                Ok((client, info)) if server_info_changed(previous.as_ref(), &info) => {
+                    let model = if provider.model.is_empty() { info.model.clone() } else { provider.model };
+                    let served = info.straydog.then(|| info.model.clone());
+                    let window = info.context;
+                    let straydog = info.straydog;
+                    let vision = info.vision;
+                    poster.send(Note::ServerRefreshed { generation, provider: Arc::new(client), model, window, straydog, vision, served, info });
+                }
+                _ => {
+                    if for_send {
+                        poster.send(Note::ServerUnchanged(generation));
+                    }
+                }
+            }
+        });
+    }
+
+    unsafe fn dispatch_queued_now(&mut self) {
+        if !self.running && self.connected && !self.server_checking && !self.queued.is_empty() {
+            let next = self.queued.remove(0);
+            self.dispatch(next);
+            self.layout();
+        }
     }
 
     unsafe fn dispatch(&mut self, out: Outgoing) {
@@ -14663,6 +14853,7 @@ impl App {
                 InvalidateRect(self.side, std::ptr::null(), 0);
                 self.thinking.clear();
                 self.answer.clear();
+                self.reasoning_mask = crate::mask::StreamMask::default();
                 self.thinking_written = false;
                 self.set_activity(t("Thinking…").into());
             }
@@ -14670,16 +14861,23 @@ impl App {
                 // (with the frames, as the answer goes in: a piece at a time, each an insertion and a drawing of the transcript of its own, it took the
                 // app's thread a share of a CPU whose cores are what a partially resident model's decode is held by)
                 if self.settings.show_thinking {
-                    self.thinking_reveal.push_str(&text);
-                    self.line_start = text.ends_with('\n');
-                    self.thinking_written = true;
-                    self.want_frames();
+                    let shown = self.reasoning_mask.push(&text);
+                    if !shown.is_empty() {
+                        self.thinking_reveal.push_str(&shown);
+                        self.line_start = shown.ends_with('\n');
+                        self.thinking_written = true;
+                        self.want_frames();
+                    }
                 }
                 self.thinking.push_str(&text);
                 self.set_activity(t("Thinking…").into());
             }
             Event::Content(text) => {
                 // (the thinking that waits came before it)
+                let held_thinking = self.reasoning_mask.finish();
+                if self.settings.show_thinking && !held_thinking.is_empty() {
+                    self.thinking_reveal.push_str(&held_thinking);
+                }
                 self.flush_thinking();
                 if self.answer.is_empty() {
                     // (the words coming say so: the ring alone says it is not done)
@@ -14851,7 +15049,8 @@ impl App {
                 self.pending = Some(approval);
                 InvalidateRect(self.side, std::ptr::null(), 0);
                 self.layout();
-                let in_a_field = [self.composer, self.find_field, self.side_search].contains(&GetFocus());
+                let in_a_field = [self.composer, self.feedback, self.find_field, self.side_search, self.card_field, self.timeline.search, self.term.rename_field, self.picker_search, self.mcp_vars].contains(&GetFocus())
+                    || self.fields.contains(&GetFocus());
                 if approval_takes_focus(in_a_field, GetWindowTextLengthW(self.composer) == 0, self.composer_typed_at.map(|at| at.elapsed())) {
                     if !self.modal_open {
                         SetFocus(self.window);
@@ -15107,15 +15306,22 @@ impl App {
                 if !self.in_front() {
                     self.flash_for_attention(woken);
                 }
+                if self.queued.is_empty() && self.connected && !self.server_checking && self.should_probe_server() {
+                    self.start_server_probe(false);
+                }
                 self.flush_queue();
             }
         }
     }
 
     unsafe fn flush_queue(&mut self) {
-        if !self.running && self.connected && !self.queued.is_empty() {
-            let next = self.queued.remove(0);
-            self.dispatch(next);
+        if !self.running && self.connected && !self.server_checking && !self.queued.is_empty() {
+            if self.should_probe_server() {
+                self.start_server_probe(true);
+            } else {
+                let next = self.queued.remove(0);
+                self.dispatch(next);
+            }
         } else if !self.running && (self.engine_waits || self.connect_failed) && !self.queued.is_empty() {
             // Written while the engine was going down, and said to be sent when this work ended: writing is what starts it.
             self.connect();
@@ -15146,12 +15352,14 @@ impl App {
                 self.connection = text;
                 self.update_status();
             }
-            Note::Connected { generation, provider, model, window, straydog, vision, served } if generation == current => {
+            Note::Connected { generation, provider, model, window, straydog, vision, served, info } if generation == current => {
                 if straydog && self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
                     if let Some(started) = self.connecting_engine.as_deref() { engine_updates::mark_ready(&self.folder, started); }
                 }
                 self.note_connection("ok");
                 self.connected = true;
+                self.server_checking = false;
+                self.server_info = info;
                 self.connect_retrying = false;
                 self.last_connect_error.clear();
                 self.vision = vision;
@@ -15178,7 +15386,37 @@ impl App {
                 if warms_on_connect(straydog, self.queued.is_empty()) {
                     let _ = self.agent.commands.send(Command::WarmPrefix);
                 }
-                self.flush_queue();
+                self.dispatch_queued_now();
+            }
+            Note::ServerUnchanged(generation) if generation == current => {
+                self.server_checking = false;
+                self.update_buttons();
+                self.dispatch_queued_now();
+            }
+            Note::ServerRefreshed { generation, provider, model, window, straydog, vision, served, info } if generation == current => {
+                self.server_checking = false;
+                if info.models.len() > 1 {
+                    self.provider_models = info.models.clone();
+                }
+                self.server_info = Some(info);
+                self.vision = vision;
+                self.connection = if straydog { "ready · Straydog".into() } else { "ready".into() };
+                self.model = model.clone();
+                self.served_model = served.clone();
+                self.window_tokens = window;
+                self.straydog = straydog;
+                for parked in &self.parked {
+                    let _ = parked.agent.commands.send(Command::Provider(provider.clone(), model.clone(), window));
+                    let _ = parked.agent.commands.send(Command::ServedModel(served.clone()));
+                }
+                self.provider = Some((provider.clone(), model.clone(), window));
+                let _ = self.agent.commands.send(Command::Provider(provider, model, window));
+                let _ = self.agent.commands.send(Command::ServedModel(served));
+                self.update_status();
+                self.send_effort();
+                self.layout();
+                self.update_buttons();
+                self.dispatch_queued_now();
             }
             Note::Models(generation, models) if generation == current => self.provider_models = models,
             Note::ConnectFailed(generation, error) if generation == current => {
@@ -15244,7 +15482,7 @@ impl App {
                 self.engine = Some(started);
             }
             // Dropped, it stops: the person moved on while it started.
-            Note::EngineStarted(..) | Note::Status(..) | Note::Models(..) | Note::Connected { .. } | Note::ConnectFailed(..) => {}
+            Note::EngineStarted(..) | Note::Status(..) | Note::Models(..) | Note::Connected { .. } | Note::ServerUnchanged(..) | Note::ServerRefreshed { .. } | Note::ConnectFailed(..) => {}
             Note::Attached { path, result } => self.file_attached(path, result),
             Note::Thumb { path, room, decoded } => self.thumb_came(path, room, decoded),
             Note::Sessions(mut sessions) => {
@@ -15589,6 +15827,7 @@ impl App {
             },
             Note::KeyNotKept(words) => self.say(&words),
             Note::VisionSwitched(result) => {
+                self.vision_switching = false;
                 match result {
                     Err(error) => {
                         if self.panel == Panel::Chat { self.say(&error) } else { self.problem_in_panel(&error) }
@@ -15606,7 +15845,7 @@ impl App {
                     self.update_vision_chip();
                     self.layout();
                 }
-                if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
+                if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) && !self.engine_waits && !self.connect_failed {
                     self.connect();
                 }
             }
@@ -15816,9 +16055,10 @@ impl App {
             if let (Ok(()), true) = (&result, dflash_after) {
                 if let Some(folder) = drafter::dflash2_after_setup(&config) {
                     let kind = drafter::DrafterKind::Dflash2;
+                    let model_name = std::fs::read_to_string(&config).ok().and_then(|c| crate::vision::installed(&c)).and_then(|i| i.bundle.model);
                     let _ = lines.send(SetupLine::Text(t("Getting the faster-writing data...").to_string()));
                     poster.wake();
-                    let fetched = attempt(&drafter::fetch_arguments(kind, &folder)).and_then(|()| drafter::turn_on(&config, &folder, kind).map(|_| ()));
+                    let fetched = attempt(&drafter::fetch_arguments_for(kind, &folder, model_name.as_deref())).and_then(|()| drafter::turn_on(&config, &folder, kind).map(|_| ()));
                     missed = match fetched {
                         Ok(()) => None,
                         Err(_) if cancel.load(Ordering::Relaxed) => Some(t("The model is set up, without the faster-writing data: choosing it in Settings > Models on this PC gets it.").to_string()),
@@ -16317,7 +16557,8 @@ impl App {
                 }
             }
             M_COPY if !self.last_answer.is_empty() => {
-                self.copy_to_clipboard(&self.last_answer.clone());
+                let answer = self.last_answer.clone();
+                self.copy_to_clipboard(&answer);
             }
             M_MODELS => self.set_panel(Panel::Models),
             M_PROVIDERS => self.set_panel(Panel::Providers),
@@ -17228,9 +17469,9 @@ fn opening_row(catalog: &[CatalogEntry], set_up: Option<&engine::Bundle>) -> usi
     set_up.and_then(|bundle| catalog.iter().position(|entry| entry.is(bundle))).unwrap_or(0)
 }
 
-fn default_context_steps(entry: Option<&CatalogEntry>, max_steps: i32) -> i32 {
-    let deepseek = entry.and_then(|entry| entry.bundle.as_ref()).and_then(|bundle| bundle.model.as_deref()).is_some_and(|model| model.starts_with("DeepSeek"));
-    if deepseek { max_steps.min(256) } else { max_steps }
+fn default_context_steps(_entry: Option<&CatalogEntry>, max_steps: i32) -> i32 {
+    // Cap default context to 256K (262,144 tokens) for models with 1M+ ceilings (DeepSeek, Inkling-2-Mini) so default selection stays practical; users can raise it or drag to 0 (Auto).
+    max_steps.min(256)
 }
 
 fn model_slider_step_at(x: i32, width: i32, max: i32, inset: i32) -> i32 {
@@ -17576,6 +17817,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         WM_DPICHANGED => {
             app.dpi = (wparam & 0xffff) as u32;
+            let old_fonts = app.fonts;
             app.fonts = Fonts::new(app.dpi);
             if let Some(page) = &mut app.trajectory {
                 page.across = 0;
@@ -17585,6 +17827,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             for edit in app.fields.into_iter().chain([app.feedback, app.composer_cue, app.find_field, app.card_field, app.side_search, app.term.rename_field, app.timeline.search, app.picker_search, app.mcp_vars]) {
                 SendMessageW(edit, WM_SETFONT, app.fonts.field as WPARAM, 1);
             }
+            old_fonts.destroy();
             // (the command's own size follows the screen's: it is set again when it is next shown, and this one keeps what it has)
             let rect = &*(lparam as *const RECT);
             SetWindowPos(window, std::ptr::null_mut(), rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -18099,6 +18342,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                         }
                     }
                 }
+                ID_ABOUT_REPORT => app.write_report(),
                 ID_UPDATE_OFFER => app.update_offer_pressed(),
                 ID_NOTICE_LATER => app.notice_sent_away(),
                 ID_RELEASE_OFFER => {
@@ -18673,9 +18917,7 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
             app.set_panel(Panel::Chat);
         }
         SetFocus(app.composer);
-        if GetWindowTextLengthW(app.composer) == 0 {
-            set_text(app.composer, "/");
-        }
+        set_text(app.composer, "/");
         let end = GetWindowTextLengthW(app.composer) as usize;
         SendMessageW(app.composer, EM_SETSEL, end, end as LPARAM);
         return true;
@@ -18797,7 +19039,11 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
             return true;
         }
     }
-    if app.pending.is_some() && ![app.feedback, app.composer, app.find_field, app.side_search].contains(&GetFocus()) {
+    let alt = GetKeyState(VK_MENU as i32) < 0;
+    let focus = GetFocus();
+    let in_text_input = [app.feedback, app.composer, app.find_field, app.side_search, app.card_field, app.timeline.search, app.term.rename_field, app.picker_search, app.mcp_vars].contains(&focus)
+        || app.fields.contains(&focus);
+    if approval_key_allowed(app.pending.is_some(), app.panel == Panel::Chat, app.modal_open, control, alt, in_text_input) {
         match key {
             0x59 => app.answer_approval(Decision::Approve), // Y
             0x41 => {
@@ -19491,6 +19737,8 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             composer_procedure: 0,
             straydog: false,
             served_model: None,
+            server_info: None,
+            server_checking: false,
             modal,
             pane,
             modal_close: make_button(modal, ID_MODAL_CLOSE, "x", ButtonKind::Icon, theme::background()),
@@ -19689,6 +19937,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             diff_rows: Vec::new(),
             diff_starts: Vec::new(),
             diff_scroll: 0,
+            diff_wheel_rest: 0,
             diff_across: 0,
             diff_chosen: None,
             diff_thumb_grab: None,
@@ -19713,6 +19962,8 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             speed_chip: make_button(window, ID_SPEED_FIRST, "", ButtonKind::Chip, theme::background()),
             vision_chip: make_button(window, ID_VISION, "", ButtonKind::Chip, theme::background()),
             vision_delete: make_button(pane, ID_VISION_DELETE, "", ButtonKind::Secondary, theme::background()),
+            about_report: make_button(pane, ID_ABOUT_REPORT, "", ButtonKind::Link, theme::background()),
+            vision_switching: false,
             vision_offer_button: make_button(window, ID_VISION_OFFER, "", ButtonKind::Secondary, theme::surface()),
             vision_wanted: true,
             vision_fetch: false,
@@ -19797,6 +20048,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             thinking_reveal: String::new(),
             thinking_revealed_at: std::time::Instant::now(),
             stream_mask: crate::mask::StreamMask::default(),
+            reasoning_mask: crate::mask::StreamMask::default(),
             revealed_at: std::time::Instant::now(),
             revealing: false,
             unkept: false,
@@ -20134,20 +20386,67 @@ fn anthropic_client(provider: &ProviderConfig) -> Result<(Anthropic, String, u64
     let url = if provider.base_url.is_empty() { anthropic::DEFAULT_URL } else { &provider.base_url };
     let client = Anthropic::new(url, key)?;
     let model = if provider.model.is_empty() { anthropic::DEFAULT_MODEL.to_string() } else { provider.model.clone() };
-    let window = client.context_of(&model)?;
-    Ok((client, model, window))
+    let (window, max_out) = client.model_limits(&model)?;
+    Ok((client.with_max_tokens(max_out), model, window))
+}
+
+/// Bare Y/A/N/S approval shortcuts fire only while an approval card is shown in the chat panel without modifier keys
+/// and while focus is not in a text input (focus on the read-only transcript continues to allow bare shortcuts, while Ctrl+A does not).
+fn approval_key_allowed(has_pending: bool, in_chat: bool, modal_open: bool, control: bool, alt: bool, in_text_input: bool) -> bool {
+    has_pending && in_chat && !modal_open && !control && !alt && !in_text_input
+}
+
+/// Whether a server's URL points at localhost, a LAN/private subnet, Tailscale CGNAT, or a single-label host.
+fn is_local_or_private_url(base_url: &str) -> bool {
+    let rest = base_url.split_once("://").map_or(base_url, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if host_port.starts_with('[') {
+        host_port.trim_start_matches('[').split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower.is_empty() || lower == "localhost" || lower == "::1" || !lower.contains('.') || lower.ends_with(".local") || lower.ends_with(".lan") || lower.ends_with(".home") {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::Ipv4Addr>() {
+        let [a, b, _, _] = ip.octets();
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local() || (a == 100 && (64..=127).contains(&b));
+    }
+    false
+}
+
+/// Remote Straydog and local/LAN servers are probed before sending so a model switch updates context window and capabilities immediately.
+fn should_probe_server(kind: Kind, straydog: bool, base_url: &str) -> bool {
+    kind == Kind::Server && (straydog || is_local_or_private_url(base_url))
+}
+
+fn server_info_changed(previous: Option<&llm::ServerInfo>, current: &llm::ServerInfo) -> bool {
+    previous != Some(current)
 }
 
 /// A server's client, with what the server says of itself set on it, and that.
-fn described(mut client: Client) -> Result<(Client, llm::ServerInfo), String> {
+fn described(client: Client) -> Result<(Client, llm::ServerInfo), String> {
     let info = client.describe()?;
+    Ok((apply_server_info(client, &info), info))
+}
+
+/// Like [`described`], bounded by `within` for fast pre-send model/context change checks.
+fn described_within(client: Client, within: std::time::Duration) -> Result<(Client, llm::ServerInfo), String> {
+    let info = client.describe_within(within)?;
+    Ok((apply_server_info(client, &info), info))
+}
+
+fn apply_server_info(mut client: Client, info: &llm::ServerInfo) -> Client {
     client.replay_reasoning = info.straydog;
     client.suppresses_letters = info.suppresses_letters;
     client.tool_writing = info.tool_writing;
+    client.reasoning_off = info.reasoning_off;
     client.image_digests = info.image_digests;
     client.app_role = info.app_role();
     client.vision = info.vision;
-    Ok((client, info))
+    client
 }
 
 #[cfg(test)]
@@ -21652,6 +21951,98 @@ mod tests {
         let Event::ToolStarted { summary: same, .. } = hidden_shown(Event::ToolStarted { id: "b".into(), tool: "read_file".into(), summary: "日本語.md 👍🏽".into() }) else { panic!("it is the same event") };
         assert_eq!(same, "日本語.md 👍🏽");
         assert_eq!(markdown::show_hidden(&format!("{bad}ls")).as_ref(), "<U+202E>ls", "an approval card's command reads in order");
+    }
+
+    #[test]
+    fn approval_shortcuts_block_modifiers_and_text_inputs_but_keep_bare_keys_on_transcript() {
+        // Transcript focused: bare Y/A/N/S works, Ctrl+A / Alt+A does not.
+        assert!(approval_key_allowed(true, true, false, false, false, false));
+        assert!(!approval_key_allowed(true, true, false, true, false, false));
+        assert!(!approval_key_allowed(true, true, false, false, true, false));
+        // Any text input (composer, find_field, term.rename_field, etc.): blocked.
+        assert!(!approval_key_allowed(true, true, false, false, false, true));
+        // Modal or non-Chat panel or no pending card: blocked.
+        assert!(!approval_key_allowed(true, true, true, false, false, false));
+        assert!(!approval_key_allowed(true, false, false, false, false, false));
+        assert!(!approval_key_allowed(false, true, false, false, false, false));
+    }
+
+    #[test]
+    fn default_context_caps_all_1m_models_including_inkling_to_256k() {
+        let json = r#"{"bundles":[
+            {"model":"Inkling-2-Mini","provider":"P","quant":"UD-Q4_K_XL","runs":true,"context":65536,"context_max":1048576},
+            {"model":"DeepSeek-V4.1-Flash","provider":"P","quant":"IQ2_XS","runs":true,"context":65536,"context_max":1048576},
+            {"model":"Qwen4-35B-A3B","provider":"P","quant":"UD-Q4_K_XL","runs":true,"context":65536,"context_max":262144}
+        ]}"#;
+        let catalog = engine::parse_list(json, true).unwrap();
+        let inkling = catalog.entries.iter().find(|e| e.name.starts_with("Inkling")).unwrap();
+        assert_eq!(default_context_steps(Some(inkling), 1024), 256);
+        assert_eq!(default_context_steps(None, 1024), 256);
+        assert_eq!(default_context_steps(None, 128), 128);
+    }
+
+    #[test]
+    fn remote_server_model_switch_refreshes_context_and_client_capabilities() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert!(should_probe_server(Kind::Server, true, "https://llm.example.com/v1"));
+        assert!(should_probe_server(Kind::Server, false, "http://10.0.0.5:8080/v1"));
+        assert!(should_probe_server(Kind::Server, false, "http://127.0.0.1:8080/v1"));
+        assert!(should_probe_server(Kind::Server, false, "http://100.64.1.2:8080/v1"));
+        assert!(!should_probe_server(Kind::Server, false, "https://api.openai.com/v1"));
+        assert!(!should_probe_server(Kind::Anthropic, false, "https://api.anthropic.com"));
+
+        let phase = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_phase = phase.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                let body = if server_phase.load(Ordering::SeqCst) == 0 {
+                    if path.contains("/props") {
+                        r#"{"build_info":"straydog 0.1.27","default_generation_settings":{"n_ctx":32768},"modalities":{"vision":false},"system_after_first":false,"tool_writing":false,"reasoning_off":true}"#
+                    } else {
+                        r#"{"data":[{"id":"Qwen3.8-IQ2_XS","owned_by":"straydog"}]}"#
+                    }
+                } else if path.contains("/props") {
+                    r#"{"build_info":"straydog 0.1.27","default_generation_settings":{"n_ctx":65536},"modalities":{"vision":true},"system_after_first":true,"tool_writing":true,"image_digests":true,"reasoning_off":true}"#
+                } else {
+                    r#"{"data":[{"id":"Qwen4-35B-A3B","owned_by":"straydog"}]}"#
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}/v1");
+        let (c1, info1) = described_within(Client::new(&base, None).unwrap(), std::time::Duration::from_secs(3)).unwrap();
+        assert_eq!(info1.model, "Qwen3.8-IQ2_XS");
+        assert_eq!(info1.context, 32768);
+        assert_eq!(c1.vision, Some(false));
+        assert_eq!(c1.app_role, None);
+        assert!(!c1.tool_writing);
+
+        // Same model still served: no change detected.
+        let (_, info1_again) = described_within(Client::new(&base, None).unwrap(), std::time::Duration::from_secs(3)).unwrap();
+        assert!(!server_info_changed(Some(&info1), &info1_again));
+
+        // Server switches from Qwen3.8 (32K) to Qwen4 (64K, vision, tool_writing, system_after_first).
+        phase.store(1, Ordering::SeqCst);
+        let (c2, info2) = described_within(Client::new(&base, None).unwrap(), std::time::Duration::from_secs(3)).unwrap();
+        assert!(server_info_changed(Some(&info1), &info2));
+        assert_eq!(info2.model, "Qwen4-35B-A3B");
+        assert_eq!(info2.context, 65536);
+        assert_eq!(c2.vision, Some(true));
+        assert_eq!(c2.app_role, Some("system"));
+        assert!(c2.tool_writing);
+        assert!(c2.image_digests);
+        let _ = handle.join();
     }
 }
 

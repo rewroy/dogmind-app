@@ -36,6 +36,10 @@ pub fn register(font: HFONT, face: Face) {
     faces.push((font as isize, face));
 }
 
+pub fn unregister(font: HFONT) {
+    FACES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|(handle, _)| *handle != font as isize);
+}
+
 /// A font's face: as registered, or as GDI describes it.
 unsafe fn face_of(font: HFONT) -> Face {
     if let Some((_, face)) = FACES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|(handle, _)| *handle == font as isize) {

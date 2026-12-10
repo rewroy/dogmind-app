@@ -222,9 +222,12 @@ impl App {
         } else {
             None
         };
-        // (the time now, for the band of the turn at work to reach: with no turn at work it is none, as nothing reaches it. The rows are made again whenever what they are
-        // made from changes, and a clock in it had them made, and every row measured again, at each paint: 9 ms of the 44 a paint took with a turn of 199 rows open)
-        let wall_ms = if self.running { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|since| since.as_millis() as i64) } else { None };
+        // Quantize to 1-second buckets while running so high-frequency 16ms frame ticks do not rebuild every timeline row on every paint.
+        let wall_ms = if self.running {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|since| (since.as_secs() as i64) * 1000)
+        } else {
+            None
+        };
         path::Inputs { running: self.running, wait, background: self.waiting.commands.len() + self.waiting.waits.len(), wall_ms, query: self.timeline.query.clone(), spans: self.timeline.spans.clone() }
     }
 

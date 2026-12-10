@@ -1152,7 +1152,7 @@ impl Client {
     }
 
     /// Each of its two questions has `within` for its answer.
-    fn describe_within(&self, within: Duration) -> Result<ServerInfo, String> {
+    pub fn describe_within(&self, within: Duration) -> Result<ServerInfo, String> {
         let cancel = AtomicBool::new(false);
         let (status, models) = self.get_json(&self.base.join("models"), &cancel, within).map_err(|failure| self.no_answer(failure))?;
         // A key refused or an address that is not one is known now, and calling this ready would only move the news to the first message.
@@ -1212,7 +1212,7 @@ pub enum Health {
     Failed(String),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerInfo {
     pub model: String,
     /// All model ids `/v1/models` listed, in order.

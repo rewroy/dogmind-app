@@ -829,6 +829,33 @@ impl Fonts {
             dpi,
         }
     }
+
+    /// Destroys all GDI HFONT handles owned by this set (including Japanese partner fonts) and unregisters them from `PARTNERS` and `render::FACES`.
+    pub unsafe fn destroy(&self) {
+        let handles = [self.body, self.small, self.strong, self.title, self.heading, self.greeting, self.code, self.field];
+        let mut partners = PARTNERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut partner_handles = Vec::new();
+        partners.retain(|&(latin, jp)| {
+            if handles.iter().any(|&h| h as isize == latin) {
+                partner_handles.push(jp as HFONT);
+                false
+            } else {
+                true
+            }
+        });
+        drop(partners);
+        for font in handles {
+            crate::render::unregister(font);
+            if !font.is_null() {
+                DeleteObject(font);
+            }
+        }
+        for jp in partner_handles {
+            if !jp.is_null() {
+                DeleteObject(jp);
+            }
+        }
+    }
 }
 
 pub unsafe fn draw_text(device: HDC, text: &str, area: RECT, font: HFONT, color: u32, flags: u32) {

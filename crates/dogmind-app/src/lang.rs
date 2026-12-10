@@ -1453,6 +1453,9 @@ const JA: &[(&str, &str)] = &[
     ("Windows PowerShell", "Windows PowerShell"),
     ("Command Prompt", "コマンド プロンプト"),
     ("Git Bash", "Git Bash"),
+    ("Export this conversation as Markdown or JSON: /export [json]", "この会話を Markdown または JSON で書き出す: /export [json]"),
+    ("There is no saved conversation to export yet.", "書き出せる保存済みの会話がまだありません。"),
+    ("Conversation exported to {0}.", "会話を {0} に書き出しました。"),
 ];
 
 pub const HELP_JA: &str = "# はじめに

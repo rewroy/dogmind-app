@@ -82,6 +82,10 @@ pub(super) struct TermView {
     /// The first half of a character that is two UTF-16 units.
     high_surrogate: Option<u16>,
     selecting: bool,
+    /// Accumulated precision-touchpad wheel deltas (in 120ths of a notch) so sub-120 deltas are never truncated to 0.
+    wheel_rest: i32,
+    /// Active scrollbar thumb drag state: `(history_lines, track_top, track_span)`.
+    thumb_drag: Option<(usize, i32, i32)>,
     clicks: (Option<Instant>, (usize, usize), u8),
     tab_clicked: Option<(u64, Instant)>,
     /// A test's focus: what the window draws as it has, with the real one not touched.
@@ -127,6 +131,8 @@ impl TermView {
             tab_tips: Vec::new(),
             high_surrogate: None,
             selecting: false,
+            wheel_rest: 0,
+            thumb_drag: None,
             clicks: (None, (0, 0), 0),
             tab_clicked: None,
             forced_focus: false,
@@ -757,6 +763,16 @@ impl App {
             SetCapture(self.term.window);
             return;
         }
+        // Hit-test the scrollbar track/thumb on the right edge when scrollback history exists.
+        if !double {
+            if let Some((history, track_top, track_span)) = self.term_scrollbar_track(x) {
+                self.term.thumb_drag = Some((history, track_top, track_span));
+                self.term.selecting = false;
+                SetCapture(self.term.window);
+                self.term_scroll_to_thumb(y, history, track_top, track_span);
+                return;
+            }
+        }
         let soon = self.term.clicks.0.is_some_and(|at| at.elapsed().as_millis() <= u128::from(GetDoubleClickTime())) && self.term.clicks.1 == (col, row);
         // (the system's second press is a double click's: a word, even where the first was not seen)
         let count = if soon { self.term.clicks.2 % 3 + 1 } else if double { 2 } else { 1 };
@@ -781,8 +797,12 @@ impl App {
         InvalidateRect(self.term.window, std::ptr::null(), 0);
     }
 
-    /// The pointer moves with the button down: the selection goes with it, and past the top or the foot the view goes back or forward.
+    /// The pointer moves with the button down: scrollbar thumb drag, selection, or mouse reporting.
     pub(super) unsafe fn terminal_dragged(&mut self, x: i32, y: i32) {
+        if let Some((history, track_top, track_span)) = self.term.thumb_drag {
+            self.term_scroll_to_thumb(y, history, track_top, track_span);
+            return;
+        }
         let (col, row, right) = self.cell_at(x, y);
         let Some(modes) = self.with_active(|terminal| terminal.with_screen(|screen| screen.modes())) else { return };
         if !self.term.selecting {
@@ -808,6 +828,9 @@ impl App {
         if GetCapture() == self.term.window {
             ReleaseCapture();
         }
+        if self.term.thumb_drag.take().is_some() {
+            return;
+        }
         if self.term.selecting {
             self.term.selecting = false;
             return;
@@ -816,6 +839,41 @@ impl App {
         if self.with_active(|terminal| terminal.with_screen(|screen| screen.modes())).is_some_and(|modes| modes.mouse_click || modes.mouse_drag || modes.mouse_motion) {
             self.terminal_mouse_report(0, col, row, false);
         }
+    }
+
+    /// Returns `(history, track_top, track_span)` if `x` hits the terminal scrollbar strip.
+    unsafe fn term_scrollbar_track(&self, x: i32) -> Option<(usize, i32, i32)> {
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(self.term.window, &mut client);
+        let hit_width = scale(self.dpi, ds::size::THUMB + ds::space::S).max(12);
+        if x < client.right - hit_width {
+            return None;
+        }
+        let (history, rows) = self.with_active(|terminal| terminal.with_screen(|screen| {
+            let snap = screen.snapshot();
+            (snap.history, snap.rows)
+        }))?;
+        if history == 0 {
+            return None;
+        }
+        let pad = scale(self.dpi, PAD);
+        let track = (client.bottom - 2 * pad).max(1);
+        let thumb_h = (track * rows as i32 / (rows + history) as i32).max(scale(self.dpi, ds::space::XXL)).min(track);
+        Some((history, pad + thumb_h / 2, (track - thumb_h).max(1)))
+    }
+
+    /// Scrolls the active terminal to match pointer `y` along the scrollbar track.
+    unsafe fn term_scroll_to_thumb(&mut self, y: i32, history: usize, track_top: i32, track_span: i32) {
+        let ratio = ((y - track_top) as f64 / track_span as f64).clamp(0.0, 1.0);
+        let target_offset = ((1.0 - ratio) * history as f64).round() as usize;
+        self.with_active(|terminal| terminal.with_screen(|screen| {
+            let current = screen.snapshot().offset;
+            let delta = target_offset as i32 - current as i32;
+            if delta != 0 {
+                screen.scroll(delta);
+            }
+        }));
+        InvalidateRect(self.term.window, std::ptr::null(), 0);
     }
 
     /// While the button is down past the edge, the view goes on moving, and the selection reaches the line at that edge.
@@ -1291,6 +1349,7 @@ pub(super) unsafe extern "system" fn term_procedure(window: HWND, message: u32, 
         WM_CAPTURECHANGED => {
             KillTimer(window, TIMER_SCROLL);
             app.term.selecting = false;
+            app.term.thumb_drag = None;
             0
         }
         WM_TIMER if wparam == TIMER_SCROLL => {
@@ -1311,11 +1370,16 @@ pub(super) unsafe extern "system" fn term_procedure(window: HWND, message: u32, 
             0
         }
         WM_MOUSEWHEEL => {
-            let notches = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32 / 120;
-            // (the wheel's point is the screen's)
-            let mut point = POINT { x, y };
-            ScreenToClient(window, &mut point);
-            app.terminal_wheel(notches, point.x, point.y);
+            let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let total = app.term.wheel_rest + delta;
+            let notches = total / 120;
+            app.term.wheel_rest = total % 120;
+            if notches != 0 {
+                // (the wheel's point is the screen's)
+                let mut point = POINT { x, y };
+                ScreenToClient(window, &mut point);
+                app.terminal_wheel(notches, point.x, point.y);
+            }
             0
         }
         _ => DefWindowProcW(window, message, wparam, lparam),
