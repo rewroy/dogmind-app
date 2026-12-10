@@ -179,22 +179,6 @@ pub(super) fn opens_a_terminal(vk: u16, mods: Mods) -> bool {
     mods.ctrl && !mods.alt && vk == VK_OEM_3
 }
 
-/// Whether `VK_OEM_3` on the active keyboard layout maps to `@` (JIS 106/109 keyboard) so that
-/// `Ctrl+@` inside a focused terminal sends NUL (0x00) instead of opening a new terminal.
-pub(super) fn is_jis_ctrl_at(vk: u16, mods: Mods, unshifted_char: Option<char>) -> bool {
-    vk == VK_OEM_3 && mods.ctrl && !mods.alt && !mods.shift && unshifted_char == Some('@')
-}
-
-/// The unshifted character produced by `vk` on the active Windows keyboard layout, if any.
-pub(super) unsafe fn unshifted_char_of(vk: u16) -> Option<char> {
-    let mapped = MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_CHAR) & 0xFFFF;
-    if mapped == 0 {
-        None
-    } else {
-        char::from_u32(mapped)
-    }
-}
-
 /// How tall the terminal panel is, in a conversation's area `room` high: two fifths of it, and never so much that what is typed for the model has no room over it.
 pub(super) fn terminal_panel_height(room: i32, dpi: u32) -> i32 {
     let s = |value: i32| scale(dpi, value);
@@ -645,8 +629,7 @@ impl App {
             InvalidateRect(self.term.window, std::ptr::null(), 0);
             return TermKey::Taken;
         }
-        let unshifted = if vk == VK_OEM_3 && mods.ctrl && !mods.alt && !mods.shift { unshifted_char_of(vk) } else { None };
-        match keymap::key_with_char(vk, mods, modes.application_cursor, unshifted) {
+        match keymap::key(vk, mods, modes.application_cursor) {
             Keyed::Send(bytes) => {
                 self.terminal_send(&bytes);
                 TermKey::Taken

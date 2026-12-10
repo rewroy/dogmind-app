@@ -49,15 +49,6 @@ fn csi(mods: Mods, number: Option<u8>, last: char) -> Keyed {
     Keyed::Send(text.into_bytes())
 }
 
-/// What the key `vk` sends with these modifiers held, with optional layout-derived unshifted character
-/// (so JIS `Ctrl+@` on `VK_OEM_3` sends `NUL` `0x00` inside the terminal while US `Ctrl+` ` keeps its default behavior).
-pub fn key_with_char(vk: u16, mods: Mods, application_cursor: bool, unshifted_char: Option<char>) -> Keyed {
-    if vk == VK_OEM_3 && mods.ctrl && !mods.alt && !mods.shift && unshifted_char == Some('@') {
-        return send(&[0]);
-    }
-    key(vk, mods, application_cursor)
-}
-
 /// What the key `vk` sends with these modifiers held. `application_cursor` is the shell's asking for the arrows and Home and End as `SS3` (DECCKM): what a full-screen program does.
 pub fn key(vk: u16, mods: Mods, application_cursor: bool) -> Keyed {
     // The cursor keys: a letter after `CSI`, or `SS3` in the mode of a program that asked, and with a modifier held `CSI 1 ; m` either way.
@@ -223,11 +214,6 @@ mod tests {
         assert_eq!(sent(VK_OEM_6, CTRL, false), "\\x1d");
         assert_eq!(sent(VK_OEM_MINUS, CTRL, false), "\\x1f");
         assert_eq!(sent(VK_OEM_2, CTRL, false), "\\x1f");
-        // On JIS keyboards VK_OEM_3 produces '@', so Ctrl+@ inside the terminal sends NUL (0x00),
-        // while on US keyboards VK_OEM_3 produces '`' and stays unmapped here.
-        assert_eq!(key_with_char(VK_OEM_3, CTRL, false, Some('@')), Keyed::Send(vec![0x00]));
-        assert_eq!(key_with_char(VK_OEM_3, CTRL, false, Some('`')), Keyed::Text);
-        assert_eq!(key_with_char(VK_OEM_3, Mods { shift: true, ctrl: true, alt: false }, false, Some('@')), Keyed::Text);
     }
 
     #[test]

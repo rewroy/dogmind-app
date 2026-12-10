@@ -19085,11 +19085,8 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
         app.toggle_right_panel();
         return true;
     }
-    let term_mods = crate::term::keymap::Mods { shift, ctrl: control, alt: GetKeyState(VK_MENU as i32) < 0 };
-    if term_panel::opens_a_terminal(key, term_mods)
-        && !(message.hwnd == app.term.window && term_panel::is_jis_ctrl_at(key, term_mods, term_panel::unshifted_char_of(key)))
-    {
-        // Ctrl+`: a terminal, in the panel on the right (on JIS inside a focused terminal, Ctrl+@ passes through as NUL)
+    if term_panel::opens_a_terminal(key, crate::term::keymap::Mods { shift, ctrl: control, alt: GetKeyState(VK_MENU as i32) < 0 }) {
+        // Ctrl+`: a terminal, in the panel on the right
         app.terminal_command_new();
         return true;
     }
@@ -22454,17 +22451,5 @@ mod crypt_tests {
         assert_eq!(px[w * w - 1], expected_corner);
         // Innermost pixel of top-left quadrant (r-1, r-1) is inside the rounded card -> alpha=0 (untouched).
         assert_eq!(px[(r as usize - 1) * w + (r as usize - 1)], 0);
-    }
-
-    #[test]
-    fn jis_ctrl_at_is_detected_only_for_ctrl_without_shift_or_alt() {
-        use crate::term::keymap::Mods;
-        let ctrl = Mods { shift: false, ctrl: true, alt: false };
-        let ctrl_shift = Mods { shift: true, ctrl: true, alt: false };
-        let ctrl_alt = Mods { shift: false, ctrl: true, alt: true };
-        assert!(term_panel::is_jis_ctrl_at(VK_OEM_3, ctrl, Some('@')));
-        assert!(!term_panel::is_jis_ctrl_at(VK_OEM_3, ctrl, Some('`')));
-        assert!(!term_panel::is_jis_ctrl_at(VK_OEM_3, ctrl_shift, Some('@')));
-        assert!(!term_panel::is_jis_ctrl_at(VK_OEM_3, ctrl_alt, Some('@')));
     }
 }
