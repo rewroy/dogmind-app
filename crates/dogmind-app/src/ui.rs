@@ -287,6 +287,10 @@ const M_EDIT_CUT: usize = 9301;
 const M_EDIT_COPY: usize = 9302;
 const M_EDIT_PASTE: usize = 9303;
 const M_EDIT_ALL: usize = 9304;
+const M_EDIT_RESEND: usize = 9305;
+const M_EDIT_RESEND_FILES: usize = 9306;
+const M_DIFF_COPY: usize = 9307;
+const M_DIFF_REVERT_HUNK: usize = 9308;
 const ID_PROVIDER_DOWN: isize = 9051;
 /// Hidden controls of no size, one for each icon over the transcript that is in view: they are what Tab reaches and what a screen reader names, and an icon is pressed through them
 /// with Enter or Space as it is with the pointer. The icons themselves are drawn in the transcript's own paint (`paint_overlays`).
@@ -490,7 +494,7 @@ const M_PROVIDER: usize = 200; // and on
 const M_MODEL_CHOICE: usize = 9500; // and on
 
 /// What `/` offers, in this order.
-const COMMANDS: [(&str, &str); 50] = [
+const COMMANDS: [(&str, &str); 51] = [
     ("/setup", "Go through the first setup again"),
     ("/report", "Write what can be sent about a problem"),
     ("/export", "Export this conversation as Markdown or JSON: /export [json]"),
@@ -508,6 +512,7 @@ const COMMANDS: [(&str, &str); 50] = [
     ("/pin", "Pin this session to the top of the sidebar, or unpin it"),
     ("/compact", "Sum up the conversation to make room"),
     ("/retry", "Ask the last request again"),
+    ("/edit", "Edit and resend the last sent message"),
     ("/rewind", "Go back to an earlier turn: its files, the conversation, or both"),
     ("/copy", "Copy the last answer"),
     ("/attach", "Add a picture to the next message: /attach file, or choose one"),
@@ -2559,6 +2564,10 @@ struct App {
     /// Rows chosen, first and last as they were pointed at.
     diff_chosen: Option<(usize, usize)>,
     diff_thumb_grab: Option<i32>,
+    /// Clickable "Revert hunk" pill rects in `diff_view` coordinates, populated on each `paint_diff`.
+    diff_revert_hits: std::cell::RefCell<Vec<(RECT, usize)>>,
+    /// Pending in-place edit & resend target waiting on `Command::ListTurns` -> `Event::Turns`.
+    pending_edit_resend: Option<EditResendTarget>,
     /// What stands in place of rows.
     diff_words: String,
     diff_file: Option<usize>,
@@ -6352,6 +6361,40 @@ impl App {
     }
 
     /// The command (or what is to be written) on the card, in a monospace face with a Japanese one for what is Japanese in it, and room between its lines.
+    /// Shows a colored, background-tinted diff inside the approval card's RichEdit (`self.note`).
+    unsafe fn show_command_diff(&self, lines: &[(diffview::RowKind, String)]) {
+        set_text(self.note, "");
+        let base = char_format(theme::text(), 0, "Consolas", ds::points::CODE, None);
+        SendMessageW(self.note, EM_SETCHARFORMAT, SCF_ALL as WPARAM, std::ptr::addr_of!(base) as LPARAM);
+        associate_japanese(self.note, ds::points::CODE);
+        let append_line = |text: &str, color: u32, effects: u32, back: Option<u32>| {
+            let end = SendMessageW(self.note, EM_GETTEXTLENGTHEX, std::ptr::addr_of!(TEXT_LENGTH_CHARS) as WPARAM, 0);
+            SendMessageW(self.note, EM_SETSEL, end as WPARAM, end as LPARAM);
+            let format = char_format(color, effects, "Consolas", ds::points::CODE, back);
+            SendMessageW(self.note, EM_SETCHARFORMAT, SCF_SELECTION as WPARAM, std::ptr::addr_of!(format) as LPARAM);
+            let units = wide(text);
+            SendMessageW(self.note, EM_REPLACESEL, 0, units.as_ptr() as LPARAM);
+        };
+        let last = lines.len().saturating_sub(1);
+        for (idx, (kind, line)) in lines.iter().enumerate() {
+            let visible = markdown::show_hidden(line);
+            let suffix = if idx < last { "\r\n" } else { "" };
+            match kind {
+                RowKind::Hunk => append_line(&format!("{visible}{suffix}"), theme::accent_hover(), CFE_BOLD, None),
+                RowKind::Removed => append_line(&format!("- {visible}{suffix}"), theme::bad(), 0, Some(theme::removed_back())),
+                RowKind::Added => append_line(&format!("+ {visible}{suffix}"), theme::good(), 0, Some(theme::added_back())),
+                RowKind::Same => append_line(&format!("  {visible}{suffix}"), theme::text(), 0, None),
+                RowKind::Note => append_line(&format!("{visible}{suffix}"), theme::muted(), 0, None),
+            }
+        }
+        let mut paragraph = para_format(ds::points::CODE, 0, 0, 0);
+        paragraph.line_spacing = command_line_twips();
+        SendMessageW(self.note, EM_SETSEL, 0, -1);
+        SendMessageW(self.note, EM_SETPARAFORMAT, 0, std::ptr::addr_of!(paragraph) as LPARAM);
+        SendMessageW(self.note, EM_SETSEL, 0, 0);
+    }
+
+    /// Shows `text` as a command or code in the approval card's RichEdit (`self.note`).
     unsafe fn show_command(&self, text: &str) {
         set_text(self.note, "");
         let format = char_format(theme::text(), 0, "Consolas", ds::points::CODE, None);
@@ -6566,10 +6609,12 @@ impl App {
                 None => self.say(t("This session has no messages yet.")),
             },
             "compact" => self.on_menu(M_COMPACT),
+            "edit" => self.request_edit_resend(None, String::new(), false),
             "rewind" => {
                 if self.running {
                     self.say(t("Stop the work first."));
                 } else {
+                    self.pending_edit_resend = None;
                     let _ = self.agent.commands.send(Command::ListTurns);
                 }
             }
@@ -10506,6 +10551,7 @@ impl App {
     /// The window of the Changes page: only the rows in view are drawn, as long as a file may be.
     unsafe fn paint_diff(&self, device: HDC, client: RECT) {
         use crate::highlight::Kind;
+        self.diff_revert_hits.borrow_mut().clear();
         let dpi = self.dpi;
         let s = |value: i32| scale(dpi, value);
         let brush = CreateSolidBrush(theme::background());
@@ -10541,6 +10587,14 @@ impl App {
             Kind::Comment => theme::muted(),
             Kind::Number => theme::warn(),
         };
+        // Determine whether hunk 0 starts without a RowKind::Hunk header (when changes begin at line 1).
+        let top_hunk_row = (!self.diff_rows.iter().any(|r| r.kind == RowKind::Hunk && r.hunk == Some(0)))
+            .then(|| self.diff_rows.iter().position(|r| r.hunk == Some(0) && matches!(r.kind, RowKind::Added | RowKind::Removed)))
+            .flatten();
+        let can_revert_hunk = !self.running && self.turn_view.is_none() && self.diff_file.is_some();
+        let revert_label = t("Revert hunk");
+        let pill_w = (text_width(self.fonts.small, revert_label) + 2 * pad).min((width - text_x).max(0));
+        let pill_h = (row - s(4)).max(s(14));
         SetBkMode(device, TRANSPARENT as _);
         for (at, line) in self.diff_rows.iter().enumerate().skip(first) {
             if y >= client.bottom {
@@ -10558,10 +10612,15 @@ impl App {
                 FillRect(device, &band, brush);
                 DeleteObject(brush);
             }
+            let show_revert_pill = can_revert_hunk
+                && pill_w > 0
+                && line.hunk.is_some()
+                && (line.kind == RowKind::Hunk || top_hunk_row == Some(at));
+            let line_right = if show_revert_pill { (width - pill_w - pad).max(text_x) } else { width };
             match line.kind {
                 RowKind::Hunk => {
                     // Where lines were passed over: a thin rule, with what the diff says of where it is now.
-                    let rule = rect(0, y + row / 2, width, 1);
+                    let rule = rect(0, y + row / 2, line_right, 1);
                     let brush = CreateSolidBrush(theme::line());
                     FillRect(device, &rule, brush);
                     DeleteObject(brush);
@@ -10569,11 +10628,11 @@ impl App {
                     if !words.is_empty() {
                         // (as wide as `draw_text` draws it)
                         let across = text_width(self.fonts.code, &words);
-                        let place = rect(text_x - pad, y, (across + 2 * pad).min(width - text_x), row);
+                        let place = rect(text_x - pad, y, (across + 2 * pad).min((line_right - text_x).max(0)), row);
                         let brush = CreateSolidBrush(theme::background());
                         FillRect(device, &place, brush);
                         DeleteObject(brush);
-                        draw_text(device, &words, RECT { left: text_x, right: width, top: y, bottom: y + row }, self.fonts.code, theme::muted(), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                        draw_text(device, &words, RECT { left: text_x, right: line_right, top: y, bottom: y + row }, self.fonts.code, theme::muted(), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
                     }
                 }
                 RowKind::Note => draw_text(device, &line.text(), RECT { left: text_x, right: width, top: y, bottom: y + row }, self.fonts.code, theme::muted(), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS),
@@ -10590,15 +10649,15 @@ impl App {
                     };
                     draw_text(device, mark, RECT { left: mark_x, right: text_x, top: y, bottom: y + row }, self.fonts.code, mark_color, DT_SINGLELINE | DT_VCENTER);
                     // The line as one layout, from where it is moved sideways to; what is pushed aside stays behind the numbers.
-                    let words = RECT { left: text_x, right: width, top: y, bottom: y + row };
+                    let words = RECT { left: text_x, right: line_right, top: y, bottom: y + row };
                     let coloured: Vec<(&str, u32)> = line.runs.iter().map(|(text, kind)| (text.as_str(), colour(*kind))).collect();
                     if !crate::render::runs(device, words, self.diff_across, &coloured, self.fonts.code) {
                         // (with GDI, run by run, each as wide as GDI draws it: a run of Japanese in the face that has it)
-                        let clip = CreateRectRgn(text_x, y.max(0), width, (y + row).min(client.bottom));
+                        let clip = CreateRectRgn(text_x, y.max(0), line_right, (y + row).min(client.bottom));
                         SelectClipRgn(device, clip);
                         let mut x = text_x - self.diff_across;
                         for (text, kind) in &line.runs {
-                            if x > width {
+                            if x > line_right {
                                 break;
                             }
                             let across = width_on(device, self.fonts.code, text);
@@ -10610,6 +10669,14 @@ impl App {
                         SelectClipRgn(device, std::ptr::null_mut());
                         DeleteObject(clip);
                     }
+                }
+            }
+            if show_revert_pill {
+                if let Some(hunk_idx) = line.hunk {
+                    let pill = rect(width - pill_w - pad / 2, y + (row - pill_h) / 2, pill_w, pill_h);
+                    rounded(device, pill, s(ds::radius::SMALL), Some(theme::surface()), Some(theme::line()));
+                    draw_text(device, revert_label, pill, self.fonts.small, theme::soft(), DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                    self.diff_revert_hits.borrow_mut().push((pill, hunk_idx));
                 }
             }
             y += row;
@@ -11017,6 +11084,119 @@ impl App {
         }
     }
 
+    /// Reverts a single unified-diff hunk on the currently shown workspace file in `Panel::Diff`.
+    unsafe fn revert_diff_hunk(&mut self, hunk_index: usize) {
+        if self.running {
+            self.say(t("Stop the work first."));
+            return;
+        }
+        if self.turn_view.is_some() {
+            return;
+        }
+        let Some(change) = self.diff_file.and_then(|at| self.changes.get(at)).cloned() else { return };
+        let rel = Path::new(&change.path);
+        if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            self.say(&tf("Could not revert this change: {0}", &[&change.path]));
+            return;
+        }
+        let target = self.workspace.join(rel);
+        let (Ok(ws_canon), Ok(target_canon)) = (std::fs::canonicalize(&self.workspace), std::fs::canonicalize(&target)) else {
+            self.say(&tf("Could not revert this change: {0}", &[&change.path]));
+            return;
+        };
+        if !target_canon.starts_with(&ws_canon) {
+            self.say(&tf("Could not revert this change: {0}", &[&change.path]));
+            return;
+        }
+        let content = match std::fs::read_to_string(&target_canon) {
+            Ok(text) => text,
+            Err(error) => {
+                self.say(&tf("Could not revert this change: {0}", &[&error]));
+                return;
+            }
+        };
+        match diffview::revert_hunk(&content, &change.diff, hunk_index) {
+            Ok(reverted) => {
+                if let Err(error) = std::fs::write(&target_canon, reverted.as_bytes()) {
+                    self.say(&tf("Could not revert this change: {0}", &[&error]));
+                    return;
+                }
+                self.change_wanted = self.diff_file;
+                self.refresh_changes();
+            }
+            Err(error) => {
+                self.say(&tf("Could not revert this change: {0}", &[&error]));
+            }
+        }
+    }
+
+    /// Right-click context menu on `diff_view`: Copy selection/file and, when over a hunk, revert that hunk.
+    unsafe fn diff_context_menu(&mut self, lparam: LPARAM, row_at_click: usize) {
+        let menu = CreatePopupMenu();
+        let copy = wide(t("Copy"));
+        AppendMenuW(menu, MF_STRING, M_DIFF_COPY, copy.as_ptr());
+        let hunk = if self.trajectory.is_none() && self.turn_view.is_none() && !self.running {
+            self.diff_rows.get(row_at_click).and_then(|r| r.hunk)
+        } else {
+            None
+        };
+        if hunk.is_some() {
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            let revert = wide(t("Revert this hunk"));
+            AppendMenuW(menu, MF_STRING, M_DIFF_REVERT_HUNK, revert.as_ptr());
+        }
+        let mut at = POINT { x: (lparam & 0xFFFF) as i16 as i32, y: ((lparam >> 16) & 0xFFFF) as i16 as i32 };
+        ClientToScreen(self.diff_view, &mut at);
+        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, 0, self.window, std::ptr::null());
+        DestroyMenu(menu);
+        match chosen as usize {
+            M_DIFF_COPY => self.copy_from_diff(),
+            M_DIFF_REVERT_HUNK => {
+                if let Some(hunk_idx) = hunk {
+                    self.revert_diff_hunk(hunk_idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Requests an in-place edit & resend of a sent user message via `Command::ListTurns` -> `Command::Rewind`.
+    unsafe fn request_edit_resend(&mut self, person_card_index: Option<usize>, snippet: String, restore_files: bool) {
+        if self.running {
+            self.say(t("Stop the work first."));
+            return;
+        }
+        self.pending_edit_resend = Some(EditResendTarget { person_card_index, snippet, restore_files });
+        let _ = self.agent.commands.send(Command::ListTurns);
+    }
+
+    /// Identifies which sent user message card (`CardKind::Person` 0-based index and snippet) lies under `(x, y)` in `self.transcript`.
+    unsafe fn person_card_at_point(&self, x: i32, y: i32) -> Option<(usize, String)> {
+        let person_cards: Vec<&UserCard> = self.user_cards.iter().filter(|c| c.kind == CardKind::Person).collect();
+        if person_cards.is_empty() {
+            return None;
+        }
+        let pt = POINT { x, y };
+        const EM_CHARFROMPOS: u32 = 0x00D7;
+        let char_at = SendMessageW(self.transcript, EM_CHARFROMPOS, 0, std::ptr::addr_of!(pt) as LPARAM) as i32;
+        for (idx, card) in person_cards.iter().enumerate() {
+            let mut origin = POINT { x: 0, y: 0 };
+            SendMessageW(self.transcript, EM_POSFROMCHAR_RICH, std::ptr::addr_of_mut!(origin) as WPARAM, card.start as LPARAM);
+            let hit = if let Some(shape) = card.shape {
+                let area = shape.at(origin);
+                x >= area.left && x <= area.right && y >= area.top && y <= area.bottom
+            } else {
+                let next_start = person_cards.get(idx + 1).map_or(i32::MAX, |next| next.start);
+                char_at >= card.start && char_at < next_start && y >= origin.y - scale(self.dpi, 12)
+            };
+            if hit {
+                let snippet = self.rail_turns.get(idx).map(|m| m.prompt.clone()).unwrap_or_default();
+                return Some((idx, snippet));
+            }
+        }
+        None
+    }
+
     /// Cut, copy and paste on the right button: RichEdit has no menu of its own. `lparam`: where, in the control.
     unsafe fn edit_menu(&mut self, edit: HWND, lparam: LPARAM, can_change: bool) {
         let mut range = CharRange { first: 0, last: 0 };
@@ -11024,6 +11204,19 @@ impl App {
         let selected = range.first != range.last;
         let menu = CreatePopupMenu();
         let grayed = |on: bool| MF_STRING | if on { 0 } else { MF_GRAYED };
+        let (x, y) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
+        let person_hit = if edit == self.transcript && !self.running {
+            self.person_card_at_point(x, y)
+        } else {
+            None
+        };
+        if person_hit.is_some() {
+            let resend = wide(t("Edit and resend"));
+            let resend_files = wide(t("Edit and resend (restore files)"));
+            AppendMenuW(menu, MF_STRING, M_EDIT_RESEND, resend.as_ptr());
+            AppendMenuW(menu, MF_STRING, M_EDIT_RESEND_FILES, resend_files.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        }
         let (cut, copy, paste, all) = (wide(t("Cut")), wide(t("Copy")), wide(t("Paste")), wide(t("Select all")));
         if can_change {
             AppendMenuW(menu, grayed(selected), M_EDIT_CUT, cut.as_ptr());
@@ -11035,11 +11228,21 @@ impl App {
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, M_EDIT_ALL, all.as_ptr());
-        let mut at = POINT { x: (lparam & 0xFFFF) as i16 as i32, y: ((lparam >> 16) & 0xFFFF) as i16 as i32 };
+        let mut at = POINT { x, y };
         ClientToScreen(edit, &mut at);
         let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, 0, self.window, std::ptr::null());
         DestroyMenu(menu);
         match chosen as usize {
+            M_EDIT_RESEND => {
+                if let Some((idx, snippet)) = person_hit {
+                    self.request_edit_resend(Some(idx), snippet, false);
+                }
+            }
+            M_EDIT_RESEND_FILES => {
+                if let Some((idx, snippet)) = person_hit {
+                    self.request_edit_resend(Some(idx), snippet, true);
+                }
+            }
             M_EDIT_CUT => {
                 SendMessageW(edit, WM_CUT, 0, 0);
             }
@@ -15065,7 +15268,11 @@ impl App {
                 self.approval_head = markdown::show_hidden(&[reason, from_program, purpose].iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<String>>().join("\n")).into_owned();
                 // (a line at its end with nothing on it would have it scroll for nothing)
                 // (a command is read from its first character: what hides in it is shown as its mark)
-                self.show_command(&markdown::show_hidden(&code).trim_end().replace('\n', "\r\n"));
+                if let Some(diff_lines) = approval_diff_lines(&approval.tool, &approval.details) {
+                    self.show_command_diff(&diff_lines);
+                } else {
+                    self.show_command(&markdown::show_hidden(&code).trim_end().replace('\n', "\r\n"));
+                }
                 // From its first word: what is being approved is read from the top, whatever its length.
                 SendMessageW(self.note, EM_SETSEL, 0, 0);
                 SendMessageW(self.note, EM_SCROLLCARET, 0, 0);
@@ -15216,6 +15423,15 @@ impl App {
             }
             Event::Turns(turns) => {
                 self.turns = turns;
+                if let Some(target) = self.pending_edit_resend.take() {
+                    let person_cards = self.user_cards.iter().filter(|c| c.kind == CardKind::Person).count();
+                    if let Some(id) = resolve_edit_resend_turn(&self.turns, target.person_card_index, person_cards, &target.snippet) {
+                        let _ = self.agent.commands.send(Command::Rewind { turn: id, files: target.restore_files, conversation: true });
+                    } else {
+                        self.say(t("That message can no longer be edited and resent."));
+                    }
+                    return;
+                }
                 if self.turns.is_empty() {
                     self.say(t("This session has nothing to go back to yet."));
                 } else {
@@ -15582,6 +15798,10 @@ impl App {
                         self.changes = changes;
                         self.fill_list();
                         if self.changes.is_empty() {
+                            self.diff_rows.clear();
+                            self.diff_starts.clear();
+                            self.diff_file = None;
+                            self.diff_chosen = None;
                             self.diff_words = t("No changes.").to_string();
                         } else {
                             let first = self.change_wanted.take().filter(|at| *at < self.changes.len()).unwrap_or(0);
@@ -17720,7 +17940,28 @@ unsafe extern "system" fn diff_procedure(window: HWND, message: u32, wparam: WPA
             app.diff_wheel(wparam);
             0
         }
+        WM_SETCURSOR if (lparam & 0xFFFF) as u32 == HTCLIENT => {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            ScreenToClient(window, &mut pt);
+            let over_pill = app.diff_revert_hits.borrow().iter().any(|(area, _)| pt.x >= area.left && pt.x <= area.right && pt.y >= area.top && pt.y <= area.bottom);
+            if over_pill {
+                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND));
+                return 1;
+            }
+            DefWindowProcW(window, message, wparam, lparam)
+        }
+        WM_RBUTTONUP => {
+            let at = row_at(app, y).min(app.diff_len().saturating_sub(1));
+            app.diff_context_menu(lparam, at);
+            0
+        }
         WM_LBUTTONDOWN => {
+            let revert_hit = app.diff_revert_hits.borrow().iter().find(|(area, _)| x >= area.left && x <= area.right && y >= area.top && y <= area.bottom).map(|(_, idx)| *idx);
+            if let Some(hunk_idx) = revert_hit {
+                app.revert_diff_hunk(hunk_idx);
+                return 0;
+            }
             SetCapture(window);
             if on_strip {
                 let total = app.diff_len() as i32 * row;
@@ -19281,6 +19522,109 @@ fn command_line_twips() -> i32 {
 }
 
 /// What a card says of a call in two parts: the model's purpose (sentences, which belong with the reason), and what is run or written (which is code, or a path and the text of a file).
+#[derive(Clone, Debug)]
+struct EditResendTarget {
+    person_card_index: Option<usize>,
+    snippet: String,
+    restore_files: bool,
+}
+
+/// Resolves which rewindable turn (`turn.message.is_some()`) corresponds to an edit-and-resend request.
+fn resolve_edit_resend_turn(
+    turns: &[dogmind_agent::checkpoint::Turn],
+    person_card_index: Option<usize>,
+    total_person_cards: usize,
+    snippet: &str,
+) -> Option<u64> {
+    let rewindable: Vec<&dogmind_agent::checkpoint::Turn> = turns.iter().filter(|turn| turn.message.is_some()).collect();
+    if rewindable.is_empty() {
+        return None;
+    }
+    let Some(idx) = person_card_index else {
+        return rewindable.last().map(|turn| turn.id);
+    };
+    let clean_snippet = snippet.trim();
+    let from_end = total_person_cards.saturating_sub(1).saturating_sub(idx);
+    if from_end < rewindable.len() {
+        let candidate = rewindable[rewindable.len() - 1 - from_end];
+        if clean_snippet.is_empty() || candidate.title.starts_with(clean_snippet) || clean_snippet.starts_with(candidate.title.trim()) {
+            return Some(candidate.id);
+        }
+    }
+    if !clean_snippet.is_empty() {
+        if let Some(matched) = rewindable.iter().rev().find(|turn| turn.title.starts_with(clean_snippet) || clean_snippet.starts_with(turn.title.trim())) {
+            return Some(matched.id);
+        }
+    }
+    if from_end < rewindable.len() {
+        Some(rewindable[rewindable.len() - 1 - from_end].id)
+    } else {
+        None
+    }
+}
+
+/// Produces colored line-diff rows for file-editing approval cards (`apply_patch`, `edit`, `create_file`).
+/// Returns `None` for non-file-edit tools so they render via `show_command` unchanged.
+fn approval_diff_lines(tool: &str, details: &str) -> Option<Vec<(diffview::RowKind, String)>> {
+    const MAX_DIFF_LINES: usize = 400;
+    let arguments = serde_json::from_str::<serde_json::Value>(details).ok()?;
+    fn field_str<'a>(v: &'a serde_json::Value, name: &str) -> &'a str {
+        v.get(name).and_then(serde_json::Value::as_str).unwrap_or("")
+    }
+    let mut rows: Vec<(RowKind, String)> = Vec::new();
+    let mut truncated = 0usize;
+    let mut push = |kind: RowKind, line: String| {
+        if rows.len() < MAX_DIFF_LINES {
+            rows.push((kind, line));
+        } else {
+            truncated += 1;
+        }
+    };
+    match tool {
+        "apply_patch" => {
+            let edits = arguments.get("edits").and_then(serde_json::Value::as_array)?;
+            if edits.is_empty() {
+                return None;
+            }
+            for (i, edit) in edits.iter().enumerate() {
+                if i > 0 {
+                    push(RowKind::Note, String::new());
+                }
+                let path = field_str(edit, "path");
+                if !path.is_empty() {
+                    push(RowKind::Hunk, path.to_string());
+                }
+                for (kind, line) in diffview::inline_patch_diff(field_str(edit, "old_string"), field_str(edit, "new_string")) {
+                    push(kind, line);
+                }
+            }
+        }
+        "edit" => {
+            let path = field_str(&arguments, "path");
+            if !path.is_empty() {
+                push(RowKind::Hunk, path.to_string());
+            }
+            for (kind, line) in diffview::inline_patch_diff(field_str(&arguments, "old_string"), field_str(&arguments, "new_string")) {
+                push(kind, line);
+            }
+        }
+        "create_file" => {
+            let path = field_str(&arguments, "path");
+            if !path.is_empty() {
+                push(RowKind::Hunk, path.to_string());
+            }
+            for line in field_str(&arguments, "content").split('\n') {
+                push(RowKind::Added, line.trim_end_matches('\r').to_string());
+            }
+        }
+        _ => return None,
+    }
+    if truncated > 0 {
+        rows.push((RowKind::Note, tf("... and {0} more lines", &[&truncated])));
+    }
+    (!rows.is_empty()).then_some(rows)
+}
+
 fn approval_parts(tool: &str, summary: &str, details: &str) -> (String, String) {
     let purpose = serde_json::from_str::<serde_json::Value>(details).ok().and_then(|arguments| arguments.get("purpose").and_then(serde_json::Value::as_str).map(|purpose| purpose.trim().to_string())).unwrap_or_default();
     let body = approval_body(tool, summary, details);
@@ -20115,6 +20459,8 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             diff_across: 0,
             diff_chosen: None,
             diff_thumb_grab: None,
+            diff_revert_hits: std::cell::RefCell::new(Vec::new()),
+            pending_edit_resend: None,
             diff_words: String::new(),
             diff_file: None,
             note: rich_edit_of("RICHEDIT50W", window, ES_READONLY as u32 | WS_VSCROLL, theme::surface(), ds::points::CODE),
@@ -22451,5 +22797,56 @@ mod crypt_tests {
         assert_eq!(px[w * w - 1], expected_corner);
         // Innermost pixel of top-left quadrant (r-1, r-1) is inside the rounded card -> alpha=0 (untouched).
         assert_eq!(px[(r as usize - 1) * w + (r as usize - 1)], 0);
+    }
+
+    #[test]
+    fn approval_diff_lines_formats_apply_patch_edit_and_create_file() {
+        let patch = serde_json::json!({
+            "edits": [{ "path": "src/lib.rs", "old_string": "let a = 1;\nlet b = 2;", "new_string": "let a = 1;\nlet b = 3;" }]
+        }).to_string();
+        let rows = approval_diff_lines("apply_patch", &patch).unwrap();
+        assert_eq!(rows, vec![
+            (RowKind::Hunk, "src/lib.rs".into()),
+            (RowKind::Same, "let a = 1;".into()),
+            (RowKind::Removed, "let b = 2;".into()),
+            (RowKind::Added, "let b = 3;".into()),
+        ]);
+
+        let edit = serde_json::json!({
+            "path": "src/app.rs", "old_string": "old()", "new_string": "new()"
+        }).to_string();
+        let edit_rows = approval_diff_lines("edit", &edit).unwrap();
+        assert_eq!(edit_rows[0], (RowKind::Hunk, "src/app.rs".into()));
+        assert_eq!(edit_rows[1], (RowKind::Removed, "old()".into()));
+        assert_eq!(edit_rows[2], (RowKind::Added, "new()".into()));
+
+        let create = serde_json::json!({ "path": "a.txt", "content": "one\ntwo" }).to_string();
+        let create_rows = approval_diff_lines("create_file", &create).unwrap();
+        assert_eq!(create_rows, vec![
+            (RowKind::Hunk, "a.txt".into()),
+            (RowKind::Added, "one".into()),
+            (RowKind::Added, "two".into()),
+        ]);
+
+        assert!(approval_diff_lines("execute_command", r#"{"command":"dir"}"#).is_none());
+    }
+
+    #[test]
+    fn resolve_edit_resend_turn_matches_last_or_clicked_user_card() {
+        use dogmind_agent::checkpoint::Turn;
+        let mk = |id: u64, title: &str, msg: Option<usize>| Turn { id, at: String::new(), title: title.into(), message: msg, files: Vec::new(), commanded: Vec::new() };
+        let turns = vec![
+            mk(1, "compacted turn", None),
+            mk(2, "first live prompt", Some(2)),
+            mk(3, "second live prompt", Some(5)),
+        ];
+        // /edit targets the last rewindable turn.
+        assert_eq!(resolve_edit_resend_turn(&turns, None, 3, ""), Some(3));
+        // Clicking the 2nd visible user card (index 1 of 3) maps to turn 2.
+        assert_eq!(resolve_edit_resend_turn(&turns, Some(1), 3, "first live"), Some(2));
+        // Clicking the 3rd visible user card (index 2 of 3) maps to turn 3.
+        assert_eq!(resolve_edit_resend_turn(&turns, Some(2), 3, "second live"), Some(3));
+        // Clicking a compacted turn whose index is before rewindable turns returns None.
+        assert_eq!(resolve_edit_resend_turn(&turns, Some(0), 3, "compacted turn"), None);
     }
 }

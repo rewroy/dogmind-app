@@ -20,6 +20,8 @@ pub struct Row {
     pub kind: RowKind,
     pub old: Option<u32>,
     pub new: Option<u32>,
+    /// Zero-based index of the unified diff hunk this row belongs to, if any.
+    pub hunk: Option<usize>,
     /// Its text in the colours of its language.
     pub runs: Vec<(String, Kind)>,
 }
@@ -156,11 +158,12 @@ fn hunk_head(line: &str) -> Option<(u32, u32, &str)> {
 pub fn rows(diff: &str, path: &str, most: usize) -> Vec<Row> {
     // A file whose every line changed by its ending alone would be a wall of lines that read the same: said once.
     if let Some(words) = only_line_endings(diff) {
-        return vec![Row { kind: RowKind::Note, old: None, new: None, runs: vec![(t(words).to_string(), Kind::Comment)] }];
+        return vec![Row { kind: RowKind::Note, old: None, new: None, hunk: None, runs: vec![(t(words).to_string(), Kind::Comment)] }];
     }
     let language = language_of(path);
     let mut found = Vec::new();
     let (mut old, mut new) = (0, 0);
+    let mut hunk_index: Option<usize> = None;
     // (each side has its own comments to be inside of)
     let (mut open_new, mut open_old) = (false, false);
     let colored = |text: String, open: &mut bool| -> Vec<(String, Kind)> {
@@ -174,14 +177,16 @@ pub fn rows(diff: &str, path: &str, most: usize) -> Vec<Row> {
     };
     for (line, partner) in paired_lines(diff) {
         if found.len() >= most {
-            found.push(Row { kind: RowKind::Note, old: None, new: None, runs: vec![("…".to_string(), Kind::Plain)] });
+            found.push(Row { kind: RowKind::Note, old: None, new: None, hunk: None, runs: vec![("…".to_string(), Kind::Plain)] });
             break;
         }
         if let Some((from, to, words)) = hunk_head(line) {
             (old, new) = (from, to);
+            let next_hunk = hunk_index.map_or(0, |idx| idx + 1);
+            hunk_index = Some(next_hunk);
             // (a new file, or a change at the very top: nothing has been passed over to mark)
             if !(found.is_empty() && from <= 1 && to <= 1) {
-                found.push(Row { kind: RowKind::Hunk, old: None, new: None, runs: vec![(drawn(words, false), Kind::Comment)] });
+                found.push(Row { kind: RowKind::Hunk, old: None, new: None, hunk: hunk_index, runs: vec![(drawn(words, false), Kind::Comment)] });
             }
             continue;
         }
@@ -197,28 +202,28 @@ pub fn rows(diff: &str, path: &str, most: usize) -> Vec<Row> {
                 if tabs {
                     runs.push((format!("   ← {}", t("tabs and spaces only")), Kind::Comment));
                 }
-                found.push(Row { kind: RowKind::Added, old: None, new: Some(new), runs });
+                found.push(Row { kind: RowKind::Added, old: None, new: Some(new), hunk: hunk_index, runs });
                 new += 1;
             }
             Some('-') => {
                 let (text, _) = drawn_change(line, partner);
-                found.push(Row { kind: RowKind::Removed, old: Some(old), new: None, runs: colored(text, &mut open_old) });
+                found.push(Row { kind: RowKind::Removed, old: Some(old), new: None, hunk: hunk_index, runs: colored(text, &mut open_old) });
                 old += 1;
             }
             Some(' ') => {
                 let runs = colored(drawn(&line[1..], false), &mut open_new);
                 open_old = open_new;
-                found.push(Row { kind: RowKind::Same, old: Some(old), new: Some(new), runs });
+                found.push(Row { kind: RowKind::Same, old: Some(old), new: Some(new), hunk: hunk_index, runs });
                 old += 1;
                 new += 1;
             }
             None if old > 0 || new > 0 => {
-                found.push(Row { kind: RowKind::Same, old: Some(old), new: Some(new), runs: Vec::new() });
+                found.push(Row { kind: RowKind::Same, old: Some(old), new: Some(new), hunk: hunk_index, runs: Vec::new() });
                 old += 1;
                 new += 1;
             }
             None => {}
-            _ => found.push(Row { kind: RowKind::Note, old: None, new: None, runs: vec![(drawn(line.trim_start_matches("\\ "), false), Kind::Comment)] }),
+            _ => found.push(Row { kind: RowKind::Note, old: None, new: None, hunk: hunk_index, runs: vec![(drawn(line.trim_start_matches("\\ "), false), Kind::Comment)] }),
         }
     }
     found
@@ -247,6 +252,227 @@ pub fn longest(rows: &[Row]) -> usize {
 /// How many digits the largest line number has, for the gutter's width.
 pub fn number_width(rows: &[Row]) -> usize {
     rows.iter().flat_map(|row| [row.old, row.new]).flatten().max().unwrap_or(0).to_string().len().max(2)
+}
+
+/// Computes a concise line-by-line unified diff (`Same`, `Removed`, `Added`) between `old` and `new`
+/// for displaying colored patch previews in approval cards.
+pub fn inline_patch_diff(old: &str, new: &str) -> Vec<(RowKind, String)> {
+    let old_lines: Vec<&str> = old.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let new_lines: Vec<&str> = new.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    if old.is_empty() && !new.is_empty() {
+        return new_lines.into_iter().map(|l| (RowKind::Added, l.to_string())).collect();
+    }
+    if new.is_empty() && !old.is_empty() {
+        return old_lines.into_iter().map(|l| (RowKind::Removed, l.to_string())).collect();
+    }
+    let prefix = old_lines.iter().zip(&new_lines).take_while(|(a, b)| a == b).count();
+    let old_rem = old_lines.len() - prefix;
+    let new_rem = new_lines.len() - prefix;
+    let suffix = old_lines[prefix..].iter().rev().zip(new_lines[prefix..].iter().rev()).take_while(|(a, b)| a == b).count().min(old_rem.min(new_rem));
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+
+    let mut out = Vec::with_capacity(old_lines.len() + new_lines.len());
+    for line in &old_lines[..prefix] {
+        out.push((RowKind::Same, (*line).to_string()));
+    }
+    if old_mid.len().saturating_mul(new_mid.len()) <= 60_000 {
+        // Exact LCS DP over the changed middle slice.
+        let (m, n) = (old_mid.len(), new_mid.len());
+        let mut dp = vec![0u32; (m + 1) * (n + 1)];
+        let at = |i: usize, j: usize| i * (n + 1) + j;
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[at(i, j)] = if old_mid[i] == new_mid[j] {
+                    dp[at(i + 1, j + 1)] + 1
+                } else {
+                    dp[at(i + 1, j)].max(dp[at(i, j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                out.push((RowKind::Same, old_mid[i].to_string()));
+                i += 1;
+                j += 1;
+            } else if dp[at(i + 1, j)] >= dp[at(i, j + 1)] {
+                out.push((RowKind::Removed, old_mid[i].to_string()));
+                i += 1;
+            } else {
+                out.push((RowKind::Added, new_mid[j].to_string()));
+                j += 1;
+            }
+        }
+        while i < m {
+            out.push((RowKind::Removed, old_mid[i].to_string()));
+            i += 1;
+        }
+        while j < n {
+            out.push((RowKind::Added, new_mid[j].to_string()));
+            j += 1;
+        }
+    } else {
+        for line in old_mid {
+            out.push((RowKind::Removed, (*line).to_string()));
+        }
+        for line in new_mid {
+            out.push((RowKind::Added, (*line).to_string()));
+        }
+    }
+    for line in &old_lines[old_lines.len() - suffix..] {
+        out.push((RowKind::Same, (*line).to_string()));
+    }
+    out
+}
+
+#[derive(Debug)]
+struct ParsedHunk {
+    old_start: u32,
+    old_count: u32,
+    new_start: u32,
+    new_count: u32,
+    old_lines: Vec<String>,
+    new_lines: Vec<String>,
+    old_no_newline: bool,
+    new_no_newline: bool,
+}
+
+fn parse_hunk_header_counts(line: &str) -> Option<(u32, u32, u32, u32)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old_part, rest) = rest.split_once(" +")?;
+    let (new_part, _) = rest.split_once(" @@")?;
+    let parse_side = |s: &str| -> Option<(u32, u32)> {
+        if let Some((start, count)) = s.split_once(',') {
+            Some((start.parse().ok()?, count.parse().ok()?))
+        } else {
+            Some((s.parse().ok()?, 1))
+        }
+    };
+    let (os, oc) = parse_side(old_part)?;
+    let (ns, nc) = parse_side(new_part)?;
+    Some((os, oc, ns, nc))
+}
+
+fn parse_hunks(diff: &str) -> Vec<ParsedHunk> {
+    let mut hunks = Vec::new();
+    let mut current: Option<ParsedHunk> = None;
+    let mut last_tag: Option<char> = None;
+    for line in diff_lines(diff) {
+        if let Some((old_start, old_count, new_start, new_count)) = parse_hunk_header_counts(line) {
+            if let Some(done) = current.take() {
+                hunks.push(done);
+            }
+            current = Some(ParsedHunk {
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+                old_lines: Vec::new(),
+                new_lines: Vec::new(),
+                old_no_newline: false,
+                new_no_newline: false,
+            });
+            last_tag = None;
+            continue;
+        }
+        let Some(hunk) = current.as_mut() else { continue };
+        if let Some(rest) = line.strip_prefix(' ') {
+            let clean = rest.trim_end_matches('\r').to_string();
+            hunk.old_lines.push(clean.clone());
+            hunk.new_lines.push(clean);
+            last_tag = Some(' ');
+        } else if let Some(rest) = line.strip_prefix('-') {
+            hunk.old_lines.push(rest.trim_end_matches('\r').to_string());
+            last_tag = Some('-');
+        } else if let Some(rest) = line.strip_prefix('+') {
+            hunk.new_lines.push(rest.trim_end_matches('\r').to_string());
+            last_tag = Some('+');
+        } else if line.starts_with('\\') {
+            match last_tag {
+                Some('-') => hunk.old_no_newline = true,
+                Some('+') => hunk.new_no_newline = true,
+                Some(' ') => {
+                    hunk.old_no_newline = true;
+                    hunk.new_no_newline = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(done) = current {
+        hunks.push(done);
+    }
+    hunks
+}
+
+/// Applies the inverse of a single unified diff hunk (`hunk_index`) to the current on-disk `file_text`,
+/// leaving all other hunks untouched. Preserves the file's dominant line ending (`\r\n` vs `\n`) and final newline.
+pub fn revert_hunk(file_text: &str, diff: &str, hunk_index: usize) -> Result<String, String> {
+    if diff.lines().any(|l| l.starts_with("Binary files ") || l.starts_with("GIT binary patch")) {
+        return Err(t("Binary files cannot be reverted hunk by hunk.").into());
+    }
+    let hunks = parse_hunks(diff);
+    let hunk = hunks.get(hunk_index).ok_or_else(|| t("That change block is no longer present.").to_string())?;
+    if hunk.old_start == 0 && hunk.old_count == 0 && hunks.len() == 1 {
+        return Err(t("Reverting a newly created file is not supported hunk by hunk.").into());
+    }
+    let crlf = file_text.contains("\r\n");
+    let had_trailing_nl = file_text.ends_with('\n');
+    let mut lines: Vec<String> = if file_text.is_empty() {
+        Vec::new()
+    } else {
+        file_text
+            .split_terminator('\n')
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .collect()
+    };
+
+    // Locate the hunk's post-image lines around `new_start` (1-based; 0 when all lines were deleted).
+    let target_start = if hunk.new_count == 0 {
+        (hunk.new_start as usize).min(lines.len())
+    } else {
+        hunk.new_start.saturating_sub(1) as usize
+    };
+    let expected = &hunk.new_lines;
+    let matches_at = |start: usize| -> bool {
+        if start + expected.len() > lines.len() {
+            return false;
+        }
+        lines[start..start + expected.len()] == expected[..]
+    };
+
+    let found_start = if expected.is_empty() {
+        Some(target_start)
+    } else if matches_at(target_start) {
+        Some(target_start)
+    } else {
+        // Fuzzy search within ±3 lines in case earlier hunks shifted line numbers.
+        (1..=3usize).find_map(|delta| {
+            target_start
+                .checked_sub(delta)
+                .filter(|&s| matches_at(s))
+                .or_else(|| (target_start + delta <= lines.len()).then_some(target_start + delta).filter(|&s| matches_at(s)))
+        })
+    }
+    .ok_or_else(|| t("The file has changed since this diff was loaded; reload /diff and try again.").to_string())?;
+
+    let at_eof = found_start + expected.len() == lines.len();
+    lines.splice(found_start..found_start + expected.len(), hunk.old_lines.iter().cloned());
+
+    let trailing_nl = if lines.is_empty() {
+        false
+    } else if at_eof && (hunk.old_no_newline || hunk.new_no_newline) {
+        !hunk.old_no_newline
+    } else {
+        had_trailing_nl || !hunk.old_no_newline
+    };
+    let sep = if crlf { "\r\n" } else { "\n" };
+    let mut out = lines.join(sep);
+    if trailing_nl && !out.is_empty() {
+        out.push_str(sep);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -414,5 +640,37 @@ mod tests {
     fn what_a_gutter_needs() {
         assert_eq!(number_width(&rows(DIFF, "a.rs", 100)), 2);
         assert_eq!(number_width(&rows("@@ -1200,1 +1200,1 @@\n a\n", "a.rs", 100)), 4);
+    }
+
+    #[test]
+    fn inline_patch_diff_classifies_context_removed_and_added_lines() {
+        let old = "fn a() {\n    let x = 1;\n    let y = 2;\n}";
+        let new = "fn a() {\n    let x = 10;\n    let y = 2;\n    let z = 3;\n}";
+        let diff = inline_patch_diff(old, new);
+        assert_eq!(diff, vec![
+            (RowKind::Same, "fn a() {".into()),
+            (RowKind::Removed, "    let x = 1;".into()),
+            (RowKind::Added, "    let x = 10;".into()),
+            (RowKind::Same, "    let y = 2;".into()),
+            (RowKind::Added, "    let z = 3;".into()),
+            (RowKind::Same, "}".into()),
+        ]);
+    }
+
+    #[test]
+    fn revert_hunk_reverts_only_chosen_hunk_and_preserves_endings() {
+        let current = "line1\r\nNEW_TWO\r\nline3\r\nline4\r\nline5\r\nNEW_SIX\r\n";
+        let diff = "@@ -1,3 +1,3 @@\n line1\n-old_two\n+NEW_TWO\n line3\n@@ -4,3 +4,3 @@\n line4\n line5\n-old_six\n+NEW_SIX\n";
+        // Revert only hunk 0: hunk 1 stays NEW_SIX, CRLF preserved.
+        let r0 = revert_hunk(current, diff, 0).unwrap();
+        assert_eq!(r0, "line1\r\nold_two\r\nline3\r\nline4\r\nline5\r\nNEW_SIX\r\n");
+        // Revert only hunk 1: hunk 0 stays NEW_TWO.
+        let r1 = revert_hunk(current, diff, 1).unwrap();
+        assert_eq!(r1, "line1\r\nNEW_TWO\r\nline3\r\nline4\r\nline5\r\nold_six\r\n");
+        // Diverged content refuses cleanly without corrupting.
+        assert!(revert_hunk("totally different\n", diff, 0).is_err());
+        // No trailing newline preserved on revert.
+        let no_nl_diff = "@@ -1,2 +1,2 @@\n a\n-old\n\\ No newline at end of file\n+new\n";
+        assert_eq!(revert_hunk("a\nnew\n", no_nl_diff, 0).unwrap(), "a\nold");
     }
 }
