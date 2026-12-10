@@ -292,6 +292,9 @@ pub struct Response<'a> {
 
 /// `headers` carry what a provider authenticates with; they go only to `url`.
 pub fn request<'a>(method: &str, url: &Url, headers: &[(String, String)], body: Option<&str>, connect: Duration, cancel: &'a AtomicBool) -> Result<Response<'a>, Failure> {
+    if let Some(proxy) = proxy_for(url) {
+        return request_via_proxy_until(&proxy, method, url, headers, body, connect, cancel, None);
+    }
     let addresses: Vec<SocketAddr> = (url.host.as_str(), url.port).to_socket_addrs().map_err(|error| Failure::Connect(format!("{}: {error}", url.host)))?.collect();
     request_at_until(&addresses, method, url, headers, body, connect, cancel, None)
 }
@@ -300,6 +303,9 @@ pub fn request<'a>(method: &str, url: &Url, headers: &[(String, String)], body: 
 /// in time, and it is not asked again. For a GET that asks something short of a server; a model's stream has no such end and keeps its idle limit.
 pub fn request_within<'a>(method: &str, url: &Url, headers: &[(String, String)], connect: Duration, cancel: &'a AtomicBool, within: Duration) -> Result<Response<'a>, Failure> {
     let deadline = Instant::now() + within;
+    if let Some(proxy) = proxy_for(url) {
+        return request_via_proxy_until(&proxy, method, url, headers, None, connect, cancel, Some(deadline));
+    }
     let addresses: Vec<SocketAddr> = (url.host.as_str(), url.port).to_socket_addrs().map_err(|error| Failure::Connect(format!("{}: {error}", url.host)))?.collect();
     request_at_until(&addresses, method, url, headers, None, connect, cancel, Some(deadline))
 }
@@ -381,6 +387,255 @@ fn connect_to(addresses: &[SocketAddr], connect: Duration, cancel: &AtomicBool) 
     };
     taken.store(true, Ordering::SeqCst);
     outcome
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Proxy {
+    url: Url,
+    auth: Option<String>,
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower == "localhost" || lower == "::1" {
+        return true;
+    }
+    lower.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn host_matches_no_proxy(host: &str, port: u16, no_proxy: &str) -> bool {
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let host_ip = lower.parse::<std::net::Ipv4Addr>().ok();
+    for raw in no_proxy.split(',') {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        if let (Some(ip), Some((net_str, bits_str))) = (host_ip, entry.split_once('/')) {
+            if let (Ok(net), Ok(bits)) = (net_str.parse::<std::net::Ipv4Addr>(), bits_str.parse::<u32>()) {
+                if bits <= 32 {
+                    let mask = if bits == 0 { 0 } else { !0u32 << (32 - bits) };
+                    if (u32::from(ip) & mask) == (u32::from(net) & mask) {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        let (pat_host, pat_port) = match entry.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => (h, p.parse::<u16>().ok()),
+            _ => (entry, None),
+        };
+        if let Some(expected_port) = pat_port {
+            if expected_port != port {
+                continue;
+            }
+        }
+        let pat = pat_host.trim_matches(['[', ']']).trim_start_matches('.').to_ascii_lowercase();
+        if !pat.is_empty() && (lower == pat || lower.ends_with(&format!(".{pat}"))) {
+            return true;
+        }
+    }
+    false
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(b2 & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_proxy(raw: &str) -> Option<Proxy> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_scheme = if trimmed.contains("://") { trimmed.to_string() } else { format!("http://{trimmed}") };
+    let rest = with_scheme.strip_prefix("http://")?;
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, _) = rest.split_at(end);
+    let (auth, host_port) = match authority.rsplit_once('@') {
+        Some((creds, hp)) => {
+            let decoded = match creds.split_once(':') {
+                Some((user, pass)) => format!("{}:{}", percent_decode(user), percent_decode(pass)),
+                None => percent_decode(creds),
+            };
+            (Some(format!("Basic {}", base64_encode(decoded.as_bytes()))), hp)
+        }
+        None => (None, authority),
+    };
+    let url = Url::parse(&format!("http://{host_port}")).ok()?;
+    Some(Proxy { url, auth })
+}
+
+fn proxy_for(url: &Url) -> Option<Proxy> {
+    if is_loopback_host(&url.host) {
+        return None;
+    }
+    if let Ok(no_proxy) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
+        if host_matches_no_proxy(&url.host, url.port, &no_proxy) {
+            return None;
+        }
+    }
+    let keys: &[&str] = if url.tls {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            if let Some(proxy) = parse_proxy(&val) {
+                return Some(proxy);
+            }
+        }
+    }
+    None
+}
+
+fn connect_tunnel(proxy: &Proxy, url: &Url, connect: Duration, cancel: &AtomicBool) -> Result<TcpStream, Failure> {
+    let addresses: Vec<SocketAddr> = (proxy.url.host.as_str(), proxy.url.port)
+        .to_socket_addrs()
+        .map_err(|error| Failure::Connect(format!("proxy {}: {error}", proxy.url.host)))?
+        .collect();
+    let mut socket = connect_to(&addresses, connect, cancel)?;
+    let _ = socket.set_nodelay(true);
+    socket.set_read_timeout(Some(POLL)).map_err(|error| Failure::Connect(error.to_string()))?;
+    let target = format!("{}:{}", url.host_for_header(), url.port);
+    let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+    if let Some(auth) = &proxy.auth {
+        req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+    }
+    req.push_str("\r\n");
+    let watched = socket.try_clone().map_err(|error| Failure::Connect(error.to_string()))?;
+    let (written, gave_up) = with_an_ear_for_a_stop(&watched, cancel, connect, || socket.write_all(req.as_bytes()));
+    if let Err(error) = written {
+        return Err(if cancel.load(Ordering::Relaxed) {
+            Failure::Cancelled
+        } else if gave_up {
+            Failure::Connect(format!("proxy {}: CONNECT timed out", proxy.url.host))
+        } else {
+            Failure::Connect(format!("proxy {}: {error}", proxy.url.host))
+        });
+    }
+    let started = Instant::now();
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Failure::Cancelled);
+        }
+        if started.elapsed() >= connect {
+            return Err(Failure::Connect(format!("proxy {}: CONNECT did not answer in time", proxy.url.host)));
+        }
+        match socket.read(&mut chunk) {
+            Ok(0) => return Err(Failure::Connect(format!("proxy {}: closed during CONNECT", proxy.url.host))),
+            Ok(n) => {
+                head.extend_from_slice(&chunk[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+                if head.len() > 65_536 {
+                    return Err(Failure::Connect(format!("proxy {}: oversized CONNECT response", proxy.url.host)));
+                }
+            }
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
+            Err(error) => return Err(Failure::Connect(format!("proxy {}: {error}", proxy.url.host))),
+        }
+    }
+    let status_line = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
+    let code = status_line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    if code != 200 {
+        return Err(Failure::Connect(format!("proxy {} refused CONNECT to {target}: {status_line}", proxy.url.host)));
+    }
+    Ok(socket)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_via_proxy_until<'a>(proxy: &Proxy, method: &str, url: &Url, headers: &[(String, String)], body: Option<&str>, connect: Duration, cancel: &'a AtomicBool, deadline: Option<Instant>) -> Result<Response<'a>, Failure> {
+    if url.tls {
+        let server = kept_for_url(url).then(|| server_of(url));
+        if let Some(stream) = server.as_deref().and_then(take_kept) {
+            let mut nothing_came = false;
+            match ask(stream, true, method, url, headers, body, cancel, deadline, server.clone(), &mut nothing_came) {
+                Ok(response) => return Ok(response),
+                Err(_) if nothing_came && !cancel.load(Ordering::Relaxed) && deadline.is_none_or(|by| Instant::now() < by) => {}
+                Err(failure) => return Err(failure),
+            }
+        }
+        let socket = connect_tunnel(proxy, url, connect, cancel)?;
+        socket.set_read_timeout(Some(connect)).map_err(|error| Failure::Connect(error.to_string()))?;
+        let connector = native_tls::TlsConnector::new().map_err(|error| Failure::Connect(error.to_string()))?;
+        let watched = socket.try_clone().map_err(|error| Failure::Connect(error.to_string()))?;
+        let (secured, gave_up) = with_an_ear_for_a_stop(&watched, cancel, connect, || connector.connect(&url.host, socket));
+        let secured = secured.map_err(|error| {
+            if cancel.load(Ordering::Relaxed) {
+                Failure::Cancelled
+            } else if gave_up {
+                Failure::Connect(format!("{}: no TLS handshake within {} seconds", url.host, connect.as_secs()))
+            } else {
+                Failure::Connect(format!("{}: {error}", url.host))
+            }
+        })?;
+        secured.get_ref().set_read_timeout(Some(POLL)).map_err(|error| Failure::Connect(error.to_string()))?;
+        let mut lost = false;
+        ask(Transport::Tls(Box::new(secured)), false, method, url, headers, body, cancel, deadline, server, &mut lost)
+    } else {
+        let addresses: Vec<SocketAddr> = (proxy.url.host.as_str(), proxy.url.port)
+            .to_socket_addrs()
+            .map_err(|error| Failure::Connect(format!("proxy {}: {error}", proxy.url.host)))?
+            .collect();
+        let socket = connect_to(&addresses, connect, cancel)?;
+        let _ = socket.set_nodelay(true);
+        socket.set_read_timeout(Some(POLL)).map_err(|error| Failure::Connect(error.to_string()))?;
+        let absolute = if url.port == 80 {
+            format!("http://{}{}", url.host_for_header(), url.path)
+        } else {
+            format!("http://{}:{}{}", url.host_for_header(), url.port, url.path)
+        };
+        let proxied_url = Url { path: absolute, ..url.clone() };
+        let mut extra_headers = headers.to_vec();
+        if let Some(auth) = &proxy.auth {
+            extra_headers.push(("Proxy-Authorization".to_string(), auth.clone()));
+        }
+        let mut lost = false;
+        ask(Transport::Plain(socket), false, method, &proxied_url, &extra_headers, body, cancel, deadline, None, &mut lost)
+    }
 }
 
 /// Whether anything takes a connection at this address.
@@ -1410,5 +1665,62 @@ pub(crate) mod tests {
                 assert_eq!(said.unwrap_or_else(|failure| panic!("round {round}: no answer: {failure}")), "hello", "round {round}");
             }
         }
+    }
+
+    #[test]
+    fn proxy_parsing_bypass_and_plain_http_forwarding() {
+        assert!(is_loopback_host("localhost") && is_loopback_host("127.0.0.1") && is_loopback_host("::1"));
+        assert!(!is_loopback_host("api.openai.com"));
+        assert!(host_matches_no_proxy("internal.corp.local", 443, ".corp.local,10.0.0.0/8"));
+        assert!(host_matches_no_proxy("10.12.34.56", 8080, ".corp.local,10.0.0.0/8"));
+        assert!(!host_matches_no_proxy("api.anthropic.com", 443, ".corp.local,10.0.0.0/8"));
+        assert!(host_matches_no_proxy("example.com", 8080, "example.com:8080"));
+        assert!(!host_matches_no_proxy("example.com", 443, "example.com:8080"));
+        assert!(host_matches_no_proxy("anything.test", 443, "*"));
+
+        let parsed = parse_proxy("http://alice:s3cret@proxy.example:3128").unwrap();
+        assert_eq!((parsed.url.host.as_str(), parsed.url.port), ("proxy.example", 3128));
+        assert_eq!(parsed.auth.as_deref(), Some("Basic YWxpY2U6czNjcmV0"));
+        let corp = parse_proxy("http://DOMAIN%5Cuser:p%40ss%3A1@proxy.example:8080").unwrap();
+        assert_eq!(corp.auth.as_deref(), Some(format!("Basic {}", base64_encode(b"DOMAIN\\user:p@ss:1")).as_str()));
+
+        // Mock HTTP proxy verifying absolute-URI forwarding and Proxy-Authorization header.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied");
+            req
+        });
+        let proxy = parse_proxy(&format!("http://u:p@127.0.0.1:{port}")).unwrap();
+        let target = Url::parse("http://example.test:8080/v1/models").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut resp = request_via_proxy_until(&proxy, "GET", &target, &[], None, Duration::from_secs(5), &cancel, None).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text().unwrap(), "proxied");
+        let received = handle.join().unwrap();
+        assert!(received.starts_with("GET http://example.test:8080/v1/models HTTP/1.1\r\n"), "{received}");
+        assert!(received.contains("Proxy-Authorization: Basic dTpw\r\n"), "{received}");
+
+        // Mock CONNECT tunnel verifying CONNECT line and 200 handshake.
+        let tunnel_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tport = tunnel_listener.local_addr().unwrap().port();
+        let thandle = std::thread::spawn(move || {
+            let (mut stream, _) = tunnel_listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            req
+        });
+        let tproxy = parse_proxy(&format!("http://u:p@127.0.0.1:{tport}")).unwrap();
+        let https_target = Url::parse("https://api.example.test/v1/messages").unwrap();
+        let _tun = connect_tunnel(&tproxy, &https_target, Duration::from_secs(5), &cancel).unwrap();
+        let treq = thandle.join().unwrap();
+        assert!(treq.starts_with("CONNECT api.example.test:443 HTTP/1.1\r\n"), "{treq}");
+        assert!(treq.contains("Proxy-Authorization: Basic dTpw\r\n"), "{treq}");
     }
 }

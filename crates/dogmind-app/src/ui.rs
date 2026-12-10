@@ -490,10 +490,11 @@ const M_PROVIDER: usize = 200; // and on
 const M_MODEL_CHOICE: usize = 9500; // and on
 
 /// What `/` offers, in this order.
-const COMMANDS: [(&str, &str); 49] = [
+const COMMANDS: [(&str, &str); 50] = [
     ("/setup", "Go through the first setup again"),
     ("/report", "Write what can be sent about a problem"),
     ("/export", "Export this conversation as Markdown or JSON: /export [json]"),
+    ("/lock", "Lock encrypted conversations now"),
     ("/help", "How to use this app"),
     ("/status", "Version, model, folder and connection"),
     ("/about", "Which versions these are"),
@@ -6490,6 +6491,7 @@ impl App {
             "help" => self.set_panel(Panel::Help),
             "report" => self.write_report(),
             "export" => self.export_conversation(argument.trim()),
+            "lock" => self.lock_conversations(false),
             "about" => self.set_panel(Panel::About),
             "status" => {
                 let straydog = engine::find(&self.settings);
@@ -11867,6 +11869,36 @@ impl App {
             Ok(()) => self.say(&tf("Conversation exported to {0}.", &[&dest.display()])),
             Err(error) => self.say(&format!("{}: {error}", dest.display())),
         }
+    }
+
+    /// Locks encrypted conversations in memory, forgetting the cached DEK and hiding visible transcript content.
+    unsafe fn lock_conversations(&mut self, automatic: bool) {
+        if self.crypt.keystore.is_none() {
+            if !automatic {
+                self.say(t("Conversations are not encrypted."));
+            }
+            return;
+        }
+        if self.running {
+            if !automatic {
+                self.say(t("Wait until the current turn finishes before locking."));
+            }
+            return;
+        }
+        if let Some(cipher) = self.crypt.cipher.take() {
+            conversation_key::forget(cipher.fingerprint());
+            drop(cipher);
+        }
+        self.policy.set_locked();
+        if let Some(current) = self.current_session.take() {
+            self.crypt.resume = Some(current);
+        }
+        self.shown.clear();
+        self.last_answer.clear();
+        set_text(self.transcript, "");
+        self.all_sessions.clear();
+        self.fill_side();
+        self.set_panel(Panel::Unlock);
     }
 
     unsafe fn write_report(&mut self) {
@@ -18640,7 +18672,16 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             app.tray_add();
             0
         }
+        0x02B1 => {
+            // WM_WTSSESSION_CHANGE: lock encrypted conversations on Windows screen lock when the key is not remembered on this PC.
+            const WTS_SESSION_LOCK: usize = 0x7;
+            if wparam == WTS_SESSION_LOCK && should_auto_lock(app.crypt.keystore.is_some(), app.crypt.cipher.is_some(), app.crypt.remember, app.running) {
+                app.lock_conversations(true);
+            }
+            0
+        }
         WM_DESTROY => {
+            wts_session_notify(window, false);
             app.search_generation.fetch_add(1, Ordering::Relaxed);
             let data = app.tray_data();
             Shell_NotifyIconW(NIM_DELETE, &data);
@@ -20249,6 +20290,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         }
 
         crate::frametrace::start();
+        wts_session_notify(window, true);
         // A window that answers is little work, and the engine loses none of its speed to it: it should not have to wait for a core behind threads that would take them all.
         windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL);
         let mut message: MSG = std::mem::zeroed();
@@ -20404,6 +20446,32 @@ fn anthropic_client(provider: &ProviderConfig) -> Result<(Anthropic, String, u64
     let model = if provider.model.is_empty() { anthropic::DEFAULT_MODEL.to_string() } else { provider.model.clone() };
     let (window, max_out) = client.model_limits(&model)?;
     Ok((client.with_max_tokens(max_out), model, window))
+}
+
+/// Whether locking the Windows screen should automatically lock encrypted conversations in memory.
+fn should_auto_lock(has_keystore: bool, unlocked: bool, remembered: bool, running: bool) -> bool {
+    has_keystore && unlocked && !remembered && !running
+}
+
+/// Registers or unregisters `WM_WTSSESSION_CHANGE` notifications via `wtsapi32.dll` so screen-lock events can auto-lock conversations.
+unsafe fn wts_session_notify(window: HWND, register: bool) {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    let lib = LoadLibraryW(wide("wtsapi32.dll").as_ptr());
+    if lib.is_null() {
+        return;
+    }
+    if register {
+        if let Some(proc) = GetProcAddress(lib, b"WTSRegisterSessionNotification\0".as_ptr()) {
+            let f: unsafe extern "system" fn(HWND, u32) -> i32 = std::mem::transmute(proc);
+            const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+            let _ = f(window, NOTIFY_FOR_THIS_SESSION);
+        }
+    } else if let Some(proc) = GetProcAddress(lib, b"WTSUnRegisterSessionNotification\0".as_ptr()) {
+        let f: unsafe extern "system" fn(HWND) -> i32 = std::mem::transmute(proc);
+        let _ = f(window);
+    }
+    FreeLibrary(lib);
 }
 
 /// Formats token counts compactly without showing `0K` for non-zero counts under 1,000.
@@ -22179,6 +22247,11 @@ mod tests {
         let path = r"C:\Users\Ada\Projects\long\nested\directory\file.rs";
         let cut = crate::render::cut_path(path, &mut |s| s.chars().count() <= 24);
         assert!(cut.chars().count() <= 24 && cut.ends_with(r"\file.rs") && cut.contains("..."), "{cut}");
+
+        assert!(should_auto_lock(true, true, false, false));
+        assert!(!should_auto_lock(true, true, true, false), "remembered key stays unlocked");
+        assert!(!should_auto_lock(true, true, false, true), "active turn is not interrupted");
+        assert!(!should_auto_lock(false, false, false, false));
     }
 }
 

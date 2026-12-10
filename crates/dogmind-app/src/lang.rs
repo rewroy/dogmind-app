@@ -1456,6 +1456,9 @@ const JA: &[(&str, &str)] = &[
     ("Export this conversation as Markdown or JSON: /export [json]", "この会話を Markdown または JSON で書き出す: /export [json]"),
     ("There is no saved conversation to export yet.", "書き出せる保存済みの会話がまだありません。"),
     ("Conversation exported to {0}.", "会話を {0} に書き出しました。"),
+    ("Lock encrypted conversations now", "暗号化された会話を今すぐロックする"),
+    ("Conversations are not encrypted.", "会話は暗号化されていません。"),
+    ("Wait until the current turn finishes before locking.", "現在の応答が終わってからロックしてください。"),
 ];
 
 pub const HELP_JA: &str = "# はじめに
