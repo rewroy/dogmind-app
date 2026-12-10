@@ -57,6 +57,15 @@ pub const WORDS: [&str; 18] = [NO_VISION, SERVER_GONE, SERVER_OUT_OF_MEMORY, ENG
 /// Every message above that begins one.
 pub const OPENINGS: [&str; 3] = [SERVER_ERROR, REFUSED, NO_ANSWER];
 
+/// Each GPU a Straydog server's `/v1/models` lists under `meta.placement.gpu.devices` once it is ready, as its number and the bytes allocated
+/// there: nothing for a server that lists none.
+pub fn gpus_held_in(models: &Value) -> Vec<(usize, u64)> {
+    let devices = models.pointer("/data/0/meta/placement/gpu/devices").and_then(Value::as_array);
+    devices.into_iter().flatten()
+        .filter_map(|device| Some((usize::try_from(device.get("device")?.as_u64()?).ok()?, device.get("allocated_bytes")?.as_u64()?)))
+        .collect()
+}
+
 /// Whether a line says memory ran short: the words of an allocation that failed, or Straydog's own budget of graphics memory spent
 /// ("Straydog VRAM budget exceeded (364.5 MiB asked, 97.3 MiB of 9728.0 MiB left)"), which stops a load before the card does.
 fn says_out_of_memory(said: &str) -> bool {
@@ -1102,6 +1111,14 @@ impl Client {
         self.describe_within(ANSWER_WITHIN)
     }
 
+    /// What a Straydog server holds of each GPU's memory, as its `/v1/models` says once it is ready: the GPU's number and the bytes it has
+    /// allocated there ([`gpus_held_in`]). Empty while it loads, and from a server that says nothing of its GPUs.
+    pub fn gpus_held(&self) -> Result<Vec<(usize, u64)>, String> {
+        let cancel = AtomicBool::new(false);
+        let (_, models) = self.get_json(&self.base.join("models"), &cancel, Duration::from_secs(5)).map_err(|failure| self.no_answer(failure))?;
+        Ok(gpus_held_in(&models))
+    }
+
     /// Each of its two questions has `within` for its answer.
     fn describe_within(&self, within: Duration) -> Result<ServerInfo, String> {
         let cancel = AtomicBool::new(false);
@@ -1186,6 +1203,19 @@ impl ServerInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gpus_a_ready_straydog_holds_come_from_its_placement() {
+        let models = json!({"object": "list", "data": [{"id": "Inkling-2-Mini", "owned_by": "straydog", "meta": {"ready": true, "placement": {"gpu": {
+            "allocated_bytes": 20_401_094_656u64, "devices": [{"device": 0, "allocated_bytes": 10_200_547_328u64, "budget_bytes": 10_200_547_328u64},
+                                                         {"device": 1, "allocated_bytes": 10_200_547_328u64}]}}}}]});
+        assert_eq!(gpus_held_in(&models), [(0, 10_200_547_328), (1, 10_200_547_328)]);
+        // (still loading: no placement yet, and a server that is not Straydog says nothing of its GPUs)
+        assert!(gpus_held_in(&json!({"data": [{"id": "x", "meta": {"ready": false}}]})).is_empty());
+        assert!(gpus_held_in(&json!({"data": [{"id": "gpt"}]})).is_empty());
+        // (a device that does not say how much it holds is left out)
+        assert_eq!(gpus_held_in(&json!({"data": [{"meta": {"placement": {"gpu": {"devices": [{"device": 0}, {"device": 1, "allocated_bytes": 5}]}}}}]})), [(1, 5)]);
+    }
 
     /// A server on the internet (a cloud's API) reads more at once; one on this machine or the person's network does not, by name or by address.
     #[test]

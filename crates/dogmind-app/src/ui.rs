@@ -6273,7 +6273,7 @@ impl App {
                 Some(straydog) => {
                     let poster = self.poster.clone();
                     std::thread::spawn(move || {
-                        let size = engine::load_catalog(&straydog).ok().and_then(|catalog| catalog.entries.into_iter().find(|entry| entry.is(&installed.bundle))).and_then(|entry| entry.vision_bytes);
+                        let size = engine::load_catalog(&straydog, None).ok().and_then(|catalog| catalog.entries.into_iter().find(|entry| entry.is(&installed.bundle))).and_then(|entry| entry.vision_bytes);
                         poster.send(Note::VisionSize(size));
                     });
                 }
@@ -9746,8 +9746,8 @@ impl App {
                 };
                 // Whether it can, which takes a look at the GPU: the row changes when that has been done.
                 if let Some(straydog) = straydog.clone().filter(|_| !model_ready) {
-                    let poster = self.poster.clone();
-                    std::thread::spawn(move || { let said = engine::load_catalog(&straydog); poster.send(Note::Catalog(straydog, said)) });
+                    let (poster, port) = (self.poster.clone(), self.engine.as_ref().map(|engine| engine.port));
+                    std::thread::spawn(move || { let said = engine::load_catalog(&straydog, engine::held_by_engine(port).as_deref()); poster.send(Note::Catalog(straydog, said)) });
                 }
                 self.list_rows = vec![
                     ListRow { title: t("On this PC, with Straydog").into(), detail: this_pc.into(), active: false },
@@ -10131,8 +10131,9 @@ impl App {
                             None if !self.setting_up => self.panel_log = t("Asking Straydog...").into(),
                             None => {}
                         }
-                        let poster = self.poster.clone();
-                        std::thread::spawn(move || { let said = engine::load_catalog(&straydog); poster.send(Note::Catalog(straydog, said)) });
+                        // (what this app's running engine holds of the card counts as free: it stops for a model chosen here)
+                        let (poster, port) = (self.poster.clone(), self.engine.as_ref().map(|engine| engine.port));
+                        std::thread::spawn(move || { let said = engine::load_catalog(&straydog, engine::held_by_engine(port).as_deref()); poster.send(Note::Catalog(straydog, said)) });
                     }
                     None => self.panel_log = engine::not_found_words().into(),
                 }
@@ -11784,7 +11785,7 @@ impl App {
         std::thread::spawn(move || {
             let about = match engine::find(&settings) {
                 None => "straydog.exe not found".to_string(),
-                Some(straydog) => match engine::load_catalog(&straydog) {
+                Some(straydog) => match engine::load_catalog(&straydog, None) {
                     Ok(catalog) => format!("{}{}", catalog.machine, catalog.refusal.map_or(String::new(), |refusal| format!("  ({})", refusal.short()))),
                     Err(error) => error,
                 },
@@ -19912,7 +19913,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         // (asked once behind the start, for the models page to open on it: the first run of a new engine takes Windows' look at it, a second or more)
         if let Some(straydog) = engine::find(&app.settings) {
             let poster = app.poster.clone();
-            std::thread::spawn(move || { let said = engine::load_catalog(&straydog); poster.send(Note::Catalog(straydog, said)) });
+            std::thread::spawn(move || { let said = engine::load_catalog(&straydog, None); poster.send(Note::Catalog(straydog, said)) });
         }
         SetTimer(window, TIMER_UPDATE, 5000, None);
         SetTimer(window, TIMER_RELEASES, FIRST_RELEASE_LOOK_MS, None);

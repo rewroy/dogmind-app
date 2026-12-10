@@ -586,15 +586,38 @@ pub fn not_found_short() -> &'static str {
     if started_inside_a_zip() { t("Started from inside the zip: extract it first") } else { t("straydog.exe is not beside this app") }
 }
 
-/// What Straydog can run here. For another thread: it looks at the GPU, which takes a moment.
-pub fn load_catalog(straydog: &Path) -> Result<Catalog, String> {
+/// What `setup --list --held` is told of the memory this app's engine holds ([`Client::gpus_held`]): GiB a GPU, in the order of the
+/// GPUs' numbers up to the last it uses, 0 for one it does not; None when it holds none. Setup counts that memory as free, as it is once
+/// the engine stops for another model, and the list shown while a conversation runs does not call every model too big for the card.
+pub fn held_argument(held: &[(usize, u64)]) -> Option<String> {
+    let last = held.iter().filter(|(_, bytes)| *bytes > 0).map(|(device, _)| *device).max()?;
+    let mut each = vec![0u64; last + 1];
+    for &(device, bytes) in held.iter().filter(|(device, _)| *device <= last) {
+        each[device] += bytes;
+    }
+    let gib = |bytes: u64| if bytes == 0 { "0".to_string() } else { format!("{:.2}", bytes as f64 / (1u64 << 30) as f64) };
+    Some(each.into_iter().map(gib).collect::<Vec<_>>().join(","))
+}
+
+/// [`held_argument`] for this app's own engine on `port`, asked now: None with no engine, or one that does not say (still loading, or older).
+pub fn held_by_engine(port: Option<u16>) -> Option<String> {
+    held_argument(&client(port?).gpus_held().ok()?)
+}
+
+/// What Straydog can run here, `held` ([`held_argument`]) counted as free where this Straydog takes it. For another thread: it looks at
+/// the GPU, which takes a moment.
+pub fn load_catalog(straydog: &Path, held: Option<&str>) -> Result<Catalog, String> {
     let run = |args: &[&str]| {
         let mut command = Command::new(straydog);
         command.args(args).stdin(Stdio::null());
         hidden(&mut command);
         command.output().map_err(|error| start_failure(straydog, &error))
     };
-    let listed = run(&["setup", "--list"])?;
+    let mut list = vec!["setup", "--list"];
+    if let Some(held) = held.filter(|_| setup_takes(straydog, "--held")) {
+        list.extend(["--held", held]);
+    }
+    let listed = run(&list)?;
     if let Some(why) = why_it_did_not_begin(listed.status.code()) {
         return Err(why);
     }
@@ -1386,6 +1409,22 @@ pub fn run_setup(straydog: &Path, args: &[String], lines: &Sender<SetupLine>, wa
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn what_the_engine_holds_is_told_a_gpu_at_a_time_in_the_order_of_their_numbers() {
+        const GIB: u64 = 1 << 30;
+        // (nothing held, or nothing said: setup is not told)
+        assert_eq!(held_argument(&[]), None);
+        assert_eq!(held_argument(&[(0, 0)]), None);
+        assert_eq!(held_argument(&[(0, 9 * GIB + GIB / 2)]).as_deref(), Some("9.50"));
+        // (the second GPU alone: the first is there, and holds nothing of this engine's)
+        assert_eq!(held_argument(&[(1, 9 * GIB + GIB / 2)]).as_deref(), Some("0,9.50"));
+        assert_eq!(held_argument(&[(1, 12 * GIB), (0, 14 * GIB)]).as_deref(), Some("14.00,12.00"));
+        // (a GPU after the last that holds anything is left out, as one it does not use)
+        assert_eq!(held_argument(&[(0, 3 * GIB), (1, 0)]).as_deref(), Some("3.00"));
+        // With no engine there is nothing to ask.
+        assert_eq!(held_by_engine(None), None);
+    }
 
     /// The quantizations of the bundles an entry list has, and the names it shows.
     fn quants(entries: &[CatalogEntry]) -> Vec<&str> {
