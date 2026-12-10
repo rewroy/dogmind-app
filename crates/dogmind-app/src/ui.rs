@@ -12496,6 +12496,10 @@ impl App {
             self.start_drafter_off(&installed);
             return;
         };
+        // (a drafter chosen again: what the panel said when it was turned off is no longer so)
+        if !self.panel_problem {
+            self.panel_log.clear();
+        }
         // (an MTP layer in the model's own file: nothing to fetch, the settings name the model's folder and the engine starts again with it)
         if in_model && kind == drafter::DrafterKind::Mtp {
             match drafter::turn_on(&engine::config_path(&self.folder), &installed.model, kind) {
