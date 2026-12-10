@@ -57,9 +57,11 @@ pub const WORDS: [&str; 18] = [NO_VISION, SERVER_GONE, SERVER_OUT_OF_MEMORY, ENG
 /// Every message above that begins one.
 pub const OPENINGS: [&str; 3] = [SERVER_ERROR, REFUSED, NO_ANSWER];
 
+/// Whether a line says memory ran short: the words of an allocation that failed, or Straydog's own budget of graphics memory spent
+/// ("Straydog VRAM budget exceeded (364.5 MiB asked, 97.3 MiB of 9728.0 MiB left)"), which stops a load before the card does.
 fn says_out_of_memory(said: &str) -> bool {
     let lower = said.to_lowercase();
-    lower.contains("out of memory") || (lower.contains("memory") && lower.contains("not enough"))
+    lower.contains("out of memory") || (lower.contains("memory") && lower.contains("not enough")) || lower.contains("vram budget exceeded")
 }
 
 /// The words for a server that has gone, from what it last said.
@@ -1874,6 +1876,11 @@ mod tests {
         // What the load of an engine says, in `/health`.
         let Health::Failed(text) = health_at("500 Internal Server Error", r#"{"status": "error", "error": {"message": "Straydog's worker exited (exit code 0xC0000017 STATUS_NO_MEMORY: out of memory)", "type": "server_error"}}"#) else { panic!("failed") };
         assert_eq!((sentence_of(&text), line_under(&text)), (START_OUT_OF_MEMORY, Some("Straydog's worker exited (exit code 0xC0000017 STATUS_NO_MEMORY: out of memory)")));
+        // (Straydog's budget of graphics memory spent stops a load as an allocation would, and is told as one)
+        let budget = "Straydog failed to start (Straydog GPU: Straydog VRAM budget exceeded (364.5 MiB asked, 97.3 MiB of 9728.0 MiB left)); see the server log and restart the server";
+        let Health::Failed(text) = health_at("500 Internal Server Error", r#"{"status": "error", "error": {"message": "Straydog failed to start (Straydog GPU: Straydog VRAM budget exceeded (364.5 MiB asked, 97.3 MiB of 9728.0 MiB left)); see the server log and restart the server", "type": "server_error"}}"#) else { panic!("failed") };
+        assert_eq!((sentence_of(&text), line_under(&text)), (START_OUT_OF_MEMORY, Some(budget)));
+        assert_eq!(gone_words(budget), SERVER_OUT_OF_MEMORY);
         let Health::Failed(text) = health_at("500 Internal Server Error", r#"{"status": "error", "error": {"message": "the GPU stopped responding", "type": "server_error"}}"#) else { panic!("failed") };
         assert_eq!((sentence_of(&text), line_under(&text)), (START_FAILED, Some("the GPU stopped responding")));
         // ...and with nothing in it to show, only the sentence.

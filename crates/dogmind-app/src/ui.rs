@@ -13430,6 +13430,18 @@ impl App {
         self.layout();
     }
 
+    /// An engine that did not start, said on the models page too while it is open: a setup there starts the engine, and the conversation the
+    /// failure is told in is behind the page, where the setup's last line and "starts when you write" were all that showed.
+    unsafe fn start_failure_on_models_page(&mut self, words: &str, said: Option<&str>) {
+        if self.panel == Panel::Models {
+            let text = match said {
+                Some(said) => format!("{}\n{}", words.trim_end(), said.trim_end()),
+                None => words.trim_end().to_string(),
+            };
+            self.problem_in_panel(&text);
+        }
+    }
+
     unsafe fn mcp_servers_imported(&mut self, argument: &str) -> String {
         let Some(home) = std::env::var_os("USERPROFILE") else { return t("The user profile could not be located.").into() };
         match mcp_import(Path::new(&home), dogmind_agent::codex::configured_home().as_deref(), &self.folder.join("mcp.json"), argument) {
@@ -15199,6 +15211,7 @@ impl App {
                         self.append(said, Style::Said);
                     }
                 }
+                self.start_failure_on_models_page(&words, said.as_deref());
                 keep_server_line(&self.folder, &self.leaving, &error);
                 // (a key refused or an address that is not one will not put itself right: what was written goes back, to be sent when the settings have been seen to)
                 if self.connect_failed && !self.queued.is_empty() && llm::sentence_of(&error) != llm::KEY_REFUSED && llm::sentence_of(&error) != llm::NOT_FOUND {
@@ -17624,9 +17637,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                         // (never ready, what it said is all a person has to go on: a driver, a folder it could not open)
                         let (words, said) = if never_ready && llm::gone_words(&reason) == llm::SERVER_GONE { (tf("the engine did not start: {0}", &[&engine::in_plain_words(&reason)]), None) } else { lang::failure_parts(&told, true) };
                         app.append(&format!("{words}\n"), Style::Bad);
-                        if let Some(said) = said {
+                        if let Some(said) = &said {
                             app.append(&format!("{said}\n"), Style::Said);
                         }
+                        app.start_failure_on_models_page(&words, said.as_deref());
                     }
                     keep_server_line(&app.folder, &app.leaving, &told);
                     app.update_status();
