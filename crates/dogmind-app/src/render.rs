@@ -60,7 +60,7 @@ struct Engine {
     collection: Option<IDWriteFontCollection>,
     fallback: Option<IDWriteFontFallback>,
     target: Option<ID2D1DCRenderTarget>,
-    formats: HashMap<(String, u32, u32), IDWriteTextFormat>,
+    formats: HashMap<(String, u32, u32, bool), IDWriteTextFormat>,
     round: Option<ID2D1StrokeStyle>,
 }
 
@@ -148,11 +148,12 @@ impl Engine {
     }
 
     unsafe fn format(&mut self, face: &Face) -> windows::core::Result<IDWriteTextFormat> {
-        let key = (face.family.clone(), face.weight, (face.size * 100.0) as u32);
+        let jp = crate::lang::is_japanese();
+        let key = (face.family.clone(), face.weight, (face.size * 100.0) as u32, jp);
         if let Some(format) = self.formats.get(&key) {
             return Ok(format.clone());
         }
-        let locale = if crate::lang::is_japanese() { "ja-jp" } else { "en-us" };
+        let locale = if jp { "ja-jp" } else { "en-us" };
         let format = self.write.CreateTextFormat(&HSTRING::from(face.family.as_str()), self.collection.as_ref(), DWRITE_FONT_WEIGHT(face.weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, face.size, &HSTRING::from(locale))?;
         if let (Some(fallback), Ok(newer)) = (&self.fallback, format.cast::<IDWriteTextFormat1>()) {
             newer.SetFontFallback(fallback)?;
@@ -313,14 +314,26 @@ pub fn cut_path(text: &str, fits: &mut dyn FnMut(&str) -> bool) -> String {
     }
     let chars: Vec<char> = text.chars().collect();
     let tail = chars.iter().rposition(|&c| c == '\\' || c == '/').unwrap_or(0);
-    let mut head = tail;
-    loop {
-        let tried: String = chars[..head].iter().copied().chain("...".chars()).chain(chars[tail..].iter().copied()).collect();
-        if head == 0 || fits(&tried) {
-            return tried;
-        }
-        head -= 1;
+    let make = |head: usize| -> String {
+        chars[..head].iter().copied().chain("...".chars()).chain(chars[tail..].iter().copied()).collect()
+    };
+    if tail == 0 {
+        return make(0);
     }
+    // Binary search for the largest prefix length in 0..=tail that fits.
+    let (mut lo, mut hi) = (0usize, tail);
+    let mut best = make(0);
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        let tried = make(mid);
+        if fits(&tried) {
+            best = tried;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
 }
 
 /// `text` in `area`, as GDI's `DrawTextW` would put it with these flags, in colour where the font has colour (emoji). False: not drawn.
@@ -652,11 +665,12 @@ pub struct TermScene {
 impl Engine {
     /// The format of a terminal's text: its family at the size tuned, in the weight and style asked for.
     unsafe fn terminal_format(&mut self, font: &TermFont, bold: bool, italic: bool) -> windows::core::Result<IDWriteTextFormat> {
-        let key = (format!("{}\u{1}{}", font.family, italic), if bold { 700 } else { 400 }, (font.size * 100.0) as u32);
+        let jp = crate::lang::is_japanese();
+        let key = (format!("{}\u{1}{}", font.family, italic), if bold { 700 } else { 400 }, (font.size * 100.0) as u32, jp);
         if let Some(format) = self.formats.get(&key) {
             return Ok(format.clone());
         }
-        let locale = if crate::lang::is_japanese() { "ja-jp" } else { "en-us" };
+        let locale = if jp { "ja-jp" } else { "en-us" };
         let style = if italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL };
         let format = self.write.CreateTextFormat(&HSTRING::from(font.family.as_str()), self.collection.as_ref(), DWRITE_FONT_WEIGHT(key.1 as i32), style, DWRITE_FONT_STRETCH_NORMAL, font.size, &HSTRING::from(locale))?;
         if let (Some(fallback), Ok(newer)) = (&self.fallback, format.cast::<IDWriteTextFormat1>()) {

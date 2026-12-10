@@ -241,7 +241,7 @@ pub fn next_change(starts: &[usize], top: usize, forward: bool) -> Option<usize>
 
 /// How wide the longest line is, in half-width characters.
 pub fn longest(rows: &[Row]) -> usize {
-    rows.iter().map(|row| row.runs.iter().flat_map(|(text, _)| text.chars()).map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<usize>()).max().unwrap_or(0)
+    rows.iter().map(|row| row.runs.iter().flat_map(|(text, _)| text.chars()).map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)).sum::<usize>()).max().unwrap_or(0)
 }
 
 /// How many digits the largest line number has, for the gutter's width.

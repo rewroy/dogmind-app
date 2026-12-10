@@ -414,9 +414,9 @@ fn one_line(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
-/// A character's room in half-widths.
+/// A character's display width in terminal/table columns.
 fn char_width(c: char) -> usize {
-    if u32::from(c) >= 0x1100 { 2 } else { 1 }
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
 }
 
 fn width(text: &str) -> usize {

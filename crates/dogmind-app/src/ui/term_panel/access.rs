@@ -63,7 +63,22 @@ fn kind_of(unit: u16) -> Kind {
 fn unit_around(text: &[u16], at: usize, unit: TextUnit) -> (usize, usize) {
     let at = at.min(text.len());
     match unit {
-        TextUnit_Character => (at.min(text.len().saturating_sub(1)), (at + 1).min(text.len())),
+        TextUnit_Character => {
+            if text.is_empty() {
+                (0, 0)
+            } else {
+                let mut start = at.min(text.len() - 1);
+                if (0xDC00..=0xDFFF).contains(&text[start]) && start > 0 && (0xD800..=0xDBFF).contains(&text[start - 1]) {
+                    start -= 1;
+                }
+                let end = if (0xD800..=0xDBFF).contains(&text[start]) && start + 1 < text.len() && (0xDC00..=0xDFFF).contains(&text[start + 1]) {
+                    start + 2
+                } else {
+                    start + 1
+                };
+                (start, end)
+            }
+        }
         TextUnit_Word => {
             let (line_start, line_end) = line_around(text, at);
             if at >= line_end {
@@ -494,5 +509,19 @@ mod tests {
     #[test]
     fn japanese_is_two_cells_and_one_character() {
         assert!(wide('日') && wide('あ') && wide('ア') && !wide('a') && !wide('1'));
+    }
+
+    #[test]
+    fn character_unit_keeps_utf16_surrogate_pairs_whole() {
+        let words = "a😀b";
+        let data = text(words);
+        // 'a' at 0, '😀' at 1..3, 'b' at 3..4
+        assert_eq!(unit_around(&data, 0, TextUnit_Character), (0, 1));
+        assert_eq!(unit_around(&data, 1, TextUnit_Character), (1, 3));
+        assert_eq!(unit_around(&data, 2, TextUnit_Character), (1, 3));
+        assert_eq!(taken(words, unit_around(&data, 1, TextUnit_Character)), "😀");
+        assert_eq!(taken(words, unit_around(&data, 2, TextUnit_Character)), "😀");
+        assert_eq!(step(&data, 0, TextUnit_Character, 2), (3, 2));
+        assert_eq!(step(&data, 3, TextUnit_Character, -1), (1, -1));
     }
 }

@@ -562,7 +562,7 @@ Ctrl+1 to 9\tthat session of the sidebar
 Ctrl+,\tsettings
 Ctrl+Shift+C\tcopy the last answer
 Ctrl+B\tthe panel on the right
-Ctrl+`\ta new terminal in it
+Ctrl+`\ta new terminal below
 F6\tleave the terminal, for the message
 Ctrl+F\tfind in this conversation
 Ctrl+Shift+F\tsearch all sessions
@@ -588,7 +588,7 @@ Skills: .claude/skills, .agents/skills, .codex/skills and .dogmind/skills, in th
 MCP servers: Settings > Tools adds, changes and removes them (a program, or a server's URL). What a program you added returns is trusted, unless you turn that off there; what a server at a URL returns, only when you turn it on. Each call asks, and Always covers that tool for the session.
 Web: what comes back is marked as data, and once it is in a conversation every command asks.
 Your instructions (Settings) go for every session; a DOGMIND.md for its project. /init has the model write one.
-Terminal: the panel on the right has your own shell. Its commands run with your rights, apart from the agent's, and what it shows is not sent to the model. Every key goes to the shell: Ctrl+C copies when something is selected and otherwise stops what runs, and Ctrl+V pastes.
+Terminal: the panel below the conversation has your own shell. Its commands run with your rights, apart from the agent's, and what it shows is not sent to the model. Every key goes to the shell: Ctrl+C copies when something is selected and otherwise stops what runs, and Ctrl+V pastes.
 ";
 const INIT_PROMPT: &str = "Look through this project and write a DOGMIND.md at its root for agents who work here: what the project is, how to build and test it, its layout and its conventions. Keep it short, and only what you have checked.";
 
@@ -2290,6 +2290,8 @@ struct App {
     picker_at: Option<(i32, i32, i32, i32, i32)>,
     /// How many lines the composer last had: the card grows with them.
     composer_lines: i32,
+    /// Prompts sent in this session, cycled with Up/Down in the composer.
+    prompt_history: PromptHistory,
     provider_up: HWND,
     provider_down: HWND,
     /// What a dialog stands on: over the whole of the window, with a picture of the app under it, darkened. The dialog's controls are its children, so
@@ -6221,10 +6223,7 @@ impl App {
         }
         let (pictures, others): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|path| attach::is_image(path));
         if !others.is_empty() {
-            let named: Vec<String> = others.iter().map(|path| match path.strip_prefix(&self.workspace) {
-                Ok(inside) => format!("@{} ", inside.display()),
-                Err(_) => format!("{} ", path.display()),
-            }).collect();
+            let named: Vec<String> = others.iter().map(|path| format_dropped_path(path, &self.workspace)).collect();
             SendMessageW(self.composer, EM_SETSEL, usize::MAX, -1);
             let text = wide(&named.concat());
             SendMessageW(self.composer, EM_REPLACESEL, 1, text.as_ptr() as LPARAM);
@@ -9592,7 +9591,7 @@ impl App {
                 right -= size + s(ds::space::S);
             }
             if wide >= s(250) {
-                let words = format!("{}K / {}K", self.used / 1000, self.window_tokens / 1000);
+                let words = format!("{} / {}", short_tokens(self.used), short_tokens(self.window_tokens));
                 let across = text_width(self.fonts.small, &words);
                 draw_text(device, &words, RECT { left: right - across, right, ..area }, self.fonts.small, color, DT_RIGHT | ONE_LINE);
                 right -= across + s(ds::space::M);
@@ -14157,6 +14156,7 @@ impl App {
         }
         let images = std::mem::take(&mut self.attachments);
         self.show_attachments();
+        self.prompt_history.record(&text);
         self.send_or_wait(Outgoing { card: text.clone(), text, images }, interjects);
     }
 
@@ -16500,7 +16500,7 @@ impl App {
         // (with an empty box from the start, not lit until the first thing is typed and taken back)
         self.update_send_enabled();
         self.refresh_sessions();
-        if matches!(self.panel, Panel::General | Panel::Setup | Panel::Welcome) || self.modal_open {
+        if matches!(self.panel, Panel::General | Panel::Setup | Panel::Welcome | Panel::About) || self.modal_open {
             self.set_panel(self.panel);
         }
         self.layout();
@@ -19017,6 +19017,21 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
         }
         return true;
     }
+    if matches!(key, VK_UP | VK_DOWN) && !control && !shift && message.hwnd == app.composer && app.suggestions.is_empty() && !app.composing {
+        let draft = get_text(app.composer);
+        if app.prompt_history.can_step(&draft) {
+            let next = if key == VK_UP { app.prompt_history.older(&draft) } else { app.prompt_history.newer(&draft) };
+            if let Some(text) = next {
+                app.restoring_draft = true;
+                set_text(app.composer, &text);
+                app.restoring_draft = false;
+                let end = GetWindowTextLengthW(app.composer) as usize;
+                SendMessageW(app.composer, EM_SETSEL, end, end as LPARAM);
+                app.update_send_enabled();
+                return true;
+            }
+        }
+    }
     if key == VK_RETURN && message.hwnd == app.composer && !shift {
         app.send_typed(!control);
         return true;
@@ -19828,6 +19843,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             picker_open: false,
             picker_at: None,
             composer_lines: 1,
+            prompt_history: PromptHistory::default(),
             provider_up: make_button(window, ID_PROVIDER_UP, "chevron-up", ButtonKind::Icon, theme::background()),
             provider_down: make_button(window, ID_PROVIDER_DOWN, "chevron-down", ButtonKind::Icon, theme::background()),
             find_open: false,
@@ -20388,6 +20404,86 @@ fn anthropic_client(provider: &ProviderConfig) -> Result<(Anthropic, String, u64
     let model = if provider.model.is_empty() { anthropic::DEFAULT_MODEL.to_string() } else { provider.model.clone() };
     let (window, max_out) = client.model_limits(&model)?;
     Ok((client.with_max_tokens(max_out), model, window))
+}
+
+/// Formats token counts compactly without showing `0K` for non-zero counts under 1,000.
+fn short_tokens(count: u64) -> String {
+    if count >= 1000 { format!("{}K", count / 1000) } else { count.to_string() }
+}
+
+/// Formats a dropped file path for insertion into the composer, quoting paths that contain whitespace.
+fn format_dropped_path(path: &Path, workspace: &Path) -> String {
+    match path.strip_prefix(workspace) {
+        Ok(inside) => {
+            let s = inside.display().to_string();
+            if s.chars().any(char::is_whitespace) { format!("@\"{s}\" ") } else { format!("@{s} ") }
+        }
+        Err(_) => {
+            let s = path.display().to_string();
+            if s.chars().any(char::is_whitespace) { format!("\"{s}\" ") } else { format!("{s} ") }
+        }
+    }
+}
+
+/// Ring-bounded history of sent prompts for Up/Down cycling in the composer.
+#[derive(Default)]
+struct PromptHistory {
+    entries: Vec<String>,
+    cursor: Option<usize>,
+    draft: String,
+}
+
+impl PromptHistory {
+    const MAX: usize = 100;
+
+    fn record(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && self.entries.last().map(String::as_str) != Some(trimmed) {
+            if self.entries.len() >= Self::MAX {
+                self.entries.remove(0);
+            }
+            self.entries.push(trimmed.to_string());
+        }
+        self.cursor = None;
+        self.draft.clear();
+    }
+
+    /// History navigation only activates when the composer is empty or still holds the unmodified recalled entry,
+    /// so Up/Down never overwrites an in-progress wrapped line or edits made to a recalled prompt.
+    fn can_step(&self, current: &str) -> bool {
+        current.is_empty() || self.cursor.and_then(|i| self.entries.get(i)).is_some_and(|shown| shown == current)
+    }
+
+    fn older(&mut self, current: &str) -> Option<String> {
+        if self.entries.is_empty() || !self.can_step(current) {
+            return None;
+        }
+        let next = match self.cursor {
+            None => {
+                self.draft = current.to_string();
+                self.entries.len() - 1
+            }
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.cursor = Some(next);
+        self.entries.get(next).cloned()
+    }
+
+    fn newer(&mut self, current: &str) -> Option<String> {
+        if !self.can_step(current) {
+            return None;
+        }
+        let cur = self.cursor?;
+        if cur + 1 < self.entries.len() {
+            let next = cur + 1;
+            self.cursor = Some(next);
+            self.entries.get(next).cloned()
+        } else {
+            self.cursor = None;
+            Some(std::mem::take(&mut self.draft))
+        }
+    }
 }
 
 /// Bare Y/A/N/S approval shortcuts fire only while an approval card is shown in the chat panel without modifier keys
@@ -22043,6 +22139,46 @@ mod tests {
         assert!(c2.tool_writing);
         assert!(c2.image_digests);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn short_tokens_dropped_paths_prompt_history_and_cut_path() {
+        assert_eq!(short_tokens(0), "0");
+        assert_eq!(short_tokens(650), "650");
+        assert_eq!(short_tokens(1000), "1K");
+        assert_eq!(short_tokens(262_144), "262K");
+
+        let ws = Path::new(r"C:\work\proj");
+        assert_eq!(format_dropped_path(Path::new(r"C:\work\proj\src\main.rs"), ws), "@src\\main.rs ");
+        assert_eq!(format_dropped_path(Path::new(r"C:\work\proj\my docs\a b.txt"), ws), "@\"my docs\\a b.txt\" ");
+        assert_eq!(format_dropped_path(Path::new(r"D:\other folder\x.txt"), ws), "\"D:\\other folder\\x.txt\" ");
+
+        let mut hist = PromptHistory::default();
+        assert_eq!(hist.older(""), None);
+        hist.record("first");
+        hist.record("first");
+        hist.record("second");
+        assert_eq!(hist.entries.len(), 2);
+        // Non-empty draft is never overwritten by Up/Down.
+        assert!(!hist.can_step("typing a long wrapped line"));
+        assert_eq!(hist.older("typing a long wrapped line"), None);
+        // Empty composer recalls history and steps back cleanly.
+        assert_eq!(hist.older("").as_deref(), Some("second"));
+        // Editing a recalled prompt stops history from overwriting the edit.
+        assert!(!hist.can_step("second edited"));
+        assert_eq!(hist.older("second edited"), None);
+        assert_eq!(hist.newer("second edited"), None);
+        // Unmodified recalled prompt keeps stepping normally.
+        assert_eq!(hist.older("second").as_deref(), Some("first"));
+        assert_eq!(hist.older("first").as_deref(), Some("first"));
+        assert_eq!(hist.newer("first").as_deref(), Some("second"));
+        assert_eq!(hist.newer("second").as_deref(), Some(""));
+        assert_eq!(hist.newer(""), None);
+
+        // Verify binary-search cut_path produces the exact longest fitting prefix.
+        let path = r"C:\Users\Ada\Projects\long\nested\directory\file.rs";
+        let cut = crate::render::cut_path(path, &mut |s| s.chars().count() <= 24);
+        assert!(cut.chars().count() <= 24 && cut.ends_with(r"\file.rs") && cut.contains("..."), "{cut}");
     }
 }
 

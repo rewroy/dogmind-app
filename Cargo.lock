@@ -313,6 +313,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "unicode-width",
  "webview2-com",
  "windows",
  "windows-core",
