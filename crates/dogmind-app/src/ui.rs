@@ -12405,6 +12405,12 @@ impl App {
         self.drafter_segments[..if offered { 3 } else { 2 }].to_vec()
     }
 
+    /// Whether this PC's own engine, running the model set up, said it left its DSpark drafter out (`ServerInfo::dspark_placed`).
+    fn dspark_left_out(&self) -> bool {
+        let embedded = self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded);
+        embedded && self.drafter_for_installed().is_some() && self.server_info.as_ref().and_then(|info| info.dspark_placed) == Some(false)
+    }
+
     /// Whether the row is about a model whose drafter is DSpark (DeepSeek-V4.1's, Inkling-2-Mini's): as the list says it, or the settings.
     fn dspark_row(&self) -> bool {
         let dspark = Some(drafter::DrafterKind::Dspark);
@@ -12434,6 +12440,11 @@ impl App {
             Some(drafter::DrafterKind::Dflash2) => tf("Faster-writing data ({0})", &[&engine::gb_file(self.dflash2_bytes())]),
             Some(drafter::DrafterKind::Mtp) if self.drafter_entry().is_some_and(|entry| entry.mtp_in_model) => t("Faster-writing data (built in)").to_string(),
             Some(drafter::DrafterKind::Mtp) => t("Faster-writing data (5 GB)").to_string(),
+            // (the engine that runs it said it left DSpark out, as a partly resident Inkling-2-Mini does: chosen, it is not drafting)
+            Some(drafter::DrafterKind::Dspark) if self.dspark_left_out() => match self.drafter_entry().and_then(|entry| entry.dspark_bytes) {
+                Some(bytes) => tf("Faster-writing data ({0}, not used on this PC)", &[&engine::gb_file(bytes)]),
+                None => t("Faster-writing data (not used on this PC)").to_string(),
+            },
             Some(drafter::DrafterKind::Dspark) => match self.drafter_entry().and_then(|entry| entry.dspark_bytes) {
                 Some(bytes) => tf("Faster-writing data ({0})", &[&engine::gb_file(bytes)]),
                 None => t("Faster-writing data").to_string(),

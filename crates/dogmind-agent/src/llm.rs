@@ -1192,7 +1192,15 @@ impl Client {
         let image_digests = flag("image_digests") == Some(true);
         let latest_reminder = flag("latest_reminder") == Some(true);
         let system_after_first = flag("system_after_first");
-        Ok(ServerInfo { model, models: models_list, context, straydog, vision, suppresses_letters, tool_writing, reasoning_off, image_digests, latest_reminder, system_after_first })
+        // (how the server placed the model's DSpark drafter: an object or true where it drafts, false or null where it left it out, as a partly resident
+        // Inkling-2-Mini does; nothing from a server that says nothing of it)
+        // (`meta.placement` is Straydog's summary of the start, the worker's own placement within it: `meta.placement.placement.dspark`)
+        let dspark_placed = meta.pointer("/placement/placement/dspark").map(|dspark| match dspark {
+            Value::Bool(placed) => *placed,
+            Value::Null => false,
+            _ => true,
+        });
+        Ok(ServerInfo { model, models: models_list, context, straydog, vision, suppresses_letters, tool_writing, reasoning_off, image_digests, latest_reminder, system_after_first, dspark_placed })
     }
 }
 
@@ -1233,6 +1241,8 @@ pub struct ServerInfo {
     /// Whether the model's template takes a system message after the first, where the server says (`/props`' `system_after_first`): none from a
     /// server that does not.
     pub system_after_first: Option<bool>,
+    /// Whether the server placed its model's DSpark drafter (`/v1/models` `meta.placement.dspark`): false where it left it out, none where it says nothing.
+    pub dspark_placed: Option<bool>,
 }
 
 impl ServerInfo {
@@ -2146,7 +2156,7 @@ mod tests {
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..n]);
                 let (status, body) = if head.starts_with("GET /sub/v1/models ") {
-                    ("200 OK", json!({"data": [{"id": "Qwen4-35B-A3B", "owned_by": "straydog", "meta": {"n_ctx": 131072, "vision": true, "tool_writing": true, "reasoning_off": true, "image_digests": true, "latest_reminder": true, "system_after_first": false, "suppress": [NOT_CP932_HAN]}}, {"id": "second-model"}]}).to_string())
+                    ("200 OK", json!({"data": [{"id": "Qwen4-35B-A3B", "owned_by": "straydog", "meta": {"n_ctx": 131072, "vision": true, "tool_writing": true, "reasoning_off": true, "image_digests": true, "latest_reminder": true, "system_after_first": false, "suppress": [NOT_CP932_HAN], "placement": {"speculative_drafts": 0, "placement": {"dspark": false}}}}, {"id": "second-model"}]}).to_string())
                 } else {
                     ("404 Not Found", "{}".to_string())
                 };
@@ -2160,6 +2170,7 @@ mod tests {
         assert_eq!(info.context, 131072);
         assert!(info.straydog && info.vision == Some(true) && info.tool_writing && info.reasoning_off && info.image_digests && info.latest_reminder && info.suppresses_letters);
         assert_eq!(info.system_after_first, Some(false));
+        assert_eq!(info.dspark_placed, Some(false), "a partly resident Inkling leaves DSpark out");
         client.reasoning_off = false;
         assert!(!client.close_thinking_once());
         assert!(!client.require_call_once());
