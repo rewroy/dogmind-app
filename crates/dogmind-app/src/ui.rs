@@ -12299,6 +12299,7 @@ impl App {
         let _ = handle.commands.send(Command::SetEffort(self.effort_to_send()));
         if let Some((provider, model, window)) = &self.provider {
             let _ = handle.commands.send(Command::Provider(provider.clone(), model.clone(), *window));
+            let _ = handle.commands.send(Command::ServedModel(self.served_model.clone()));
         }
         (handle, events)
     }
@@ -15156,14 +15157,17 @@ impl App {
                 self.vision = vision;
                 self.connection = if straydog { "ready · Straydog".into() } else { "ready".into() };
                 self.model = model.clone();
-                self.served_model = served;
+                self.served_model = served.clone();
                 self.window_tokens = window;
                 self.straydog = straydog;
+                // (each agent is told the model the server runs after the connection, which names it otherwise: what goes by the model, as its drafts' stop)
                 for parked in &self.parked {
                     let _ = parked.agent.commands.send(Command::Provider(provider.clone(), model.clone(), window));
+                    let _ = parked.agent.commands.send(Command::ServedModel(served.clone()));
                 }
                 self.provider = Some((provider.clone(), model.clone(), window));
                 let _ = self.agent.commands.send(Command::Provider(provider, model, window));
+                let _ = self.agent.commands.send(Command::ServedModel(served));
                 self.update_status();
                 self.send_effort();
                 if !self.attachments.is_empty() || self.queued.iter().any(|item| !item.images.is_empty()) {

@@ -183,6 +183,9 @@ pub enum Command {
     Resume(PathBuf),
     SetMode(Mode),
     SetEffort(Option<String>),
+    /// The model a Straydog server says it runs, where the connection's own name for it says nothing of it (one named "Straydog" serving
+    /// Inkling-2-Mini): what goes by the model, as whether its drafts are stopped ([`stops_drafts`]). None for a server that does not say.
+    ServedModel(Option<String>),
     SetSafeCommands(bool),
     SetWeb(WebSettings),
     /// Code Mode on or off: a conversation that has begun keeps the tools it began with.
@@ -884,6 +887,14 @@ fn close_cut_write(raw: &str) -> Option<(String, String, String)> {
 /// of more than `LONG_DRAFT_LINES` is stopped; after a stop, with its reasoning kept, one of `DRAFT_LINES_AFTER_STOP`. After the third, only a whole page
 /// (`WHOLE_PAGE_LINES`), once: unwatched, a real turn wrote a whole page of 101,903 characters in its reasoning (567 s) and then wrote it again with create_file.
 const MAX_DRAFTS_STOPPED: u32 = 3;
+
+/// Whether a draft in the reasoning of `model` (the one the server runs where it says) is stopped. Not Inkling-2-Mini's: stopped and asked again with no
+/// thinking and a call required, it took a tool its task had no use for, three times in a row (Blender's, for an HTML page it had decided to write as a file),
+/// and let go after the third stop it wrote that page whole and right; the code it had written in its reasoning was typed again at 106 tok/s, its drafts
+/// mostly taken (15,624 tokens, 68% of them).
+fn stops_drafts(model: &str) -> bool {
+    !model.to_ascii_lowercase().contains("inkling")
+}
 /// Past the third stop, one more draft is stopped, of a whole page alone: more than this many lines of code of its own. Over the 345 reasonings kept in 17 of
 /// the owner's sessions, replayed, a watch at this line stopped one, the 101,903 characters above, at 77,412 of them, whose create_file then wrote none of
 /// its 770 lines as they were; it stopped no reasoning that ended in an answer or another tool's call. (At 300 lines it stopped one more, of 59,196
@@ -1543,6 +1554,8 @@ struct Agent {
     /// How it waits for a server ([`Waits`]).
     waits: Waits,
     model: String,
+    /// The model the server says it runs ([`Command::ServedModel`]), where the connection names it otherwise.
+    served: Option<String>,
     window: u64,
     workspace: PathBuf,
     /// What the session works toward (Command::SetGoal), and whether the model is yet to be told it: with the next message, and after a compaction.
@@ -1875,6 +1888,7 @@ impl Agent {
             quiet_gave_up: false,
             waits: Waits::default(),
             model: String::new(),
+            served: None,
             window: 0,
             workspace: config.workspace,
             goal: None,
@@ -1984,6 +1998,8 @@ impl Agent {
                         self.tell_waiting();
                     }
                     self.model = model;
+                    // (another connection: what it serves is told after this, where it says)
+                    self.served = None;
                     self.window = window;
                     // (a cloud model of a wide context reads more at once: tools::Limits)
                     self.bench.limits = self.provider.as_deref().map_or(tools::Limits::LOCAL, |provider| limits_for(provider, window));
@@ -2000,6 +2016,7 @@ impl Agent {
                 }
                 Command::SetMode(mode) => self.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mode = mode,
                 Command::SetEffort(effort) => self.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).effort = effort,
+                Command::ServedModel(served) => self.served = served,
                 Command::SetSafeCommands(on) => self.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).safe_commands = on,
                 Command::SetLanguage(language) => self.language = language,
                 Command::SetSkillsOff(names) => {
@@ -3072,7 +3089,8 @@ impl Agent {
             // Only where a file may change: a draft in a turn the person asked for no change in, or in plan mode, is the model thinking with code, whose answer will have it once.
             // (Four such turns in the sessions were stopped, each thrown away at 4,900 to 22,800 tokens, and the model then reasoned 20,000 to 30,000 tokens over again.)
             let files_may_change = self.mode != Mode::Plan && !self.turn_is_read_only();
-            let may_stop_drafting = cuts && drafts_stopped <= MAX_DRAFTS_STOPPED && files_may_change;
+            let model_stops = stops_drafts(self.served.as_deref().unwrap_or(&self.model));
+            let may_stop_drafting = cuts && drafts_stopped <= MAX_DRAFTS_STOPPED && files_may_change && model_stops;
             // (after a stop, a lower line; once a file is written with no stop yet, a higher one, for the plan of an edit; past the most, a whole page's)
             let (line, watch_on) = if drafts_stopped >= MAX_DRAFTS_STOPPED {
                 (WHOLE_PAGE_LINES + 1, "on:whole_page")
@@ -3083,7 +3101,7 @@ impl Agent {
             } else {
                 (DRAFT_LINES, "on")
             };
-            let watch_is = if may_stop_drafting { watch_on } else if !files_may_change { "off:no_change_asked" } else if drafts_stopped > MAX_DRAFTS_STOPPED { "off:stopped_most" } else { "off" };
+            let watch_is = if may_stop_drafting { watch_on } else if !files_may_change { "off:no_change_asked" } else if !model_stops { "off:model" } else if drafts_stopped > MAX_DRAFTS_STOPPED { "off:stopped_most" } else { "off" };
             // (what it has been shown, once for the request: its code in its reasoning that is a line of that is a quote, and not a draft)
             let mut watch = may_stop_drafting.then(|| DraftWatch::new(lines_shown(&self.messages), line));
             // The app's own stop (of a draft) ends the stream through a flag of the stream's: on the person's,
@@ -9915,12 +9933,20 @@ Body").unwrap();
 
     /// A turn whose reasoning is a draft as long as a draft is: how many requests it took, and whether the app's note was in the last.
     fn drafts_for(asked: &str, mode: Mode) -> (usize, bool, Vec<Value>) {
+        drafts_served(asked, mode, None)
+    }
+
+    /// [`drafts_for`], the server saying it runs `served`.
+    fn drafts_served(asked: &str, mode: Mode, served: Option<&str>) -> (usize, bool, Vec<Value>) {
         let dir = crate::in_container::tempdir().unwrap();
         let think = |text: &str| serde_json::json!({"choices": [{"delta": {"reasoning_content": text}}]});
         let draft = format!("Tracing it.\n{}", fenced(&code_lines(DRAFT_LINES + 20)));
         let first: Vec<Value> = std::iter::once(think(&draft)).chain((0..60).map(|_| think(" more of it"))).chain([serde_json::json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]})]).collect();
         let (client, bodies) = trickling_server(vec![first, vec![serde_json::json!({"choices": [{"delta": {"content": "written"}, "finish_reason": "stop"}]})]]);
         let run = run_agent(dir.path(), client, mode);
+        if let Some(served) = served {
+            run.handle.commands.send(Command::ServedModel(Some(served.into()))).unwrap();
+        }
         run.handle.commands.send(Command::Send(asked.into())).unwrap();
         let (log, cancelled) = until_end(&run, Decision::Reject);
         assert!(!cancelled, "{log:?}");
@@ -9949,6 +9975,21 @@ Body").unwrap();
         assert_eq!((requests, noted), (2, true));
         assert_eq!(of_kind(&lines, "request")[0]["draft_watch"], "on");
         assert_eq!(of_kind(&lines, "intervention")[0]["kind"], "draft_stop");
+    }
+
+    /// The owner's session with Inkling-2-Mini on a server named "Straydog": stopped three times, each followed by a Blender tool for an HTML page; left alone
+    /// the fourth time, it wrote the page whole and right.
+    #[test]
+    fn inkling_writing_its_program_in_its_reasoning_is_left_to_write_it() {
+        let (requests, noted, lines) = drafts_served("ToDo のページを index.html に作って", Mode::AcceptEdits, Some("Inkling-2-Mini"));
+        assert_eq!((requests, noted), (1, false), "one request, to its end, and no note");
+        assert!(of_kind(&lines, "intervention").iter().all(|line| line["kind"] != "draft_stop"), "{lines:?}");
+        assert_eq!(of_kind(&lines, "request")[0]["draft_watch"], "off:model", "and the record says why it was not watched");
+        // Another model the same server runs is watched as before, and so is the connection's own name with nothing served said.
+        let (requests, noted, lines) = drafts_served("ToDo のページを index.html に作って", Mode::AcceptEdits, Some("Qwen4-35B-A3B"));
+        assert_eq!((requests, noted), (2, true));
+        assert_eq!(of_kind(&lines, "intervention")[0]["kind"], "draft_stop");
+        assert!(stops_drafts("Straydog") && stops_drafts("Qwen3.8-Flash-Next") && !stops_drafts("Inkling-2-Mini-Unsloth-UD-Q8_K_XL"));
     }
 
     #[test]
