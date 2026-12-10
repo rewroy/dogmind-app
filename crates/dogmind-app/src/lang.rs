@@ -562,6 +562,7 @@ const JA: &[(&str, &str)] = &[
     ("Faster-writing data ({0})", "高速化データ ({0})"),
     ("Faster-writing data", "高速化データ"),
     ("DFlash2 (recommended)", "DFlash2 (推奨)"),
+    ("DSpark (recommended)", "DSpark (推奨)"),
     ("Brave Search key", "Brave Search のキー"),
     ("No skills yet.", "スキルはまだありません。"),
     ("Theme", "テーマ"),

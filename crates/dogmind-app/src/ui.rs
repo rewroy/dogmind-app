@@ -12396,9 +12396,19 @@ impl App {
 
     /// The choices the row offers, left to right: none and MTP's always, and DFlash2 where this Straydog fetches it for the model, or where the settings name it already.
     fn drafter_choices(&self) -> Vec<HWND> {
+        // (a model with DSpark beside its bundle has no MTP drafter to offer: none, or DSpark)
+        if self.dspark_row() {
+            return vec![self.drafter_segments[0], self.drafter_segments[2]];
+        }
         let dflash2 = Some(drafter::DrafterKind::Dflash2);
         let offered = self.drafter_entry().and_then(CatalogEntry::drafter) == dflash2 || self.drafter_selected() == dflash2;
         self.drafter_segments[..if offered { 3 } else { 2 }].to_vec()
+    }
+
+    /// Whether the row is about a model whose drafter is DSpark (DeepSeek-V4.1's, Inkling-2-Mini's): as the list says it, or the settings.
+    fn dspark_row(&self) -> bool {
+        let dspark = Some(drafter::DrafterKind::Dspark);
+        self.drafter_entry().and_then(CatalogEntry::drafter) == dspark || self.drafter_selected() == dspark
     }
 
     /// The drafter the row stands at: the one being fetched for the model set up, the one its settings name, or for a model to come the one chosen.
@@ -12424,13 +12434,18 @@ impl App {
             Some(drafter::DrafterKind::Dflash2) => tf("Faster-writing data ({0})", &[&engine::gb_file(self.dflash2_bytes())]),
             Some(drafter::DrafterKind::Mtp) if self.drafter_entry().is_some_and(|entry| entry.mtp_in_model) => t("Faster-writing data (built in)").to_string(),
             Some(drafter::DrafterKind::Mtp) => t("Faster-writing data (5 GB)").to_string(),
+            Some(drafter::DrafterKind::Dspark) => match self.drafter_entry().and_then(|entry| entry.dspark_bytes) {
+                Some(bytes) => tf("Faster-writing data ({0})", &[&engine::gb_file(bytes)]),
+                None => t("Faster-writing data").to_string(),
+            },
             None => t("Faster-writing data").to_string(),
         }
     }
 
     unsafe fn update_drafter_segments(&self) {
         let chosen = drafter::Pick::of(self.drafter_selected());
-        for ((segment, pick), words) in self.drafter_segments.iter().zip(drafter::Pick::ALL).zip([t("None"), "MTP", t("DFlash2 (recommended)")]) {
+        let recommended = if self.dspark_row() { t("DSpark (recommended)") } else { t("DFlash2 (recommended)") };
+        for ((segment, pick), words) in self.drafter_segments.iter().zip(drafter::Pick::ALL).zip([t("None"), "MTP", recommended]) {
             set_text(*segment, words);
             set_button_style(*segment, if pick == chosen { ButtonKind::SegmentOn } else { ButtonKind::Segment }, theme::surface());
         }
@@ -12482,6 +12497,23 @@ impl App {
             }
             return;
         }
+        // (DSpark lies beside the bundle: the settings' draft_max = 0 goes where its file is there, and where it is not, a setup of the bundle again gets it
+        // first, which reads none of the shards of a bundle read on demand)
+        if kind == drafter::DrafterKind::Dspark {
+            if drafter::dspark_file(&installed).is_some() {
+                match drafter::turn_on_dspark(&engine::config_path(&self.folder)) {
+                    Ok(_) => {
+                        self.update_drafter_segments();
+                        self.layout();
+                        self.restart_for_drafter();
+                    }
+                    Err(error) => if self.panel == Panel::Chat { self.say(&error) } else { self.problem_in_panel(&error) },
+                }
+            } else {
+                self.start_dspark_setup(&installed);
+            }
+            return;
+        }
         let config = std::fs::read_to_string(engine::config_path(&self.folder)).unwrap_or_default();
         self.start_drafter_setup(drafter::folder_for(&config, &installed, kind), kind, installed.bundle.model.clone());
     }
@@ -12501,6 +12533,28 @@ impl App {
         };
         let args = drafter::fetch_arguments_for(kind, &folder, model_name.as_deref());
         self.drafter_fetch = Some((folder, kind));
+        self.run_setup(straydog, args, t("Getting the faster-writing data...").to_string());
+        self.update_drafter_segments();
+        if self.panel == Panel::Chat {
+            self.layout();
+        }
+    }
+
+    /// DSpark for the model set up, whose file is not there: a setup of its bundle again, which reads none of its shards and fetches only what is missing, while
+    /// the engine goes on with what it has (`--force`: the VRAM the running engine holds is not free for setup to count). Its end takes the settings'
+    /// `draft_max = 0` away (`drafter::turn_on`).
+    unsafe fn start_dspark_setup(&mut self, installed: &crate::vision::Installed) {
+        let Some(straydog) = engine::find(&self.settings) else {
+            let words = engine::not_found_words();
+            if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
+            return;
+        };
+        let kind = drafter::DrafterKind::Dspark;
+        let mut args = engine::setup_arguments(Some(&installed.bundle), &installed.model, &engine::config_path(&self.folder), Some(kind), self.vision_is_on());
+        if engine::setup_can_force(&straydog) {
+            args.push("--force".into());
+        }
+        self.drafter_fetch = Some((drafter::directory(installed, kind), kind));
         self.run_setup(straydog, args, t("Getting the faster-writing data...").to_string());
         self.update_drafter_segments();
         if self.panel == Panel::Chat {
@@ -12540,7 +12594,9 @@ impl App {
         match drafter::turn_off(&engine::config_path(&self.folder)) {
             Ok(_) => {
                 let folder = installed.drafter.clone().unwrap_or_else(|| {
-                    if drafter::model_has_builtin_mtp(installed.bundle.model.as_deref()) {
+                    if let Some(dspark) = drafter::dspark_file(installed).and_then(|file| file.parent().map(Path::to_path_buf)) {
+                        dspark
+                    } else if drafter::model_has_builtin_mtp(installed.bundle.model.as_deref()) {
                         installed.model.clone()
                     } else {
                         drafter::directory(installed, drafter::DrafterKind::Mtp)

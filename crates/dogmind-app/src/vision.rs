@@ -34,6 +34,7 @@ impl Installed {
             .as_deref()
             .map(DrafterKind::named_by)
             .or_else(|| crate::drafter::model_has_builtin_mtp(self.bundle.model.as_deref()).then_some(DrafterKind::Mtp))
+            .or_else(|| crate::drafter::dspark_file(self).map(|_| DrafterKind::Dspark))
     }
 }
 

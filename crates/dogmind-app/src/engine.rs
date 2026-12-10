@@ -141,6 +141,9 @@ pub struct CatalogEntry {
     pub dflash: bool,
     /// The model's own file holds its MTP layer (Qwen4's): MTP drafts with no download, the settings' `model_draft` naming the model's own folder.
     pub mtp_in_model: bool,
+    /// What DSpark takes to download, where the list names it (DeepSeek-V4.1's and Inkling-2-Mini's drafter, beside the bundle). The total counts it, as setup
+    /// gets it unless told `--no-dspark`.
+    pub dspark_bytes: Option<u64>,
     /// Straydog says it runs on this PC as it is now. One that does not is short of graphics memory: shown greyed, and set up only when chosen.
     pub runs: bool,
 }
@@ -158,7 +161,15 @@ impl CatalogEntry {
 
     /// The drafter this app recommends for the bundle: DFlash2 where this Straydog fetches it, or else MTP's where the list names it; none for a model that has neither.
     pub fn drafter(&self) -> Option<DrafterKind> {
-        if self.dflash { Some(DrafterKind::Dflash2) } else if self.mtp_in_model { Some(DrafterKind::Mtp) } else { self.drafter_bytes.map(|_| DrafterKind::Mtp) }
+        if self.dflash {
+            Some(DrafterKind::Dflash2)
+        } else if self.mtp_in_model {
+            Some(DrafterKind::Mtp)
+        } else if self.dspark_bytes.is_some() {
+            Some(DrafterKind::Dspark)
+        } else {
+            self.drafter_bytes.map(|_| DrafterKind::Mtp)
+        }
     }
 
     /// What a drafter takes to download: DFlash2's as the list says it, or the size of the tensors it is made from; MTP's as the list says it.
@@ -167,6 +178,7 @@ impl CatalogEntry {
             DrafterKind::Dflash2 => Some(self.dflash_bytes.unwrap_or(crate::drafter::DFLASH2_DOWNLOAD_BYTES)),
             DrafterKind::Mtp if self.mtp_in_model => Some(0),
             DrafterKind::Mtp => self.drafter_bytes,
+            DrafterKind::Dspark => self.dspark_bytes,
         }
     }
 
@@ -177,7 +189,7 @@ impl CatalogEntry {
         if !vision {
             total = total.saturating_sub(self.vision_bytes.unwrap_or(0));
         }
-        total = total.saturating_sub(self.drafter_bytes.unwrap_or(0));
+        total = total.saturating_sub(self.drafter_bytes.unwrap_or(0)).saturating_sub(self.dspark_bytes.unwrap_or(0));
         if let Some(kind) = drafter {
             total += self.drafter_download(kind).unwrap_or(0);
         }
@@ -240,7 +252,7 @@ pub struct Catalog {
 /// quantization names of 0.1.3 and before, which `legacy_labels` reads. What it does not say or does not read is not offered, and Straydog's own choice
 /// always is. It says no creator and no licence of a bundle.
 pub fn parse_catalog(help: &str) -> Vec<CatalogEntry> {
-    let mut entries = vec![CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, mtp_in_model: false, bundle: None, name: t("The best for this PC").into(), origin: String::new(), detail: t("Straydog looks at this machine and chooses").into(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true }];
+    let mut entries = vec![CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, mtp_in_model: false, dspark_bytes: None, bundle: None, name: t("The best for this PC").into(), origin: String::new(), detail: t("Straydog looks at this machine and chooses").into(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true }];
     for line in help.lines().filter(|line| line.contains(" GB)")) {
         let line = line.split(". ").next().unwrap_or(line);
         for part in line.split(';') {
@@ -256,7 +268,7 @@ pub fn parse_catalog(help: &str) -> Vec<CatalogEntry> {
                 // (the model the help names is the table's, under the name it had then: `DeepSeek-V4.1-Flash` is `DeepSeek-V4.1-Flash-1017`'s start)
                 let Some((labelled, provider, quant)) = legacy_labels(quant).filter(|(labelled, ..)| labelled.starts_with(model)) else { continue };
                 let bundle = Bundle::new(labelled, provider, quant);
-                entries.push(CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, mtp_in_model: false, name: bundle.name(), bundle: Some(bundle), origin: origin("", provider), detail: size.to_string(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true });
+                entries.push(CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, mtp_in_model: false, dspark_bytes: None, name: bundle.name(), bundle: Some(bundle), origin: origin("", provider), detail: size.to_string(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true });
             }
         }
     }
@@ -474,6 +486,7 @@ pub fn parse_list(json: &str, driver_here: bool) -> Option<Catalog> {
             dflash_bytes: extra("dflash2").or_else(|| extra("dflash")),
             dflash: false,
             mtp_in_model: bundle.get("mtp_in_model").and_then(Value::as_bool).unwrap_or(false),
+            dspark_bytes: extra("dspark"),
             name: named.name(),
             licence: licence_in(bundle),
             origin: origin(&word(bundle, "creator"), &provider),
@@ -700,7 +713,10 @@ pub fn vision_arguments(installed: &crate::vision::Installed, config: &Path) -> 
     let drafter = installed.drafter_kind().filter(|kind| *kind == DrafterKind::Mtp);
     let mut args = setup_arguments(Some(&installed.bundle), &installed.model, config, drafter, true);
     // (the model is there: without this its shards are all read again, for one small file)
-    args.extend(["--no-dspark".to_string(), "--vision-only".to_string()]);
+    if !args.iter().any(|arg| arg == "--no-dspark") {
+        args.push("--no-dspark".into());
+    }
+    args.push("--vision-only".into());
     args
 }
 
@@ -814,8 +830,12 @@ pub fn setup_arguments(bundle: Option<&Bundle>, folder: &Path, config: &Path, dr
     args.push(match drafter {
         Some(DrafterKind::Mtp) => "--mtp",
         Some(DrafterKind::Dflash2) => "--dflash",
-        None => "--no-mtp",
+        Some(DrafterKind::Dspark) | None => "--no-mtp",
     }.into());
+    // (DSpark, which setup gets for its models unless told not to: left out where it is not the drafter chosen)
+    if drafter != Some(DrafterKind::Dspark) && bundle.is_some_and(|bundle| crate::drafter::model_has_dspark(bundle.model.as_deref())) {
+        args.push("--no-dspark".into());
+    }
     if !vision {
         args.push("--no-vision".into());
     }
@@ -1894,6 +1914,26 @@ mod tests {
         let installed = crate::vision::Installed { model: PathBuf::from(r"D:\m\GSQ-RCO-IQ2_XS"), bundle: Bundle::from_settings(None, None, "GSQ-RCO-IQ2_XS"), drafter: Some(PathBuf::from(r"D:\m\mtp")), named: None, draft_disabled: false };
         let vision = vision_arguments(&installed, Path::new("C")).join(" ");
         assert!(vision.contains("--model-name DeepSeek-V4.1-Flash-1017 --provider ISTA-DASLab --quant IQ2_XS"), "{vision}");
+        assert_eq!(vision.matches("--no-dspark").count(), 1, "said once: {vision}");
+    }
+
+    /// A model with DSpark beside its bundle: setup is told `--no-dspark` where DSpark is not the drafter chosen, and nothing where it is (setup gets it by
+    /// itself); the list's total, which counts DSpark, counts it once whichever is chosen.
+    #[test]
+    fn dspark_is_asked_of_setup_and_counted_once() {
+        let deepseek = Bundle::new("DeepSeek-V4.1-Flash-1017", "Unsloth", "UD-IQ1_M");
+        let args = |drafter| setup_arguments(Some(&deepseek), Path::new("M"), Path::new("C"), drafter, true);
+        assert_eq!(args(None).iter().filter(|arg| *arg == "--no-dspark").count(), 1, "{:?}", args(None));
+        assert!(!args(Some(DrafterKind::Dspark)).contains(&"--no-dspark".to_string()), "{:?}", args(Some(DrafterKind::Dspark)));
+        let qwen = setup_arguments(Some(&Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_M")), Path::new("M"), Path::new("C"), None, true);
+        assert!(!qwen.contains(&"--no-dspark".to_string()), "no DSpark to leave out: {qwen:?}");
+        let list = r#"{"bundles":[{"model":"DeepSeek-V4.1-Flash-1017","provider":"Unsloth","quant":"UD-IQ1_M","download_bytes":100,"runs":true,
+            "extras":[{"name":"dspark","download_bytes":8},{"name":"vision","download_bytes":2}]}]}"#;
+        let entry = parse_list(list, true).unwrap().entries.into_iter().find(|entry| entry.bundle.is_some()).unwrap();
+        assert_eq!((entry.drafter(), entry.dspark_bytes), (Some(DrafterKind::Dspark), Some(8)));
+        assert_eq!(entry.download(true, Some(DrafterKind::Dspark)), Some(100));
+        assert_eq!(entry.download(true, None), Some(92));
+        assert_eq!(entry.download(false, None), Some(90));
     }
 
     #[test]

@@ -18,6 +18,9 @@ pub enum DrafterKind {
     Dflash2,
     /// Qwen3.8's MTP drafter: about 5 GB to download, and up to three tokens drafted at a time.
     Mtp,
+    /// DSpark, the drafter of DeepSeek-V4.1-Flash-1017 and Inkling-2-Mini: setup fetches it into the bundle's `dspark` folder unless told `--no-dspark`, and the
+    /// engine drafts with it wherever its file is, unless the settings say `draft_max = 0`. No `model_draft` names it.
+    Dspark,
 }
 
 /// What DFlash2's fetch downloads, where the list of bundles does not say: its tensors as they are published (`incoai/Qwen3.8-Flash-Next-DFlash2`, `model.safetensors`), which the fetch
@@ -30,6 +33,7 @@ impl DrafterKind {
         match self {
             DrafterKind::Dflash2 => "dflash2",
             DrafterKind::Mtp => "mtp",
+            DrafterKind::Dspark => "dspark",
         }
     }
 
@@ -44,14 +48,18 @@ impl DrafterKind {
             DrafterKind::Dflash2 if model == Some("Qwen4-35B-A3B") => "Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
             DrafterKind::Dflash2 => "Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf",
             DrafterKind::Mtp => "Qwen3.8-Flash-Next-MTP-Q2_0.gguf",
+            DrafterKind::Dspark if model == Some("Inkling-2-Mini") => "dspark-Inkling-2-Mini-Q8_0.gguf",
+            DrafterKind::Dspark => "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf",
         }
     }
 
-    /// The command of `straydog` that fetches it alone.
+    /// The command of `straydog` that fetches it alone. DSpark has none: a setup of the bundle again gets it, which reads none of the shards of a bundle
+    /// read on demand (`App::start_dspark_setup`), so this is never asked of it.
     fn fetch(self) -> &'static str {
         match self {
             DrafterKind::Dflash2 => "fetch-dflash",
             DrafterKind::Mtp => "fetch-mtp",
+            DrafterKind::Dspark => "setup",
         }
     }
 
@@ -115,7 +123,27 @@ pub fn has_drafter_for(directory: &Path, kind: DrafterKind, model: Option<&str>)
                 })
         }
         DrafterKind::Mtp => std::fs::read_dir(directory).into_iter().flatten().flatten().any(|entry| entry.path().extension().is_some_and(|extension| extension == "gguf")),
+        DrafterKind::Dspark => directory.join(kind.file_name_for(model)).is_file(),
     }
+}
+
+/// Whether `model` is one whose bundle has a DSpark drafter beside it: DeepSeek-V4.1-Flash-1017 and Inkling-2-Mini.
+pub fn model_has_dspark(model: Option<&str>) -> bool {
+    matches!(model, Some("DeepSeek-V4.1-Flash-1017" | "Inkling-2-Mini"))
+}
+
+/// DSpark's file of the model set up, where the engine looks for it: the `dspark` folder in the bundle's folder or in the one above (`model` names the
+/// folder, or the first shard in it).
+pub fn dspark_file(installed: &Installed) -> Option<PathBuf> {
+    let model = installed.bundle.model.as_deref();
+    if !model_has_dspark(model) {
+        return None;
+    }
+    let root = if installed.model.is_file() { installed.model.parent()?.to_path_buf() } else { installed.model.clone() };
+    let name = DrafterKind::Dspark.file_name_for(model);
+    std::iter::once(root.clone()).chain(root.parent().map(Path::to_path_buf))
+        .map(|place| place.join(DrafterKind::Dspark.folder()).join(name))
+        .find(|path| path.is_file())
 }
 
 /// Whether a line sets `draft_max = 0` (the explicit drafter-off marker).
@@ -181,6 +209,14 @@ fn has_builtin_mtp(config: &str) -> bool {
         || crate::vision::installed(config).is_some_and(|i| model_has_builtin_mtp(i.bundle.model.as_deref()))
 }
 
+/// Whether the engine drafts for the model set up in `config` unless its `draft_max = 0` says not to: a model whose own file holds its MTP layer,
+/// or one with DSpark beside its bundle.
+fn drafts_unless_told_not(config: &str) -> bool {
+    has_builtin_mtp(config)
+        || model_has_dspark(crate::vision::value_of(config, "model_name").as_deref())
+        || crate::vision::installed(config).is_some_and(|i| model_has_dspark(i.bundle.model.as_deref()))
+}
+
 /// The settings with `model_draft` put aside by a `#` (its value stays there to read). When `write_zero` is true
 /// (such as Qwen4-35B-A3B whose own GGUF holds MTP), `draft_max = 0` is also written so Straydog does not auto-enable drafting.
 fn without_drafter_opts(config: &str, write_zero: bool) -> String {
@@ -210,12 +246,16 @@ fn without_drafter_opts(config: &str, write_zero: bool) -> String {
 
 #[cfg(test)]
 fn without_drafter(config: &str) -> String {
-    without_drafter_opts(config, has_builtin_mtp(config))
+    without_drafter_opts(config, drafts_unless_told_not(config))
 }
 
 /// Puts the drafter that the fetch has made in `directory` into the settings, in place of the one they named before, if any: MTP's gives way to DFlash2's on the same line. Whether
 /// anything was changed.
 pub fn turn_on(config_file: &Path, directory: &Path, kind: DrafterKind) -> Result<bool, String> {
+    // (DSpark is taken where its file is: only the settings' draft_max = 0 kept it off)
+    if kind == DrafterKind::Dspark {
+        return turn_on_dspark(config_file);
+    }
     if !has_drafter(directory, kind) {
         return Err(tf("The faster-writing data is not in {0}.", &[&directory.display()]));
     }
@@ -232,13 +272,25 @@ pub fn turn_on(config_file: &Path, directory: &Path, kind: DrafterKind) -> Resul
 /// For built-in MTP models (Qwen4-35B-A3B), also writes `draft_max = 0` so Straydog disables drafting.
 pub fn turn_off(config_file: &Path) -> Result<bool, String> {
     let config = std::fs::read_to_string(config_file).map_err(|error| format!("{}: {error}", config_file.display()))?;
-    let write_zero = has_builtin_mtp(&config);
+    let write_zero = drafts_unless_told_not(&config);
     let has_active_draft = config.lines().any(|line| is_key(line, false));
     let already_zero = config.lines().any(is_draft_max_zero);
     if !has_active_draft && (!write_zero || already_zero) {
         return Ok(false);
     }
     let written = without_drafter_opts(&config, write_zero);
+    if written.trim_end() == config.trim_end() {
+        return Ok(false);
+    }
+    crate::settings::write_whole(config_file, written.as_bytes())?;
+    Ok(true)
+}
+
+/// Lets the engine draft with DSpark again: the settings' `draft_max = 0` goes, which is all that turned it off (its file stays beside the bundle).
+/// Whether anything was changed.
+pub fn turn_on_dspark(config_file: &Path) -> Result<bool, String> {
+    let config = std::fs::read_to_string(config_file).map_err(|error| format!("{}: {error}", config_file.display()))?;
+    let written: String = config.lines().filter(|line| !is_draft_max_zero(line)).map(|line| format!("{line}\n")).collect();
     if written.trim_end() == config.trim_end() {
         return Ok(false);
     }
@@ -277,7 +329,7 @@ impl Pick {
         match drafter {
             None => Pick::Off,
             Some(DrafterKind::Mtp) => Pick::Mtp,
-            Some(DrafterKind::Dflash2) => Pick::Recommended,
+            Some(DrafterKind::Dflash2 | DrafterKind::Dspark) => Pick::Recommended,
         }
     }
 }
@@ -578,6 +630,44 @@ mod tests {
         assert_eq!(turn_on(&config, &model, DrafterKind::Mtp), Ok(true));
         let on = std::fs::read_to_string(&config).unwrap();
         assert!(!on.contains("draft_max = 0") && !crate::vision::installed(&on).unwrap().draft_disabled, "{on}");
+    }
+
+    /// DeepSeek-V4.1 and Inkling-2-Mini draft with DSpark where its file is beside the bundle: off writes draft_max = 0 (no model_draft to put aside), on takes
+    /// it away, and the settings read as DSpark only while the file is there and no zero says otherwise.
+    #[test]
+    fn dspark_is_turned_off_by_draft_max_zero_and_on_by_taking_it_away() {
+        let dir = crate::in_container::tempdir().unwrap();
+        for (model, quant, file) in [("DeepSeek-V4.1-Flash-1017", "UD-IQ1_M", "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf"), ("Inkling-2-Mini", "UD-Q8_K_XL", "dspark-Inkling-2-Mini-Q8_0.gguf")] {
+            let bundle = dir.path().join(model).join(quant);
+            std::fs::create_dir_all(&bundle).unwrap();
+            let config = dir.path().join(format!("{model}.toml"));
+            std::fs::write(&config, format!("model = '{}'\nmodel_name = \"{model}\"\nprovider = \"Unsloth\"\nquant = \"{quant}\"\n", bundle.display())).unwrap();
+            let read = || crate::vision::installed(&std::fs::read_to_string(&config).unwrap()).unwrap();
+            assert_eq!((dspark_file(&read()), read().drafter_kind()), (None, None), "{model}: no file, no drafter");
+            std::fs::create_dir_all(bundle.join("dspark")).unwrap();
+            std::fs::write(bundle.join("dspark").join(file), b"x").unwrap();
+            assert_eq!(dspark_file(&read()), Some(bundle.join("dspark").join(file)), "{model}");
+            assert_eq!(read().drafter_kind(), Some(DrafterKind::Dspark), "{model}");
+            assert_eq!(Pick::of(read().drafter_kind()), Pick::Recommended);
+            assert_eq!(turn_off(&config), Ok(true));
+            let off = std::fs::read_to_string(&config).unwrap();
+            assert!(off.contains("draft_max = 0") && !off.contains("model_draft"), "{off}");
+            assert_eq!(read().drafter_kind(), None, "{model}: off");
+            assert_eq!(turn_off(&config), Ok(false), "already off");
+            assert_eq!(turn_on(&config, &bundle, DrafterKind::Dspark), Ok(true));
+            let on = std::fs::read_to_string(&config).unwrap();
+            assert!(!on.contains("draft_max") && !on.contains("model_draft"), "{on}");
+            assert_eq!(read().drafter_kind(), Some(DrafterKind::Dspark), "{model}: on again");
+            assert_eq!(turn_on_dspark(&config), Ok(false), "already on");
+        }
+        // (in the folder above the bundle, which all its quantizations share, as the engine looks there too)
+        let shared = dir.path().join("DeepSeek-V4.1-Flash-1017").join("dspark");
+        std::fs::create_dir_all(&shared).unwrap();
+        let other = dir.path().join("DeepSeek-V4.1-Flash-1017").join("UD-IQ2_XXS");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(shared.join("dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf"), b"x").unwrap();
+        let installed = crate::vision::installed(&format!("model = '{}'\nmodel_name = \"DeepSeek-V4.1-Flash-1017\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ2_XXS\"\n", other.display())).unwrap();
+        assert_eq!(installed.drafter_kind(), Some(DrafterKind::Dspark));
     }
 
     #[test]
