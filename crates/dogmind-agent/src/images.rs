@@ -196,7 +196,7 @@ fn fitted(picture: &Attachment, limit: ImageLimit) -> Result<(Vec<u8>, String, u
         if bytes.len() <= limit.bytes {
             break;
         }
-        shown = shown.resize(shown.width() * 3 / 4, shown.height() * 3 / 4, image::imageops::FilterType::Lanczos3);
+        shown = shown.resize((shown.width() * 3 / 4).max(1), (shown.height() * 3 / 4).max(1), image::imageops::FilterType::Lanczos3);
         bytes = encode(&shown, true)?;
     }
     if bytes.len() > limit.bytes {

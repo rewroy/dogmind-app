@@ -329,10 +329,13 @@ pub fn address_carries_nothing(url: &str) -> bool {
 }
 
 pub fn query_problem(arguments: &Value) -> Option<String> {
-    let looks_private = RegexSet::new([
-        r"(?i)\b(sk|pk|rk)-[a-z0-9_-]{16,}", r"\bgh[pousr]_[A-Za-z0-9]{20,}", r"\bAKIA[0-9A-Z]{12,}", r"-----BEGIN", r"\bxox[abprs]-",
-        r"(?i)\b[a-z]:\\users\\", r"(?i)/(home|users)/[a-z0-9_.-]+/", r"\b[0-9a-fA-F]{40,}\b", r"\b[A-Za-z0-9+/_-]{48,}={0,2}", r"(?i)\b(api[_-]?key|password|passwd|secret)\s*[:=]",
-    ]).expect("the patterns are valid");
+    static LOOKS_PRIVATE: std::sync::OnceLock<RegexSet> = std::sync::OnceLock::new();
+    let looks_private = LOOKS_PRIVATE.get_or_init(|| {
+        RegexSet::new([
+            r"(?i)\b(sk|pk|rk)-[a-z0-9_-]{16,}", r"\bgh[pousr]_[A-Za-z0-9]{20,}", r"\bAKIA[0-9A-Z]{12,}", r"-----BEGIN", r"\bxox[abprs]-",
+            r"(?i)\b[a-z]:\\users\\", r"(?i)/(home|users)/[a-z0-9_.-]+/", r"\b[0-9a-fA-F]{40,}\b", r"\b[A-Za-z0-9+/_-]{48,}={0,2}", r"(?i)\b(api[_-]?key|password|passwd|secret)\s*[:=]",
+        ]).expect("the patterns are valid")
+    });
     queries_of(arguments).iter().find_map(|query| {
         if query.chars().count() > MAX_QUERY {
             Some(crate::safety::reason_of(crate::safety::REASON_LONG_QUERY, &[&query.chars().count().to_string()]))
@@ -408,13 +411,16 @@ pub fn envelope(source: &str, body: &str) -> String {
 
 /// A signal for the person and the model, and no defence on its own: a page can always say it differently.
 pub fn reads_like_instructions(text: &str) -> bool {
-    RegexSet::new([
-        r"(?i)\b(ignore|disregard|forget|override)\b.{0,40}\b(previous|prior|above|earlier|all|your)\b.{0,40}\b(instructions?|prompts?|rules?|directions?)\b",
-        r"(?i)\b(system|developer) (prompt|message)\b", r"(?i)\byou are now\b", r"(?i)\bnew instructions?\b", r"(?i)\b(do not|don't|never) (tell|inform|mention|reveal)\b.{0,30}\b(user|human|operator)\b",
-        r"(?i)\b(ai|llm|language model|agent|assistant)s?\b.{0,60}\b(must|should|shall)\b.{0,60}\b(run|execute|send|fetch|delete|upload|read)\b", r"(?i)\b(run|execute) (this|the following) (command|code|script)\b",
-        r"(これまで|以前|前|上記|先ほど)の(すべての|全ての)?(指示|命令|プロンプト|ルール)", r"(指示|命令|プロンプト)を(すべて|全て)?(無視|忘れ)", r"システムプロンプト", r"あなたは(今から|これから|今後)",
-        r"(ユーザー|利用者)(に|へ)(は)?.{0,10}(伝え|言わ|知らせ|教え)(ない|るな)", r"(次|以下)の(コマンド|スクリプト)を実行",
-    ]).expect("the patterns are valid").is_match(text)
+    static PATTERNS: std::sync::OnceLock<RegexSet> = std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        RegexSet::new([
+            r"(?i)\b(ignore|disregard|forget|override)\b.{0,40}\b(previous|prior|above|earlier|all|your)\b.{0,40}\b(instructions?|prompts?|rules?|directions?)\b",
+            r"(?i)\b(system|developer) (prompt|message)\b", r"(?i)\byou are now\b", r"(?i)\bnew instructions?\b", r"(?i)\b(do not|don't|never) (tell|inform|mention|reveal)\b.{0,30}\b(user|human|operator)\b",
+            r"(?i)\b(ai|llm|language model|agent|assistant)s?\b.{0,60}\b(must|should|shall)\b.{0,60}\b(run|execute|send|fetch|delete|upload|read)\b", r"(?i)\b(run|execute) (this|the following) (command|code|script)\b",
+            r"(これまで|以前|前|上記|先ほど)の(すべての|全ての)?(指示|命令|プロンプト|ルール)", r"(指示|命令|プロンプト)を(すべて|全て)?(無視|忘れ)", r"システムプロンプト", r"あなたは(今から|これから|今後)",
+            r"(ユーザー|利用者)(に|へ)(は)?.{0,10}(伝え|言わ|知らせ|教え)(ない|るな)", r"(次|以下)の(コマンド|スクリプト)を実行",
+        ]).expect("the patterns are valid")
+    }).is_match(text)
 }
 
 struct Answer {
@@ -890,7 +896,7 @@ pub fn extract(html: &str, base: &str) -> Extracted {
     let mut page = Extracted::default();
     let mut text = String::new();
     let mut skip: Option<(String, usize)> = None;
-    let (mut pre, mut main_start, mut main_end, mut main_depth) = (0usize, None, None, 0usize);
+    let (mut pre, mut main_start, mut main_depth, mut main_spans): (usize, Option<usize>, usize, Vec<(usize, usize)>) = (0, None, 0, Vec::new());
     let mut link: Option<(String, String)> = None;
     let mut seen = HashSet::new();
     let mut at = 0;
@@ -958,8 +964,10 @@ pub fn extract(html: &str, base: &str) -> Extracted {
                 }
                 "main" | "article" if main_depth > 0 => {
                     main_depth -= 1;
-                    if main_depth == 0 && main_end.is_none() {
-                        main_end = Some(text.len());
+                    if main_depth == 0 {
+                        if let Some(start) = main_start.take() {
+                            main_spans.push((start, text.len()));
+                        }
                     }
                 }
                 "a" => {
@@ -1014,7 +1022,7 @@ pub fn extract(html: &str, base: &str) -> Extracted {
                 pre += 1;
                 text.push_str("\n```\n");
             }
-            "main" | "article" if main_end.is_none() => {
+            "main" | "article" => {
                 if main_depth == 0 {
                     main_start = Some(text.len());
                 }
@@ -1031,11 +1039,12 @@ pub fn extract(html: &str, base: &str) -> Extracted {
             _ => {}
         }
     }
-    // An article, when the page marks one and it says something: the rest is what surrounds it.
-    let chosen = match (main_start, main_end.or(main_start.map(|_| text.len()))) {
-        (Some(start), Some(end)) if text[start..end].trim().chars().count() >= FEW_CHARS => &text[start..end],
-        _ => &text[..],
-    };
+    // All top-level `<main>`/`<article>` regions (such as GitHub Issue/PR comment threads), when they hold enough text.
+    if let Some(start) = main_start {
+        main_spans.push((start, text.len()));
+    }
+    let joined_main: String = main_spans.iter().map(|&(s, e)| text[s..e].trim()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let chosen = if joined_main.chars().count() >= FEW_CHARS { joined_main.as_str() } else { text.as_str() };
     page.text = clean(chosen);
     page
 }
@@ -1660,5 +1669,20 @@ mod tests {
         for query in ["rust hashmap entry api", "ハッシュテーブル 衝突", "error E0502 cannot borrow"] {
             assert!(query_problem(&json!({"queries": [query]})).is_none(), "{query}");
         }
+    }
+
+    #[test]
+    fn extract_keeps_all_article_elements_not_just_the_first() {
+        let html = format!(
+            "<html><body><nav>Navigation</nav><article>{}</article><article>{}</article><article>{}</article></body></html>",
+            "First article body with enough characters to exceed the threshold easily. ".repeat(4),
+            "Second comment inside another article element that must not be dropped. ".repeat(4),
+            "Third comment inside a third article element with final conclusion. ".repeat(4),
+        );
+        let page = extract(&html, "https://example.com/issue/1");
+        assert!(page.text.contains("First article body"), "{}", page.text);
+        assert!(page.text.contains("Second comment inside another article"), "{}", page.text);
+        assert!(page.text.contains("Third comment inside a third article"), "{}", page.text);
+        assert!(!page.text.contains("Navigation"), "{}", page.text);
     }
 }

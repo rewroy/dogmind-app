@@ -1249,12 +1249,6 @@ impl Workbench {
         if self.saw(path.clone(), hash.clone()).is_some_and(|before| before != hash) {
             self.covered.remove(&path);
         }
-        // A program's read: the file as it is now has been read (an edit may follow), but nothing of it is in the conversation, so it is not
-        // what the conversation was shown, nor counted as read into it, and the program always has the text. (A program that read two files
-        // again was given "already in the conversation" in their place each time, did nothing with them, and the model ran it six times.)
-        if self.in_program {
-            return result;
-        }
         let text = result?;
         // (the lines shown in a row from where what was seen ends: an outline's head counts, and its parts after a gap do not)
         let mut covered = self.covered.get(&path).copied().unwrap_or(0);
@@ -1272,7 +1266,9 @@ impl Workbench {
             *version = hash;
             pages.clear();
         }
-        if !pages.insert(Sha256::digest(text.as_bytes()).into()) {
+        // A program's read still records covered lines and version so overwrite create_file and line-ranged apply_patch
+        // succeed inside run_code, while always returning the full text instead of UNCHANGED_READ.
+        if !self.in_program && !pages.insert(Sha256::digest(text.as_bytes()).into()) {
             return Ok(UNCHANGED_READ.to_string());
         }
         Ok(text)

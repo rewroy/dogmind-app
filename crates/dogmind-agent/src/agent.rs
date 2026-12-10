@@ -1517,7 +1517,7 @@ fn unchecked_files(mut files: Vec<String>, calls: &[crate::message::ToolCall]) -
         let arguments: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
         match call.function.name.as_str() {
             "execute_command" | "check_page" => files.clear(),
-            "create_file" => files.extend(arguments.get("path").and_then(Value::as_str).filter(|path| is_code(path)).map(str::to_string)),
+            "create_file" | "edit" => files.extend(arguments.get("path").and_then(Value::as_str).filter(|path| is_code(path)).map(str::to_string)),
             "apply_patch" => files.extend(arguments.get("edits").and_then(Value::as_array).into_iter().flatten().filter_map(|edit| edit.get("path")?.as_str()).filter(|path| is_code(path)).map(str::to_string)),
             _ => {}
         }
@@ -1537,7 +1537,7 @@ fn still_unchecked(mut unchecked: bool, calls: &[crate::message::ToolCall]) -> b
         let arguments: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
         match call.function.name.as_str() {
             "execute_command" | "check_page" => unchecked = false,
-            "create_file" => unchecked |= arguments.get("path").and_then(Value::as_str).is_some_and(is_code),
+            "create_file" | "edit" => unchecked |= arguments.get("path").and_then(Value::as_str).is_some_and(is_code),
             "apply_patch" => unchecked |= arguments.get("edits").and_then(Value::as_array).is_some_and(|edits| edits.iter().filter_map(|edit| edit.get("path")?.as_str()).any(is_code)),
             _ => {}
         }
@@ -2016,7 +2016,14 @@ impl Agent {
                 }
                 Command::SetMode(mode) => self.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mode = mode,
                 Command::SetEffort(effort) => self.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).effort = effort,
-                Command::ServedModel(served) => self.served = served,
+                Command::ServedModel(served) => {
+                    let was_deepseek = self.served.as_deref().unwrap_or(&self.model).to_ascii_lowercase().contains("deepseek");
+                    self.served = served;
+                    let is_deepseek = self.served.as_deref().unwrap_or(&self.model).to_ascii_lowercase().contains("deepseek");
+                    if self.messages.is_empty() && was_deepseek != is_deepseek {
+                        self.load_extras();
+                    }
+                }
                 Command::SetSafeCommands(on) => self.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).safe_commands = on,
                 Command::SetLanguage(language) => self.language = language,
                 Command::SetSkillsOff(names) => {
@@ -2196,7 +2203,7 @@ impl Agent {
         self.tool_schemas = tools::schemas_for(self.web.enabled, found.iter().any(|skill| skill.for_the_model), self.memory.is_some(), servers, self.code_mode);
         // (DeepSeek was taught to change a file with one exact replacement, by these names: offered it beside apply_patch, it wrote its edits as a list in a
         // string twice in one conversation, each refused and sent again)
-        if self.model.to_ascii_lowercase().contains("deepseek") {
+        if self.served.as_deref().unwrap_or(&self.model).to_ascii_lowercase().contains("deepseek") {
             if let Some(list) = self.tool_schemas.as_array_mut() {
                 list.push(tools::edit_schema());
             }
@@ -2300,6 +2307,7 @@ impl Agent {
         // (what the last session had going or waiting is ended with it)
         self.background.reset();
         self.bench = Workbench::new(&self.workspace);
+        self.bench.limits = self.provider.as_deref().map_or(tools::Limits::LOCAL, |provider| limits_for(provider, self.window));
         self.bench.background = self.background.clone();
         self.bench.web.settings = self.web.clone();
         self.load_extras();
@@ -3253,7 +3261,6 @@ impl Agent {
                 self.intervened("draft_stop", json!({"tokens_before": meter.tokens, "reasoning_chars": reasoned.chars().count(), "stops_before": drafts_stopped, "run": run, "fenced": fenced, "next_without_thinking": plain, "next_call_required": required, "reasoning_kept": kept}));
                 if kept {
                     self.push(Message { role: "assistant".into(), content: Some(written.clone()), reasoning_content: Some(reasoned.clone()), ..Message::default() });
-                    self.emit(Event::AssistantEnded);
                     self.push(Message::text("user", draft_stopped_note_kept(drafts_stopped)));
                 } else {
                     // (what it had reasoned, which the conversation goes on without, is kept with it, under its encryption: for a later look at where it could have been stopped)
@@ -4179,7 +4186,9 @@ impl Agent {
         let (result, images) = if name == "check_page" && !nested { self.with_check_pictures(result, images) } else { (result, images) };
         // A server's answer is as much a stranger's as a page: it may have come from one.
         let described: Vec<String> = arguments.get("names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-        let from_a_stranger = matches!(name, "web_search" | "web_read") || (name.starts_with("mcp__") && !self.mcp.as_ref().is_some_and(|hub| hub.trusts_tool(name)))
+        let from_a_stranger = matches!(name, "web_search" | "web_read")
+            || (name == "execute_command" && arguments.get("network").and_then(Value::as_bool) == Some(true))
+            || (name.starts_with("mcp__") && !self.mcp.as_ref().is_some_and(|hub| hub.trusts_tool(name)))
             || (name == prompt::DESCRIBE_TOOLS && self.mcp.as_ref().is_some_and(|hub| hub.describes_a_stranger(&described)));
         // (a server's failure is its words as much as its answer is: marked as data, and counted as what it said)
         if from_a_stranger && (result.is_ok() || name.starts_with("mcp__")) && !self.web_from.iter().any(|known| known == name) {

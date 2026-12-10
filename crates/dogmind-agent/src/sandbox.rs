@@ -3466,7 +3466,14 @@ fn run_limited_in(line: &str, cwd: &Path, workspace: &Path, start_in: Option<&Pa
             let relabeled = programs_to_medium(&root, began_at, times.run, seen);
             (times.relabel, times.relabel_walked, times.relabel_changed) = (relabeled.took, relabeled.walked, relabeled.changed);
         }
-        TIMINGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(times);
+        {
+            let mut timings = TIMINGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if timings.len() >= 256 {
+                let drop_count = timings.len() - 127;
+                timings.drain(..drop_count);
+            }
+            timings.push(times);
+        }
         disarmed.extend(looked.said);
         Ok(Output { stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default(), status, ended, shown, disarmed, out_of_memory, unguarded: looked.refused })
     }
