@@ -65,11 +65,40 @@ pub fn log_failure(data: &Path, reason: &str) {
 }
 
 fn plain_version(version: &str) -> bool {
-    version.starts_with("0.1.")
-        && version.len() <= 40
-        && version
+    if version.is_empty()
+        || version.len() > 40
+        || version.contains("..")
+        || !version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || !version.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        || !version
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+    {
+        return false;
+    }
+    let (numbers, pre) = match version.split_once('-') {
+        Some((numbers, pre)) => (numbers, Some(pre)),
+        None => (version, None),
+    };
+    let mut parts = 0usize;
+    for part in numbers.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        parts += 1;
+    }
+    if !(2..=3).contains(&parts) {
+        return false;
+    }
+    if let Some(pre) = pre {
+        if pre
+            .split('.')
+            .any(|part| part.is_empty() || part.starts_with('-') || part.ends_with('-'))
+        {
+            return false;
+        }
+    }
+    updates::is_valid_version(version)
 }
 
 fn asset(release: &Value, name: &str, limit: u64, tag: &str) -> Option<Setup> {
@@ -1491,19 +1520,100 @@ mod tests {
     }
 
     #[test]
-    fn picks_highest_published_compatible_release_with_required_assets() {
+    fn picks_highest_published_release_across_minor_and_major_versions() {
         let hash = "a".repeat(64);
         let files = [(EXE, hash.as_str()), (SUMS, hash.as_str())];
         let body = serde_json::json!([
-            release("v0.1.12", true, &files),
+            release("v0.2.1", true, &files),
             release("v0.1.11", false, &files),
-            release("v0.1.13", false, &files[..1]),
+            release("v0.2.2", false, &files[..1]),
             release("v0.2.0", false, &files),
-            release("v0.1.9", false, &files)
+            release("v0.1.9", false, &files),
+            release("vlatest", false, &files),
+            release("v0.2..0", false, &files)
         ])
         .to_string();
-        assert_eq!(newest(&body, "0.1.10").unwrap().version, "0.1.11");
-        assert!(newest(&body, "0.1.11").is_none());
+        assert_eq!(newest(&body, "0.1.10").unwrap().version, "0.2.0");
+        assert_eq!(newest(&body, "0.1.27").unwrap().version, "0.2.0");
+        assert!(newest(&body, "0.2.0").is_none());
+        assert!(newest(&body, "0.2.1").is_none());
+    }
+
+    #[test]
+    fn compares_versions_numerically_across_minor_major_and_prereleases() {
+        let hash = "a".repeat(64);
+        let files = [(EXE, hash.as_str()), (SUMS, hash.as_str())];
+
+        // Numeric patch/minor ordering: 0.2.10 > 0.2.9 > 0.2.2 > 0.1.27.
+        let minor_series = serde_json::json!([
+            release("v0.1.27", false, &files),
+            release("v0.2.2", false, &files),
+            release("v0.2.10", false, &files),
+            release("v0.2.9", false, &files)
+        ])
+        .to_string();
+        assert_eq!(newest(&minor_series, "0.1.27").unwrap().version, "0.2.10");
+        assert_eq!(newest(&minor_series, "0.2.9").unwrap().version, "0.2.10");
+        assert!(newest(&minor_series, "0.2.10").is_none());
+
+        // Pre-release ordering: 0.1.27 < 0.2.0-rc.1 < 0.2.0-rc.2 < 0.2.0-rc.10 < 0.2.0 < 1.0.0.
+        let prereleases = serde_json::json!([
+            release("v0.2.0-rc.2", false, &files),
+            release("v0.2.0-rc.10", false, &files),
+            release("v0.2.0-rc.1", false, &files)
+        ])
+        .to_string();
+        assert_eq!(newest(&prereleases, "0.1.27").unwrap().version, "0.2.0-rc.10");
+        assert_eq!(newest(&prereleases, "0.2.0-rc.2").unwrap().version, "0.2.0-rc.10");
+        assert!(newest(&prereleases, "0.2.0").is_none());
+
+        let with_final = serde_json::json!([
+            release("v0.2.0-rc.10", false, &files),
+            release("v0.2.0", false, &files)
+        ])
+        .to_string();
+        assert_eq!(newest(&with_final, "0.2.0-rc.10").unwrap().version, "0.2.0");
+
+        let with_major = serde_json::json!([
+            release("v0.2.10", false, &files),
+            release("v1.0.0", false, &files)
+        ])
+        .to_string();
+        assert_eq!(newest(&with_major, "0.2.10").unwrap().version, "1.0.0");
+
+        // plain_version accepts semver strings safe for path segments and rejects malformed/traversal names.
+        for valid in ["0.1.27", "0.2.0", "0.2.10", "0.2.0-rc.1", "0.2.0-beta-2", "1.0.0", "0.2"] {
+            assert!(plain_version(valid), "expected valid version: {valid}");
+        }
+        for invalid in [
+            "",
+            "v0.2.0",
+            "0.2..0",
+            "../0.2.0",
+            "0.2.0-",
+            "0.2.0-rc..1",
+            "0.2.0-.rc1",
+            "0.2.0+build1",
+            "1",
+            "0.1.2.3",
+            "latest",
+            "99999999999999999999999.0.0",
+        ] {
+            assert!(!plain_version(invalid), "expected invalid version: {invalid}");
+        }
+
+        // selection() and waiting() accept 0.2.x versions too.
+        let data = crate::in_container::tempdir().unwrap();
+        let v_dir = root(data.path()).join("v0.2.0");
+        fs::create_dir_all(&v_dir).unwrap();
+        fs::write(v_dir.join("straydog.exe"), b"MZ").unwrap();
+        atomic_selection(&root(data.path()), "0.2.0").unwrap();
+        assert_eq!(selected(data.path()).as_deref(), Some(v_dir.join("straydog.exe").as_path()));
+        let v_next = root(data.path()).join("v0.2.1");
+        fs::create_dir_all(&v_next).unwrap();
+        fs::write(v_next.join("straydog.exe"), b"MZ").unwrap();
+        fs::write(root(data.path()).join(WAITING), "0.2.1").unwrap();
+        assert_eq!(waiting(data.path()).as_deref(), Some("0.2.1"));
     }
 
     #[test]

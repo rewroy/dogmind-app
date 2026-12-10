@@ -237,6 +237,11 @@ impl PartialOrd for Version {
     }
 }
 
+/// Whether `text` parses as a release version (`major.minor[.patch][-pre]`).
+pub fn is_valid_version(text: &str) -> bool {
+    parse_version(text).is_some()
+}
+
 /// Whether `found` is a later version than `running`, by the numbers (1.10.0 is later than 1.9.0). A pre-release comes before the release it leads up to, so `0.2.0-beta.1` is
 /// not later than `0.2.0` (and `0.2.0` is later than `0.2.0-beta.1`), but is later than `0.1.9`. A name that is no version is not later.
 pub fn is_newer(found: &str, running: &str) -> bool {
