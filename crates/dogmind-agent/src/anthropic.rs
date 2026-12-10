@@ -360,6 +360,15 @@ impl Provider for Anthropic {
         true
     }
 
+    /// Cloud API requests are billed per call; never send unsolicited prefix warm-ups.
+    fn idle(&self) -> bool {
+        false
+    }
+
+    fn warm(&self, _request: &Request, _cancel: &AtomicBool, _on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
+        Err(LlmError::Cancelled)
+    }
+
     fn stream(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
         let text = request_body(request).to_string();
         let url = self.base.join("messages");
@@ -674,5 +683,14 @@ mod tests {
         assert!(matches!(classify(529, r#"{"error":{"type":"overloaded_error","message":"busy"}}"#), LlmError::Transient(_)));
         assert!(matches!(classify(401, r#"{"error":{"type":"authentication_error","message":"bad key"}}"#), LlmError::Rejected(_)));
         assert!(matches!(classify(400, r#"{"error":{"type":"invalid_request_error","message":"prompt is too long: 2000000 tokens"}}"#), LlmError::Overflow(_)));
+    }
+
+    #[test]
+    fn anthropic_never_runs_prefix_warmups() {
+        let client = Anthropic::new("http://127.0.0.1:1", "sk-ant-test".into()).unwrap();
+        assert!(!client.idle());
+        let messages = [Message::text("user", ".")];
+        let request = Request { model: DEFAULT_MODEL, messages: &messages, tools: None, effort: None, images: None, japanese_letters: false, request_id: None };
+        assert!(matches!(client.warm(&request, &AtomicBool::new(false), &mut |_| {}), Err(LlmError::Cancelled)));
     }
 }

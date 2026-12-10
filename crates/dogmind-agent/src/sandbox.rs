@@ -1660,46 +1660,116 @@ fn config_line_stays(section: &str, line: &str) -> bool {
     }
 }
 
+/// Splits a `[section]` or `[section "sub]name"]` header, respecting double quotes and escapes inside the subsection name.
+fn split_section_header(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim_start();
+    let after_open = trimmed.strip_prefix('[')?;
+    let mut in_quote = false;
+    let mut chars = after_open.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => in_quote = !in_quote,
+            '\\' if in_quote => {
+                let _ = chars.next();
+            }
+            ']' if !in_quote => return Some((&after_open[..idx], &after_open[idx + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `raw` (a single config line with only its trailing `\r\n` or `\n` removed) actually continues onto the next line under git's `config.c` rules.
+/// A `\` inside a `#`/`;` comment outside quotes, an even run of `\\`, a `\` followed by trailing spaces, or a key line with no `=` never continues in git.
+fn config_line_continues(raw: &str, in_quote: &mut bool, is_first_line: bool) -> bool {
+    let slice = if is_first_line {
+        let mut eq_at = None;
+        for (idx, ch) in raw.char_indices() {
+            if matches!(ch, '#' | ';') {
+                break;
+            }
+            if ch == '=' {
+                eq_at = Some(idx + 1);
+                break;
+            }
+        }
+        let Some(after_eq) = eq_at else { return false };
+        &raw[after_eq..]
+    } else {
+        raw
+    };
+    let mut chars = slice.chars();
+    while let Some(ch) = chars.next() {
+        if !*in_quote && matches!(ch, '#' | ';') {
+            return false;
+        }
+        match ch {
+            '"' => *in_quote = !*in_quote,
+            '\\' => match chars.next() {
+                Some(_) => {}
+                None => return true,
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
 /// A config's text with only what may stay, and the names of what was taken out. A section's name stays, or what is said under it would land in another.
 fn config_without_programs(text: &str) -> (String, Vec<String>) {
-    let (mut kept, mut gone, mut section, mut going_on, mut dropping) = (String::new(), Vec::new(), String::new(), false, false);
+    let (mut kept, mut gone, mut section, mut going_on, mut dropping, mut in_quote) = (String::new(), Vec::new(), String::new(), false, false, false);
     for line in text.split_inclusive('\n') {
-        let bare = line.trim();
-        let continues = bare.ends_with('\\');
+        let raw = line.strip_suffix('\n').unwrap_or(line);
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let bare = raw.trim();
         if going_on {
             if !dropping {
                 kept.push_str(line);
             }
-            going_on = continues;
+            going_on = config_line_continues(raw, &mut in_quote, false);
+            if !going_on {
+                in_quote = false;
+            }
             continue;
         }
-        if bare.starts_with('[') && !bare.contains(']') {
-            // (a section's name cut off is nothing git would read: the whole of what follows is not to be trusted)
-            gone.push(bare.to_string());
-            break;
-        }
         if bare.starts_with('[') {
-            let (name, rest) = bare[1..].split_once(']').unwrap_or((&bare[1..], ""));
+            let Some((name, rest_raw)) = split_section_header(raw) else {
+                // (a section's name cut off is nothing git would read: the whole of what follows is not to be trusted)
+                gone.push(bare.to_string());
+                break;
+            };
             section = name.to_string();
             kept.push_str(&format!("[{name}]\n"));
             // (git takes a setting on the section's own line too)
-            let rest = rest.trim();
+            let rest_trimmed = rest_raw.trim_start();
+            let rest = rest_trimmed.trim_end();
+            in_quote = false;
             if !rest.is_empty() && !rest.starts_with(['#', ';']) {
-                if config_line_stays(&section, rest) {
-                    kept.push_str(&format!("\t{rest}\n"));
-                } else {
-                    gone.push(format!("{}.{}", section.split_whitespace().next().unwrap_or(""), rest.split('=').next().unwrap_or("").trim()));
+                going_on = config_line_continues(rest_trimmed, &mut in_quote, true);
+                if !going_on {
+                    in_quote = false;
                 }
+                dropping = !config_line_stays(&section, rest);
+                if dropping {
+                    gone.push(format!("{}.{}", section.split_whitespace().next().unwrap_or(""), rest.split('=').next().unwrap_or("").trim()));
+                } else {
+                    kept.push_str(&format!("\t{rest_trimmed}\n"));
+                }
+            } else {
+                going_on = false;
+                dropping = false;
             }
-            going_on = false;
-            dropping = false;
             continue;
         }
         if bare.is_empty() || bare.starts_with(['#', ';']) {
             kept.push_str(line);
             continue;
         }
-        going_on = continues;
+        in_quote = false;
+        going_on = config_line_continues(raw, &mut in_quote, true);
+        if !going_on {
+            in_quote = false;
+        }
         dropping = !config_line_stays(&section, bare);
         if dropping {
             gone.push(format!("{}.{}", section.split_whitespace().next().unwrap_or(""), bare.split('=').next().unwrap_or("").trim()));
@@ -3199,8 +3269,8 @@ fn run_limited_in(line: &str, cwd: &Path, workspace: &Path, start_in: Option<&Pa
                 }
             }
         }
-        // (from here to the look after it, a repository that shows up in the workspace may be what it makes)
-        let _at_work = AtWork::start(&root);
+        // (from here to the look after it, a repository that shows up in the workspace may be what it makes; commands run as the person are not sandboxed and do not touch workspace ACLs)
+        let _at_work = (!nested && token != Token::Person).then(|| AtWork::start(&root));
         // (what it makes, as it makes it: see `programs_to_medium`)
         let watch = if token == Token::Container && !nested { ChangeWatch::start(&root) } else { None };
         let (out_read, out_write) = pipe()?;
@@ -3387,7 +3457,7 @@ fn run_limited_in(line: &str, cwd: &Path, workspace: &Path, start_in: Option<&Pa
         // What it made, with nothing of its own left running to go on making it. (Not being able to guard this does not take back what has already run: the next command is what is refused, for what is
         // found again before it, and it is said now in what this one returns.)
         let after_began = Instant::now();
-        let looked = if nested { Looked { said: Vec::new(), refused: None } } else { look_after_repositories(&root, grantee, Look::AfterACommand) };
+        let looked = if nested || token == Token::Person { Looked { said: Vec::new(), refused: None } } else { look_after_repositories(&root, grantee, Look::AfterACommand) };
         times.after = after_began.elapsed();
         // (what it made that runs: from the container it is low, and so would be what anyone starts of it; a restricted token and the person's own run at the person's level)
         if token == Token::Container && !nested {
@@ -5256,6 +5326,53 @@ mod tests {
         for name in ["core.fsmonitor", "remote.uploadpack", "alias.x", "filter.clean", "include.path"] {
             assert!(gone.iter().any(|said| said == name), "{name}: {gone:?}");
         }
+    }
+
+    /// Escaped backslashes (`\\`), comments ending in `\`, trailing spaces after `\`, key-only lines with `\`, and section-line settings
+    /// must never smuggle a forbidden setting like `core.fsmonitor` past `config_without_programs`.
+    #[test]
+    fn config_without_programs_blocks_backslash_and_comment_continuation_bypasses() {
+        let cases = [
+            // Even trailing backslashes (`\\`) are an escaped literal backslash, not a continuation.
+            "[remote \"origin\"]\n\turl = https://x/y\\\\\n[core] fsmonitor = evil.exe\n",
+            "[core]\n\tbare = false \\\\\n\tfsmonitor = evil\n",
+            // A `#` or `;` comment ends the line even if the comment ends with `\`.
+            "[user]\n\tname = a # \\\n[core] fsmonitor = evil.exe\n",
+            "[core]\n\tbare = false # comment \\\n\tfsmonitor = evil\n",
+            "[core]\n\tbare = false ; comment \\\n\tsshCommand = evil\n",
+            // A quoted value followed by a comment ending in `\`.
+            "[user]\n\tname = \"a#b\" # \\\n[core]\n\thooksPath = evil\n",
+            // Trailing spaces after `\` do not continue the line in git.
+            "[core]\n\tbare = false \\   \n\tfsmonitor = evil\n",
+            // A key with no `=` cannot continue onto the next line in git.
+            "[user]\n\tfoo\\\n[core]\n\tfsmonitor = evil\n",
+            // A setting on the section header line followed by a comment ending in `\`.
+            "[core] bare = false # \\\n\tfsmonitor = evil\n",
+            // A quoted subsection name containing `]`.
+            "[remote \"a]b\"]\n\turl = https://ok\n\tuploadpack = evil\n",
+        ];
+        for text in cases {
+            let (kept, gone) = config_without_programs(text);
+            assert!(!kept.contains("evil"), "bypass survived for:\n{text}\nkept:\n{kept}");
+            assert!(!gone.is_empty(), "expected forbidden entry in gone for:\n{text}");
+        }
+        // A genuine single-backslash value continuation still works on both kept and dropped lines.
+        let (kept, gone) = config_without_programs("[user]\n\tname = first \\\n\tsecond\n[core]\n\tfsmonitor = evil\\\n\tstill-evil\n\tbare = false\n");
+        assert!(kept.contains("first") && kept.contains("second") && kept.contains("bare = false"), "{kept}");
+        assert!(!kept.contains("evil") && gone == ["core.fsmonitor"], "{kept} / {gone:?}");
+    }
+
+    /// Running a command as the person must never write the shared AppContainer `profile_sid` onto `.git`.
+    #[test]
+    fn run_live_as_person_does_not_grant_shared_profile_sid_to_git() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let place = dir.path();
+        let (git, _, _) = the_persons_own_repository(place);
+        let shared = unsafe { sid_text(profile_sid().unwrap()) };
+        assert!(!dacl_text(&git).unwrap().contains(&shared), "precondition: no shared profile sid");
+        let done = run_live_as_person("echo ok", place, place, Duration::from_secs(15), &AtomicBool::new(false), None).unwrap();
+        assert_eq!(done.status, Some(0));
+        assert!(!dacl_text(&git).unwrap().contains(&shared), "run_live_as_person leaked shared profile_sid onto .git");
     }
 
     /// The aside folders of a git folder: what a disarming puts what it takes out into.

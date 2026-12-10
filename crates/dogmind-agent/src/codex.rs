@@ -704,6 +704,15 @@ impl Provider for Codex {
         true
     }
 
+    /// Cloud Codex turns are billed/rate-limited; never fire unsolicited prefix warm-ups.
+    fn idle(&self) -> bool {
+        false
+    }
+
+    fn warm(&self, _request: &Request, _cancel: &AtomicBool, _on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
+        Err(LlmError::Cancelled)
+    }
+
     fn stream(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
         let mut slot = self.server.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if slot.is_none() {
@@ -1044,5 +1053,14 @@ mod tests {
         let (text, pictures) = transcript(&Request { model: "m", messages: &messages, tools: None, effort: None, images: Some(&folder), japanese_letters: false, request_id: None });
         assert_eq!(pictures, [json!({"type": "image", "url": format!("data:image/png;base64,{}", crate::images::base64(&bytes))})]);
         assert!(text.contains("\"attached_images\":[1]") && !text.contains("media_type") && !text.contains("base64"), "{text}");
+    }
+
+    #[test]
+    fn codex_never_runs_prefix_warmups() {
+        let client = Codex::default();
+        assert!(!client.idle());
+        let messages = [crate::message::Message::text("user", ".")];
+        let request = Request { model: "m", messages: &messages, tools: None, effort: None, images: None, japanese_letters: false, request_id: None };
+        assert!(matches!(client.warm(&request, &AtomicBool::new(false), &mut |_| {}), Err(LlmError::Cancelled)));
     }
 }

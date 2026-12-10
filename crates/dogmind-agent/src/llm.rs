@@ -748,7 +748,11 @@ impl Provider for Client {
     }
 
     /// Straydog's `/slots`: idle where no slot is processing. No answer, or one it cannot read, is not idle: a warm-up can always be left out.
+    /// Public non-Straydog cloud endpoints are never probed or warmed.
     fn idle(&self) -> bool {
+        if !self.replay_reasoning && is_public_host(&self.base) {
+            return false;
+        }
         let cancel = AtomicBool::new(false);
         let Ok((200, slots)) = self.get_json(&self.root("/slots"), &cancel, IDLE_ASK_WITHIN) else { return false };
         slots.as_array().is_some_and(|slots| slots.iter().all(|slot| slot.get("is_processing").and_then(Value::as_bool) == Some(false)))
