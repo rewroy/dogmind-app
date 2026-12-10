@@ -2566,6 +2566,8 @@ struct App {
     diff_thumb_grab: Option<i32>,
     /// Clickable "Revert hunk" pill rects in `diff_view` coordinates, populated on each `paint_diff`.
     diff_revert_hits: std::cell::RefCell<Vec<(RECT, usize)>>,
+    /// Whether the currently displayed `/diff` file is inside the workspace and eligible for hunk revert.
+    diff_can_revert: bool,
     /// Pending in-place edit & resend target waiting on `Command::ListTurns` -> `Event::Turns`.
     pending_edit_resend: Option<EditResendTarget>,
     /// What stands in place of rows.
@@ -10343,6 +10345,7 @@ impl App {
         self.diff_starts = diffview::change_starts(&self.diff_rows);
         self.diff_words = if self.diff_rows.is_empty() { t("No changes.").to_string() } else { String::new() };
         self.diff_file = Some(at);
+        self.diff_can_revert = diff_path_in_workspace(&self.workspace, &change.path).is_some();
         self.diff_scroll = 0;
         self.diff_across = 0;
         self.diff_chosen = None;
@@ -10591,7 +10594,7 @@ impl App {
         let top_hunk_row = (!self.diff_rows.iter().any(|r| r.kind == RowKind::Hunk && r.hunk == Some(0)))
             .then(|| self.diff_rows.iter().position(|r| r.hunk == Some(0) && matches!(r.kind, RowKind::Added | RowKind::Removed)))
             .flatten();
-        let can_revert_hunk = !self.running && self.turn_view.is_none() && self.diff_file.is_some();
+        let can_revert_hunk = !self.running && self.turn_view.is_none() && self.diff_file.is_some() && self.diff_can_revert;
         let revert_label = t("Revert hunk");
         let pill_w = (text_width(self.fonts.small, revert_label) + 2 * pad).min((width - text_x).max(0));
         let pill_h = (row - s(4)).max(s(14));
@@ -11094,20 +11097,9 @@ impl App {
             return;
         }
         let Some(change) = self.diff_file.and_then(|at| self.changes.get(at)).cloned() else { return };
-        let rel = Path::new(&change.path);
-        if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-            self.say(&tf("Could not revert this change: {0}", &[&change.path]));
-            return;
-        }
-        let target = self.workspace.join(rel);
-        let (Ok(ws_canon), Ok(target_canon)) = (std::fs::canonicalize(&self.workspace), std::fs::canonicalize(&target)) else {
-            self.say(&tf("Could not revert this change: {0}", &[&change.path]));
+        let Some(target_canon) = diff_path_in_workspace(&self.workspace, &change.path) else {
             return;
         };
-        if !target_canon.starts_with(&ws_canon) {
-            self.say(&tf("Could not revert this change: {0}", &[&change.path]));
-            return;
-        }
         let content = match std::fs::read_to_string(&target_canon) {
             Ok(text) => text,
             Err(error) => {
@@ -11135,7 +11127,7 @@ impl App {
         let menu = CreatePopupMenu();
         let copy = wide(t("Copy"));
         AppendMenuW(menu, MF_STRING, M_DIFF_COPY, copy.as_ptr());
-        let hunk = if self.trajectory.is_none() && self.turn_view.is_none() && !self.running {
+        let hunk = if self.trajectory.is_none() && self.turn_view.is_none() && !self.running && self.diff_can_revert {
             self.diff_rows.get(row_at_click).and_then(|r| r.hunk)
         } else {
             None
@@ -15801,6 +15793,7 @@ impl App {
                             self.diff_rows.clear();
                             self.diff_starts.clear();
                             self.diff_file = None;
+                            self.diff_can_revert = false;
                             self.diff_chosen = None;
                             self.diff_words = t("No changes.").to_string();
                         } else {
@@ -19522,6 +19515,17 @@ fn command_line_twips() -> i32 {
 }
 
 /// What a card says of a call in two parts: the model's purpose (sentences, which belong with the reason), and what is run or written (which is code, or a path and the text of a file).
+/// Resolves a `/diff` change path iff it is a relative path without `..` whose canonical target stays inside `workspace`.
+fn diff_path_in_workspace(workspace: &Path, change_path: &str) -> Option<PathBuf> {
+    let rel = Path::new(change_path);
+    if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return None;
+    }
+    let ws_canon = std::fs::canonicalize(workspace).ok()?;
+    let target_canon = std::fs::canonicalize(workspace.join(rel)).ok()?;
+    target_canon.starts_with(&ws_canon).then_some(target_canon)
+}
+
 #[derive(Clone, Debug)]
 struct EditResendTarget {
     person_card_index: Option<usize>,
@@ -20460,6 +20464,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             diff_chosen: None,
             diff_thumb_grab: None,
             diff_revert_hits: std::cell::RefCell::new(Vec::new()),
+            diff_can_revert: false,
             pending_edit_resend: None,
             diff_words: String::new(),
             diff_file: None,
@@ -22848,5 +22853,21 @@ mod crypt_tests {
         assert_eq!(resolve_edit_resend_turn(&turns, Some(2), 3, "second live"), Some(3));
         // Clicking a compacted turn whose index is before rewindable turns returns None.
         assert_eq!(resolve_edit_resend_turn(&turns, Some(0), 3, "compacted turn"), None);
+    }
+
+    #[test]
+    fn diff_path_in_workspace_rejects_outside_and_parent_traversal() {
+        let root = crate::in_container::tempdir().unwrap();
+        let ws = root.path().join("ws");
+        let outside = root.path().join("outside.txt");
+        std::fs::create_dir_all(&ws).unwrap();
+        let inside = ws.join("inside.txt");
+        std::fs::write(&inside, "a").unwrap();
+        std::fs::write(&outside, "b").unwrap();
+
+        assert!(diff_path_in_workspace(&ws, "inside.txt").is_some());
+        assert!(diff_path_in_workspace(&ws, "../outside.txt").is_none());
+        assert!(diff_path_in_workspace(&ws, &outside.display().to_string()).is_none());
+        assert!(diff_path_in_workspace(&ws, "missing.txt").is_none());
     }
 }
