@@ -100,6 +100,7 @@ struct Server {
     child: Child,
     stdin: ChildStdin,
     incoming: Receiver<Incoming>,
+    stderr: std::sync::Arc<Mutex<std::collections::VecDeque<String>>>,
     next_id: u64,
 }
 
@@ -113,7 +114,7 @@ impl Drop for Server {
 
 impl Server {
     /// `stand_in`: what a test runs in place of the Codex CLI.
-    fn start(stand_in: Option<&StandIn>) -> Result<Server, LlmError> {
+    fn start(stand_in: Option<&StandIn>, cancel: &AtomicBool) -> Result<Server, LlmError> {
         let mut command = match stand_in {
             Some(stand_in) => stand_in(),
             None => {
@@ -124,7 +125,7 @@ impl Server {
                 command
             }
         };
-        command.env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        command.env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for name in KEPT_VARIABLES {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
@@ -134,6 +135,23 @@ impl Server {
         let mut child = command.spawn().map_err(|error| LlmError::Transient(format!("codex: {error}")))?;
         let stdin = child.stdin.take().ok_or_else(|| LlmError::Transient("codex has no stdin".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| LlmError::Transient("codex has no stdout".into()))?;
+        let stderr = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(16)));
+        if let Some(err_pipe) = child.stderr.take() {
+            let kept = stderr.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(err_pipe).lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let mut lines = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if lines.len() >= 16 {
+                        lines.pop_front();
+                    }
+                    lines.push_back(trimmed.chars().take(300).collect());
+                }
+            });
+        }
         let (sender, incoming) = channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -145,11 +163,16 @@ impl Server {
             }
             let _ = sender.send(Incoming::Closed);
         });
-        let mut server = Server { child, stdin, incoming, next_id: 1 };
-        let cancel = AtomicBool::new(false);
-        server.request("initialize", json!({"clientInfo": {"name": "dogmind", "title": "Dogmind", "version": env!("CARGO_PKG_VERSION")}, "capabilities": {"experimentalApi": false}}), &cancel, &mut |_| Ok(()))?;
+        let mut server = Server { child, stdin, incoming, stderr, next_id: 1 };
+        server.request("initialize", json!({"clientInfo": {"name": "dogmind", "title": "Dogmind", "version": env!("CARGO_PKG_VERSION")}, "capabilities": {"experimentalApi": false}}), cancel, &mut |_| Ok(()))?;
         server.send(&json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}))?;
         Ok(server)
+    }
+
+    fn stderr_tail(&self) -> String {
+        let lines = self.stderr.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let joined: String = lines.iter().rev().take(4).rev().cloned().collect::<Vec<_>>().join(" | ");
+        crate::safety::hide_secrets(&joined)
     }
 
     fn send(&mut self, message: &Value) -> Result<(), LlmError> {
@@ -173,7 +196,15 @@ impl Server {
                     }
                     return Ok(message);
                 }
-                Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => return Err(LlmError::Transient("the Codex app-server ended".into())),
+                Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
+                    let tail = self.stderr_tail();
+                    let msg = if tail.is_empty() {
+                        "the Codex app-server ended".to_string()
+                    } else {
+                        format!("the Codex app-server ended ({tail})")
+                    };
+                    return Err(LlmError::Transient(msg));
+                }
                 Err(RecvTimeoutError::Timeout) if started.elapsed() > limit => return Err(LlmError::Transient("the Codex app-server sent nothing for too long".into())),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -266,7 +297,7 @@ fn transcript(request: &Request) -> (String, Vec<Value>) {
         if let Some(fields) = value.as_object_mut() {
             fields.remove("reasoning_content");
             // (the app's facts and notes in a role of their own: whose a message is rests on its role, not only on its words)
-            if message.role == "user" && message.content.as_deref().is_some_and(crate::prompt::is_nudge) {
+            if message.role == "user" && message.content.as_deref().is_some_and(crate::prompt::is_from_app) {
                 fields.insert("role".to_string(), json!("app"));
             }
             if fields.remove("images").is_some() {
@@ -342,155 +373,258 @@ fn usage_of(raw: &Value) -> Option<Usage> {
 
 /// What a structured answer being written says so far (`output_schema`): its `kind`, once written whole, and as much of its `content` string as has come,
 /// its escapes undone (one cut in half waits for the rest). The rest of the object, `tool_calls` and any other, is gone past.
-fn partial_answer(raw: &str) -> (Option<String>, String) {
-    let chars: Vec<char> = raw.chars().collect();
-    let mut at = 0;
-    let skip_space = |at: &mut usize| {
-        while *at < chars.len() && chars[*at].is_whitespace() {
-            *at += 1;
-        }
+/// Decodes as much of a JSON string body (starting after its opening `"`) as is complete in `slice`.
+/// Returns `(decoded, bytes_consumed, closed)`. Incomplete escape sequences or unpaired high surrogates wait for more bytes.
+fn decode_json_string_piece(slice: &str) -> (String, usize, bool) {
+    let bytes = slice.as_bytes();
+    let mut out = String::new();
+    let mut at = 0usize;
+    let hex4 = |from: usize| -> Option<u32> {
+        let chunk = bytes.get(from..from + 4)?;
+        let text = std::str::from_utf8(chunk).ok()?;
+        u32::from_str_radix(text, 16).ok()
     };
-    // A string from its opening quote: what it holds so far, and whether it closed.
-    let string = |at: &mut usize| -> (String, bool) {
-        let mut out = String::new();
-        *at += 1;
-        while *at < chars.len() {
-            match chars[*at] {
-                '"' => {
-                    *at += 1;
-                    return (out, true);
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b == b'"' {
+            return (out, at + 1, true);
+        }
+        if b == b'\\' {
+            let Some(&kind) = bytes.get(at + 1) else { return (out, at, false) };
+            let simple = match kind {
+                b'n' => Some('\n'),
+                b't' => Some('\t'),
+                b'r' => Some('\r'),
+                b'b' => Some('\u{8}'),
+                b'f' => Some('\u{c}'),
+                b'"' | b'\\' | b'/' => Some(kind as char),
+                _ => None,
+            };
+            if let Some(ch) = simple {
+                out.push(ch);
+                at += 2;
+                continue;
+            }
+            if kind != b'u' {
+                out.push(kind as char);
+                at += 2;
+                continue;
+            }
+            let Some(first) = hex4(at + 2) else {
+                if bytes.len() < at + 6 {
+                    return (out, at, false);
                 }
-                '\\' => {
-                    let Some(&kind) = chars.get(*at + 1) else { return (out, false) };
-                    let simple = match kind {
-                        'n' => Some('\n'),
-                        't' => Some('\t'),
-                        'r' => Some('\r'),
-                        'b' => Some('\u{8}'),
-                        'f' => Some('\u{c}'),
-                        '"' | '\\' | '/' => Some(kind),
-                        _ => None,
-                    };
-                    if let Some(simple) = simple {
-                        out.push(simple);
-                        *at += 2;
+                at += 2;
+                continue;
+            };
+            if (0xD800..0xDC00).contains(&first) {
+                if bytes.len() < at + 12 {
+                    // Only wait if the remaining bytes can still be a `\uXXXX` low surrogate.
+                    let rest = &bytes[at + 6..];
+                    let could_be_pair = rest.is_empty()
+                        || (rest.len() == 1 && rest[0] == b'\\')
+                        || (rest.len() >= 2 && rest[0] == b'\\' && rest[1] == b'u');
+                    if could_be_pair {
+                        return (out, at, false);
+                    }
+                    // Lone high surrogate not followed by `\u`: consume only the 6 bytes of the first escape.
+                    at += 6;
+                    continue;
+                }
+                if bytes[at + 6] == b'\\' && bytes[at + 7] == b'u' {
+                    if let Some(second) = hex4(at + 8).filter(|v| (0xDC00..=0xDFFF).contains(v)) {
+                        if let Some(ch) = char::from_u32(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)) {
+                            out.push(ch);
+                        }
+                        at += 12;
                         continue;
                     }
-                    // (\uXXXX, and a surrogate pair as two of them: one not here whole yet waits)
-                    let hex = |from: usize| -> Option<u32> { (chars.len() >= from + 4).then(|| chars[from..from + 4].iter().collect::<String>()).and_then(|text| u32::from_str_radix(&text, 16).ok()) };
-                    let Some(first) = hex(*at + 2) else { return (out, false) };
-                    if (0xD800..0xDC00).contains(&first) {
-                        if chars.len() < *at + 12 {
-                            return (out, false);
-                        }
-                        let second = (chars[*at + 6] == '\\' && chars[*at + 7] == 'u').then(|| hex(*at + 8)).flatten().unwrap_or(0);
-                        out.extend(char::from_u32(0x10000 + ((first - 0xD800) << 10) + second.saturating_sub(0xDC00)));
-                        *at += 12;
-                    } else {
-                        out.extend(char::from_u32(first));
-                        *at += 6;
-                    }
                 }
-                other => {
-                    out.push(other);
-                    *at += 1;
+                at += 6;
+            } else {
+                if let Some(ch) = char::from_u32(first) {
+                    out.push(ch);
                 }
-            }
-        }
-        (out, false)
-    };
-    let (mut kind, mut content) = (None, String::new());
-    skip_space(&mut at);
-    if chars.get(at) != Some(&'{') {
-        return (kind, content);
-    }
-    at += 1;
-    loop {
-        skip_space(&mut at);
-        while chars.get(at) == Some(&',') {
-            at += 1;
-            skip_space(&mut at);
-        }
-        if chars.get(at) != Some(&'"') {
-            return (kind, content);
-        }
-        let (key, closed) = string(&mut at);
-        if !closed {
-            return (kind, content);
-        }
-        skip_space(&mut at);
-        if chars.get(at) != Some(&':') {
-            return (kind, content);
-        }
-        at += 1;
-        skip_space(&mut at);
-        if chars.get(at) == Some(&'"') {
-            let (value, closed) = string(&mut at);
-            match key.as_str() {
-                "content" => content = value,
-                "kind" if closed => kind = Some(value),
-                _ => {}
-            }
-            if !closed {
-                return (kind, content);
+                at += 6;
             }
             continue;
         }
-        // (any other value, gone past as it nests, its strings with their quotes; one not ended yet ends what can be read)
-        let mut depth = 0usize;
-        while at < chars.len() {
-            match chars[at] {
-                '"' => {
-                    if !string(&mut at).1 {
-                        return (kind, content);
-                    }
-                    continue;
-                }
-                '[' | '{' => depth += 1,
-                ']' | '}' if depth > 0 => depth -= 1,
-                ',' | '}' if depth == 0 => break,
-                _ => {}
-            }
+        // Plain UTF-8 run up to the next `"` or `\`.
+        let start = at;
+        while at < bytes.len() && bytes[at] != b'"' && bytes[at] != b'\\' {
             at += 1;
         }
-        if at >= chars.len() {
-            return (kind, content);
-        }
+        out.push_str(&slice[start..at]);
     }
+    (out, at, false)
+}
+
+#[cfg(test)]
+fn partial_answer(raw: &str) -> (Option<String>, String) {
+    let mut stream = AnswerStream::default();
+    stream.push("x", raw, &mut |_| {});
+    (stream.kind.clone(), stream.decoded.clone())
 }
 
 /// The answer as it is written, from the deltas of the agent's message: what of its `content` has been shown, once its `kind` says it is the final answer.
-/// A message of another item begins again (a commentary of plain words reads as no answer, and shows nothing).
+/// Parses incrementally in O(N) total time across arbitrarily many small deltas.
 #[derive(Default)]
 struct AnswerStream {
     item: String,
     raw: String,
-    shown: String,
+    /// Byte offset in `raw` up to which top-level fields have been parsed.
+    cursor: usize,
+    opened: bool,
+    /// When `Some`, we are currently inside the `"content"` JSON string at `cursor`.
+    in_content: bool,
+    kind: Option<String>,
+    decoded: String,
+    shown_len: usize,
 }
 
 impl AnswerStream {
+    fn reset(&mut self, item: &str) {
+        self.item = item.to_string();
+        self.raw.clear();
+        self.cursor = 0;
+        self.opened = false;
+        self.in_content = false;
+        self.kind = None;
+        self.decoded.clear();
+        self.shown_len = 0;
+    }
+
+    fn advance(&mut self) {
+        let bytes = self.raw.as_bytes();
+        let skip_ws = |at: &mut usize| {
+            while *at < bytes.len() && bytes[*at].is_ascii_whitespace() {
+                *at += 1;
+            }
+        };
+        if self.in_content {
+            let (chunk, consumed, closed) = decode_json_string_piece(&self.raw[self.cursor..]);
+            self.decoded.push_str(&chunk);
+            self.cursor += consumed;
+            if closed {
+                self.in_content = false;
+            } else {
+                return;
+            }
+        }
+        if !self.opened {
+            skip_ws(&mut self.cursor);
+            if bytes.get(self.cursor) != Some(&b'{') {
+                return;
+            }
+            self.cursor += 1;
+            self.opened = true;
+        }
+        loop {
+            let save = self.cursor;
+            skip_ws(&mut self.cursor);
+            while bytes.get(self.cursor) == Some(&b',') {
+                self.cursor += 1;
+                skip_ws(&mut self.cursor);
+            }
+            if bytes.get(self.cursor) != Some(&b'"') {
+                self.cursor = save;
+                return;
+            }
+            let (key, key_len, closed) = decode_json_string_piece(&self.raw[self.cursor + 1..]);
+            if !closed {
+                self.cursor = save;
+                return;
+            }
+            let mut at = self.cursor + 1 + key_len;
+            skip_ws(&mut at);
+            if bytes.get(at) != Some(&b':') {
+                self.cursor = save;
+                return;
+            }
+            at += 1;
+            skip_ws(&mut at);
+            let Some(&first) = bytes.get(at) else {
+                self.cursor = save;
+                return;
+            };
+            if first == b'"' {
+                if key == "content" {
+                    self.decoded.clear();
+                    self.shown_len = 0;
+                    self.cursor = at + 1;
+                    let (chunk, consumed, val_closed) = decode_json_string_piece(&self.raw[self.cursor..]);
+                    self.decoded.push_str(&chunk);
+                    self.cursor += consumed;
+                    if !val_closed {
+                        self.in_content = true;
+                        return;
+                    }
+                    continue;
+                }
+                let (value, val_len, val_closed) = decode_json_string_piece(&self.raw[at + 1..]);
+                if !val_closed {
+                    self.cursor = save;
+                    return;
+                }
+                if key == "kind" {
+                    self.kind = Some(value);
+                }
+                self.cursor = at + 1 + val_len;
+                continue;
+            }
+            // Skip any non-string JSON value (array, object, number, bool, null).
+            let mut depth = 0usize;
+            while at < bytes.len() {
+                match bytes[at] {
+                    b'"' => {
+                        let (_, len, val_closed) = decode_json_string_piece(&self.raw[at + 1..]);
+                        if !val_closed {
+                            self.cursor = save;
+                            return;
+                        }
+                        at += 1 + len;
+                        continue;
+                    }
+                    b'[' | b'{' => depth += 1,
+                    b']' | b'}' if depth > 0 => depth -= 1,
+                    b',' | b'}' if depth == 0 => break,
+                    _ => {}
+                }
+                at += 1;
+            }
+            if at >= bytes.len() {
+                self.cursor = save;
+                return;
+            }
+            self.cursor = at;
+        }
+    }
+
     fn push(&mut self, item: &str, delta: &str, on: &mut dyn FnMut(Delta)) {
         if item != self.item {
-            (self.item, self.raw) = (item.to_string(), String::new());
+            self.reset(item);
         }
         self.raw.push_str(delta);
-        let (kind, content) = partial_answer(&self.raw);
-        if kind.as_deref() != Some("final") {
+        self.advance();
+        if self.kind.as_deref() != Some("final") {
             return;
         }
-        if let Some(more) = content.strip_prefix(self.shown.as_str()).filter(|more| !more.is_empty()) {
-            on(Delta::Content(more));
-            self.shown = content;
+        if self.decoded.len() > self.shown_len {
+            let more = &self.decoded[self.shown_len..];
+            if !more.is_empty() {
+                on(Delta::Content(more));
+                self.shown_len = self.decoded.len();
+            }
         }
     }
 
     /// What of the finished answer was not shown as it came: all of it where nothing was, the rest where what was shown begins it, and nothing where what
     /// was shown is not how it begins (the answer kept is the finished one).
     fn rest<'a>(&self, content: &'a str) -> &'a str {
-        if self.shown.is_empty() {
+        if self.shown_len == 0 {
             content
         } else {
-            content.strip_prefix(self.shown.as_str()).unwrap_or("")
+            content.strip_prefix(&self.decoded[..self.shown_len]).unwrap_or("")
         }
     }
 }
@@ -540,11 +674,11 @@ impl Codex {
     pub fn models(&self) -> Result<Vec<String>, LlmError> {
         const PAGES: usize = 20;
         let mut slot = self.server.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cancel = AtomicBool::new(false);
         let server = match &mut *slot {
             Some(server) => server,
-            empty => empty.insert(Server::start(self.stand_in.as_ref())?),
+            empty => empty.insert(Server::start(self.stand_in.as_ref(), &cancel)?),
         };
-        let cancel = AtomicBool::new(false);
         let (mut models, mut cursor): (Vec<String>, Option<String>) = (Vec::new(), None);
         for _ in 0..PAGES {
             let mut params = json!({"includeHidden": false, "limit": 100});
@@ -649,7 +783,8 @@ impl Codex {
         let turn: Value = ended.unwrap_or(Value::Null);
         if turn.get("status").and_then(Value::as_str) != Some("completed") {
             let reason = turn.pointer("/error/message").and_then(Value::as_str).unwrap_or("the Codex turn did not complete");
-            return Err(LlmError::Rejected(crate::safety::hide_secrets(reason).chars().take(500).collect()));
+            let code = turn.pointer("/error/code").and_then(Value::as_str).unwrap_or("");
+            return Err(classify_turn_error(code, reason));
         }
         let text = final_text(&turn).ok_or_else(|| LlmError::Transient("the Codex turn ended with no answer".into()))?;
         let mut completion = completion_of(&text, usage)?;
@@ -716,7 +851,7 @@ impl Provider for Codex {
     fn stream(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
         let mut slot = self.server.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if slot.is_none() {
-            *slot = Some(Server::start(self.stand_in.as_ref())?);
+            *slot = Some(Server::start(self.stand_in.as_ref(), cancel)?);
         }
         let server = slot.as_mut().ok_or_else(|| LlmError::Transient("the Codex app-server did not start".into()))?;
         let result = Codex::turn(server, request, &self.anchors, cancel, on);
@@ -726,6 +861,38 @@ impl Provider for Codex {
         }
         result
     }
+}
+
+fn classify_turn_error(code: &str, reason: &str) -> LlmError {
+    let cleaned: String = crate::safety::hide_secrets(reason).chars().take(500).collect();
+    let lower = format!("{} {}", code.to_ascii_lowercase(), cleaned.to_ascii_lowercase());
+    if lower.contains("context_length_exceeded")
+        || lower.contains("context window")
+        || lower.contains("maximum context")
+        || lower.contains("prompt is too long")
+        || lower.contains("token limit")
+        || lower.contains("too many tokens")
+    {
+        return LlmError::Overflow(crate::llm::with_line(crate::llm::CONTEXT_FULL, &cleaned));
+    }
+    if lower.contains("rate_limit")
+        || lower.contains("rate limit")
+        || lower.contains("429")
+        || lower.contains("overloaded")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("server_error")
+        || lower.contains("internal error")
+        || lower.contains("connection reset")
+        || lower.contains("try again")
+    {
+        return LlmError::Transient(crate::llm::with_line(crate::llm::SERVER_BUSY, &cleaned));
+    }
+    LlmError::Rejected(cleaned)
 }
 
 #[cfg(test)]
@@ -1062,5 +1229,23 @@ mod tests {
         let messages = [crate::message::Message::text("user", ".")];
         let request = Request { model: "m", messages: &messages, tools: None, effort: None, images: None, japanese_letters: false, request_id: None };
         assert!(matches!(client.warm(&request, &AtomicBool::new(false), &mut |_| {}), Err(LlmError::Cancelled)));
+    }
+
+    #[test]
+    fn codex_turn_errors_distinguish_overflow_transient_and_rejected() {
+        assert!(matches!(classify_turn_error("context_length_exceeded", "Your input exceeds the context window"), LlmError::Overflow(_)));
+        assert!(matches!(classify_turn_error("", "Rate limit reached (429), please try again"), LlmError::Transient(_)));
+        assert!(matches!(classify_turn_error("server_error", "503 Service Unavailable"), LlmError::Transient(_)));
+        assert!(matches!(classify_turn_error("auth_error", "Invalid session token"), LlmError::Rejected(_)));
+    }
+
+    #[test]
+    fn partial_answer_lone_high_surrogate_does_not_eat_following_text() {
+        let (kind, content) = partial_answer(r#"{"kind":"final","content":"a\uD83Dabcdef"}"#);
+        assert_eq!(kind.as_deref(), Some("final"));
+        assert_eq!(content, "aabcdef");
+        let (kind, content) = partial_answer(r#"{"kind":"final","content":"ok\uD83D\uDE00!"}"#);
+        assert_eq!(kind.as_deref(), Some("final"));
+        assert_eq!(content, "ok😀!");
     }
 }

@@ -5362,17 +5362,31 @@ mod tests {
         assert!(!kept.contains("evil") && gone == ["core.fsmonitor"], "{kept} / {gone:?}");
     }
 
-    /// Running a command as the person must never write the shared AppContainer `profile_sid` onto `.git`.
+    /// Running a command as the person must never write the shared AppContainer `profile_sid` onto `.git`,
+    /// and a sandboxed command from another workspace must stay unable to write `.git/refs/heads/` both before and after.
     #[test]
     fn run_live_as_person_does_not_grant_shared_profile_sid_to_git() {
         let dir = crate::in_container::tempdir().unwrap();
-        let place = dir.path();
-        let (git, _, _) = the_persons_own_repository(place);
+        let place = dir.path().join("repo");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&place).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let (git, _, _) = the_persons_own_repository(&place);
+        let probe_before = git.join("refs\\heads\\probe-before");
+        let probe_after = git.join("refs\\heads\\probe-after");
         let shared = unsafe { sid_text(profile_sid().unwrap()) };
         assert!(!dacl_text(&git).unwrap().contains(&shared), "precondition: no shared profile sid");
-        let done = run_live_as_person("echo ok", place, place, Duration::from_secs(15), &AtomicBool::new(false), None).unwrap();
+        if !crate::in_container::cannot_run(crate::in_container::SANDBOX) {
+            let before = command(&format!("echo x> \"{}\"", probe_before.display()), &other, false);
+            assert!(before.status != Some(0) && !probe_before.exists(), "before: other workspace must not write .git/refs/heads");
+        }
+        let done = run_live_as_person("echo ok", &place, &place, Duration::from_secs(15), &AtomicBool::new(false), None).unwrap();
         assert_eq!(done.status, Some(0));
         assert!(!dacl_text(&git).unwrap().contains(&shared), "run_live_as_person leaked shared profile_sid onto .git");
+        if !crate::in_container::cannot_run(crate::in_container::SANDBOX) {
+            let after = command(&format!("echo x> \"{}\"", probe_after.display()), &other, false);
+            assert!(after.status != Some(0) && !probe_after.exists(), "after: other workspace must still not write .git/refs/heads");
+        }
     }
 
     /// The aside folders of a git folder: what a disarming puts what it takes out into.

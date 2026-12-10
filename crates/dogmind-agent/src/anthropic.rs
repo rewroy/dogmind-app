@@ -26,10 +26,12 @@ fn takes_fallbacks(model: &str) -> bool {
     FALLBACK_MODELS.iter().any(|known| model == *known || model.strip_prefix(known).is_some_and(|rest| rest.starts_with('-')))
 }
 const MAX_TOKENS: u64 = 64000;
+const MAX_CONTENT_BLOCKS: u64 = 256;
 
 pub struct Anthropic {
     base: Url,
     key: String,
+    max_tokens: u64,
 }
 
 fn assistant_blocks(message: &Message) -> Value {
@@ -70,6 +72,25 @@ pub fn convert(messages: &[Message]) -> (String, Vec<Value>) {
     convert_in(messages, None)
 }
 
+/// Merges a `user` content value into an existing `user` message so two consecutive user messages never reach the Messages API.
+fn push_user_message(out: &mut Vec<Value>, content: Value) {
+    if let Some(last) = out.last_mut().filter(|msg| msg.get("role").and_then(Value::as_str) == Some("user")) {
+        let to_blocks = |value: Value| -> Vec<Value> {
+            match value {
+                Value::Array(items) => items,
+                Value::String(text) if text.is_empty() => Vec::new(),
+                Value::String(text) => vec![json!({"type": "text", "text": text})],
+                other => vec![other],
+            }
+        };
+        let mut combined = to_blocks(last.get("content").cloned().unwrap_or(Value::Null));
+        combined.extend(to_blocks(content));
+        last["content"] = Value::Array(combined);
+        return;
+    }
+    out.push(json!({"role": "user", "content": content}));
+}
+
 /// The system prompt and the messages as the API spells them: a response's tool results go in one user message.
 pub fn convert_in(messages: &[Message], folder: Option<&Path>) -> (String, Vec<Value>) {
     let mut system = String::new();
@@ -86,16 +107,24 @@ pub fn convert_in(messages: &[Message], folder: Option<&Path>) -> (String, Vec<V
             continue;
         }
         if !results.is_empty() {
-            out.push(json!({"role": "user", "content": std::mem::take(&mut results)}));
+            push_user_message(&mut out, Value::Array(std::mem::take(&mut results)));
         }
         match message.role.as_str() {
-            "system" => system.push_str(message.content.as_deref().unwrap_or("")),
+            "system" => {
+                let text = message.content.as_deref().unwrap_or("");
+                if !text.is_empty() {
+                    if !system.is_empty() {
+                        system.push_str("\n\n");
+                    }
+                    system.push_str(text);
+                }
+            }
             "assistant" => out.push(json!({"role": "assistant", "content": assistant_blocks(message)})),
-            _ => out.push(json!({"role": "user", "content": user_content(message, folder)})),
+            _ => push_user_message(&mut out, user_content(message, folder)),
         }
     }
     if !results.is_empty() {
-        out.push(json!({"role": "user", "content": results}));
+        push_user_message(&mut out, Value::Array(results));
     }
     (system, out)
 }
@@ -124,10 +153,14 @@ pub fn tools_of(schemas: &Value) -> Vec<Value> {
 }
 
 pub fn request_body(request: &Request) -> Value {
+    request_body_with_limit(request, MAX_TOKENS)
+}
+
+fn request_body_with_limit(request: &Request, max_tokens: u64) -> Value {
     let (system, messages) = convert_in(request.messages, request.images);
     let mut body = json!({
         "model": request.model,
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": max_tokens.clamp(1, MAX_TOKENS),
         "stream": true,
         "messages": messages,
         "thinking": {"type": "adaptive", "display": "summarized"},
@@ -199,12 +232,15 @@ impl Assembly {
             }
             "content_block_start" => {
                 let block = event.get("content_block").and_then(Value::as_object).cloned().unwrap_or_default();
+                let Some(at_u64) = event.get("index").and_then(Value::as_u64).or(Some(self.blocks.len() as u64)).filter(|idx| *idx < MAX_CONTENT_BLOCKS) else {
+                    return Ok(());
+                };
+                let at = at_u64 as usize;
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                     if let Some(name) = block.get("name").and_then(Value::as_str) {
-                        on(Delta::Tool(event.get("index").and_then(Value::as_u64).unwrap_or(0) as usize, name));
+                        on(Delta::Tool(at, name));
                     }
                 }
-                let at = event.get("index").and_then(Value::as_u64).unwrap_or(self.blocks.len() as u64) as usize;
                 while self.blocks.len() <= at {
                     self.blocks.push(Map::new());
                     self.partial.push(String::new());
@@ -280,7 +316,7 @@ impl Assembly {
         for (mut block, partial) in self.blocks.into_iter().zip(self.partial) {
             match block.get("type").and_then(Value::as_str).unwrap_or("") {
                 "text" => completion.content.push_str(block.get("text").and_then(Value::as_str).unwrap_or("")),
-                "thinking" => completion.reasoning.push_str(block.get("thinking").and_then(Value::as_str).unwrap_or("")),
+                "thinking" => {}
                 "tool_use" => {
                     // With eager input streaming the JSON is not checked by the server, and a call cut by max_tokens is not whole.
                     if completion.finish == "length" {
@@ -314,7 +350,14 @@ fn reason_is_refusal(reason: &str) -> bool {
 
 impl Anthropic {
     pub fn new(base_url: &str, key: String) -> Result<Anthropic, String> {
-        Ok(Anthropic { base: Url::parse(base_url)?, key })
+        Ok(Anthropic { base: Url::parse(base_url)?, key, max_tokens: MAX_TOKENS })
+    }
+
+    pub fn with_max_tokens(mut self, max_tokens: u64) -> Anthropic {
+        if max_tokens > 0 {
+            self.max_tokens = max_tokens.min(MAX_TOKENS);
+        }
+        self
     }
 
     /// `model`: the beta of fallbacks goes with the models that take them.
@@ -326,18 +369,44 @@ impl Anthropic {
         headers
     }
 
-    /// The model's context, from the Models API.
-    pub fn context_of(&self, model: &str) -> Result<u64, String> {
+    /// Lists available models from `GET /v1/models` when the endpoint supports it.
+    pub fn models(&self) -> Result<Vec<String>, String> {
+        let cancel = AtomicBool::new(false);
+        let url = self.base.join("models");
+        let mut response = http::request("GET", &url, &self.headers(""), None, Duration::from_secs(10), &cancel).map_err(|failure| LlmError::from(failure).to_string())?;
+        if response.status != 200 {
+            return Ok(Vec::new());
+        }
+        let text = response.text().map_err(|failure| LlmError::from(failure).to_string())?;
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Ok(value.get("data").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|item| item.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string))
+            .collect())
+    }
+
+    /// The model's input context and output token cap from the Models API.
+    /// Compatible proxies that only serve `/v1/messages` (returning 404/405/501) fall back to defaults.
+    pub fn model_limits(&self, model: &str) -> Result<(u64, u64), String> {
         let cancel = AtomicBool::new(false);
         let url = self.base.join(&format!("models/{model}"));
         let mut response = http::request("GET", &url, &self.headers(model), None, Duration::from_secs(10), &cancel).map_err(|failure| LlmError::from(failure).to_string())?;
         let status = response.status;
         let text = response.text().map_err(|failure| LlmError::from(failure).to_string())?;
+        if matches!(status, 404 | 405 | 501) {
+            return Ok((DEFAULT_CONTEXT, MAX_TOKENS));
+        }
         if status != 200 {
             return Err(classify(status, &text).without(&self.key).to_string());
         }
         let value: Value = serde_json::from_str(&text).map_err(|_| llm::UNREADABLE.to_string())?;
-        Ok(value.get("max_input_tokens").and_then(Value::as_u64).unwrap_or(DEFAULT_CONTEXT))
+        let context = value.get("max_input_tokens").and_then(Value::as_u64).unwrap_or(DEFAULT_CONTEXT);
+        let max_out = value.get("max_tokens").and_then(Value::as_u64).unwrap_or(MAX_TOKENS).clamp(1, MAX_TOKENS);
+        Ok((context, max_out))
+    }
+
+    /// The model's context, from the Models API.
+    pub fn context_of(&self, model: &str) -> Result<u64, String> {
+        Ok(self.model_limits(model)?.0)
     }
 }
 
@@ -370,7 +439,7 @@ impl Provider for Anthropic {
     }
 
     fn stream(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
-        let text = request_body(request).to_string();
+        let text = request_body_with_limit(request, self.max_tokens).to_string();
         let url = self.base.join("messages");
         // (extra headers are ignored by the API)
         let mut headers = self.headers(request.model);
@@ -388,6 +457,12 @@ impl Provider for Anthropic {
                 let line: Vec<u8> = pending.drain(..=at).collect();
                 let line = String::from_utf8_lossy(&line);
                 let Some(data) = line.trim_end().strip_prefix("data:") else { continue };
+                assembly.event(data.trim_start(), on).map_err(|error| error.without(&self.key))?;
+            }
+        }
+        if !pending.is_empty() {
+            let line = String::from_utf8_lossy(&pending);
+            if let Some(data) = line.trim_end().strip_prefix("data:") {
                 assembly.event(data.trim_start(), on).map_err(|error| error.without(&self.key))?;
             }
         }
@@ -692,5 +767,35 @@ mod tests {
         let messages = [Message::text("user", ".")];
         let request = Request { model: DEFAULT_MODEL, messages: &messages, tools: None, effort: None, images: None, japanese_letters: false, request_id: None };
         assert!(matches!(client.warm(&request, &AtomicBool::new(false), &mut |_| {}), Err(LlmError::Cancelled)));
+    }
+
+    #[test]
+    fn convert_in_separates_system_messages_and_merges_adjacent_users() {
+        let messages = [
+            Message::text("system", "first"),
+            Message::text("system", "second"),
+            Message::text("user", "hello"),
+            Message::text("user", "follow-up"),
+        ];
+        let (system, out) = convert_in(&messages, None);
+        assert_eq!(system, "first\n\nsecond");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["role"], "user");
+        assert_eq!(out[0]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn context_of_falls_back_on_404_proxy() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}");
+        });
+        let client = Anthropic::new(&format!("http://127.0.0.1:{port}/v1"), "k".into()).unwrap();
+        assert_eq!(client.model_limits("custom-claude").unwrap(), (DEFAULT_CONTEXT, MAX_TOKENS));
     }
 }

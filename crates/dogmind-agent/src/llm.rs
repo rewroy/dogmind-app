@@ -355,7 +355,8 @@ impl Assembly {
             on(Delta::Content(text));
         }
         for call in delta.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
-            let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let Some(index) = call.get("index").and_then(Value::as_u64).or(Some(0)).filter(|index| *index < MAX_TOOL_CALLS) else { continue };
+            let index = index as usize;
             let calls = &mut self.completion.tool_calls;
             while calls.len() <= index {
                 calls.push(ToolCall { kind: "function".into(), ..ToolCall::default() });
@@ -663,10 +664,12 @@ pub enum Restart {
 
 impl Provider for Client {
     fn stream(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
+        let require = self.require_next.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let close = self.close_next.swap(false, std::sync::atomic::Ordering::Relaxed);
         // (a conversation's pictures go by their digests to a server that keeps them, once a request of it has sent them: what it is known by is the request's id)
         let conversation = request.request_id.and_then(|id| id.split('/').next()).filter(|id| self.image_digests && !id.is_empty());
         let Some(conversation) = conversation else {
-            return match self.post_with_app_role(&self.body_for(request), &mut || self.body_for(request), request.request_id, cancel, on) {
+            return match self.post_with_app_role(&self.body_with(request, None, close, require), &mut || self.body_with(request, None, close, require), request.request_id, cancel, on) {
                 Ok(completion) => Ok(completion),
                 Err(Refused::Failed(error)) => Err(error),
                 Err(Refused::ImageNotHeld) => Err(LlmError::Rejected(IMAGE_NOT_HELD.to_string())),
@@ -674,9 +677,9 @@ impl Provider for Client {
         };
         let holds = self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(conversation).cloned().unwrap_or_default();
         let mut sent = Vec::new();
-        let body = self.body_with(request, Some((&holds, &mut sent)));
+        let body = self.body_with(request, Some((&holds, &mut sent)), close, require);
         let mut again_sent = Vec::new();
-        let first = self.post_with_app_role(&body, &mut || { again_sent.clear(); self.body_with(request, Some((&holds, &mut again_sent))) }, request.request_id, cancel, on);
+        let first = self.post_with_app_role(&body, &mut || { again_sent.clear(); self.body_with(request, Some((&holds, &mut again_sent)), close, require) }, request.request_id, cancel, on);
         if !again_sent.is_empty() {
             sent = again_sent;
         }
@@ -684,29 +687,44 @@ impl Provider for Client {
             // (it started again, or let one go: none of it is known to be held any more, and the request goes again with all the bytes)
             Err(Refused::ImageNotHeld) => {
                 self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(conversation);
+                let empty = HashSet::new();
                 sent.clear();
-                let body = self.body_with(request, Some((&HashSet::new(), &mut sent)));
-                self.post(&body, request.request_id, cancel, on)
+                let body = self.body_with(request, Some((&empty, &mut sent)), close, require);
+                let mut retry_sent = Vec::new();
+                let retried = self.post_with_app_role(&body, &mut || { retry_sent.clear(); self.body_with(request, Some((&empty, &mut retry_sent)), close, require) }, request.request_id, cancel, on);
+                if !retry_sent.is_empty() {
+                    sent = retry_sent;
+                }
+                match retried {
+                    Ok(completion) => Ok(completion),
+                    Err(Refused::Failed(error)) => Err(error),
+                    Err(Refused::ImageNotHeld) => Err(LlmError::Rejected(IMAGE_NOT_HELD.to_string())),
+                }
             }
             Err(Refused::Failed(error)) => Err(error),
             Ok(completion) => Ok(completion),
         };
         if answered.is_ok() && !sent.is_empty() {
-            self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(conversation.to_string()).or_default().extend(sent);
+            let mut held = self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if held.len() >= MAX_HELD_CONVERSATIONS && !held.contains_key(conversation) {
+                held.clear();
+            }
+            held.entry(conversation.to_string()).or_default().extend(sent);
         }
         answered
     }
 
-    /// Straydog's: its body's `straydog.reasoning`, which a server that cannot close the thinking ignores.
+    /// Straydog's: its body's `straydog.reasoning`, only when `/props` (or `/v1/models` `meta`) advertised `reasoning_off: true`.
     fn close_thinking_once(&self) -> bool {
-        if self.replay_reasoning {
+        let will = self.replay_reasoning && self.reasoning_off;
+        if will {
             self.close_next.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        self.replay_reasoning
+        will
     }
 
     fn require_call_once(&self) -> bool {
-        let will = self.replay_reasoning && !self.required_refused.load(std::sync::atomic::Ordering::Relaxed);
+        let will = self.replay_reasoning && self.reasoning_off && !self.required_refused.load(std::sync::atomic::Ordering::Relaxed);
         if will {
             self.require_next.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -817,7 +835,10 @@ const NOT_CP932_HAN: &str = "not_cp932_han";
 const WRITING: &str = "straydog_tool_writing";
 
 /// The most calls one answer's pieces name: a piece for a place beyond is not one.
+/// The most tool calls one response can carry in `straydog_tool_writing` or `tool_calls`: bounds allocation against malformed indices.
 const MAX_WRITING_CALLS: u64 = 64;
+const MAX_TOOL_CALLS: u64 = 256;
+const MAX_HELD_CONVERSATIONS: usize = 64;
 
 /// How long a warm-up waits to hear whether the server is busy: a server slower than this to say so is left alone.
 const IDLE_ASK_WITHIN: Duration = Duration::from_secs(2);
@@ -837,6 +858,8 @@ pub struct Client {
     pub suppresses_letters: bool,
     /// The server says it can send the calls as the model writes them (see [`WRITING`]): an older one refuses the request that asks.
     pub tool_writing: bool,
+    /// The server says it accepts `straydog.reasoning: false` (`/props` or `/v1/models` `meta` `reasoning_off`).
+    pub reasoning_off: bool,
     /// Whether the model reads pictures, where the server says (`/props`): a picture is never sent to one that does not.
     pub vision: Option<bool>,
     /// What `/props` said of pictures when asked again, and when ([`Client::reads_pictures`]): a server that read none when the session
@@ -890,7 +913,7 @@ const VISION_ASKED_AGAIN: Duration = Duration::from_secs(10);
 
 impl Client {
     pub fn new(base_url: &str, key: Option<String>) -> Result<Client, String> {
-        Ok(Client { base: Url::parse(base_url)?, key, replay_reasoning: true, suppresses_letters: false, tool_writing: false, vision: None,
+        Ok(Client { base: Url::parse(base_url)?, key, replay_reasoning: true, suppresses_letters: false, tool_writing: false, reasoning_off: true, vision: None,
                     vision_asked: Default::default(), close_next: Default::default(), require_next: Default::default(), required_refused: Default::default(), own_engine: false, image_digests: false, app_role: None, app_role_refused: Default::default(), held: Default::default() })
     }
 
@@ -908,7 +931,9 @@ impl Client {
     }
 
     fn body_for(&self, request: &Request) -> Value {
-        self.body_with(request, None)
+        let require = self.require_next.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let close = self.close_next.swap(false, std::sync::atomic::Ordering::Relaxed);
+        self.body_with(request, None, close, require)
     }
 
     /// How the app's own messages go to this server: in the role it is known to take them in, as `developer` messages to OpenAI's API, and as the user's
@@ -935,7 +960,7 @@ impl Client {
             other => return other,
         };
         self.app_role_refused.store(true, std::sync::atomic::Ordering::Relaxed);
-        let answered = self.post_once(&again(), id, cancel, on);
+        let answered = self.post_or_without_required(&again(), id, cancel, on);
         // (refused again: it was not the role, and the first refusal is the one to tell)
         if matches!(answered, Err(Refused::Failed(LlmError::Rejected(_)))) {
             self.app_role_refused.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -962,7 +987,7 @@ impl Client {
     }
 
     /// The body of a request, with the pictures the server holds of this conversation named by their digests (`held`), whose digests go in `sent`.
-    fn body_with(&self, request: &Request, held: Option<(&HashSet<String>, &mut Vec<String>)>) -> Value {
+    fn body_with(&self, request: &Request, held: Option<(&HashSet<String>, &mut Vec<String>)>, close: bool, require: bool) -> Value {
         let reminders = self.reminders();
         let mut body = if self.replay_reasoning {
             request_body_held(request.model, request.messages, request.tools, request.effort, request.images, held, reminders)
@@ -977,8 +1002,7 @@ impl Client {
         if self.tool_writing && request.tools.is_some() {
             body["straydog"] = json!({"tool_writing": true});
         }
-        let require = self.require_next.swap(false, std::sync::atomic::Ordering::Relaxed);
-        if self.close_next.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if close {
             if !body.get("straydog").is_some_and(Value::is_object) {
                 body["straydog"] = json!({});
             }
@@ -996,9 +1020,12 @@ impl Client {
         self.key.iter().map(|key| ("Authorization".to_string(), format!("Bearer {key}"))).collect()
     }
 
-    /// The server root: `/health` and `/props` sit beside `/v1`.
+    /// The server root: `/health` and `/props` sit beside `/v1`, keeping any reverse-proxy subpath prefix before `/v1`.
     fn root(&self, path: &str) -> Url {
-        Url { path: path.to_string(), ..self.base.clone() }
+        let base_path = self.base.path.trim_end_matches('/');
+        let prefix = base_path.strip_suffix("/v1").unwrap_or("");
+        let suffix = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+        Url { path: format!("{prefix}{suffix}"), ..self.base.clone() }
     }
 
     /// Nothing listening where the app's own engine is will not change in a few seconds (the app starts it again); any other server, a person's own on this machine
@@ -1016,15 +1043,6 @@ impl Client {
         match failure {
             Failure::Connect(detail) if !detail.contains("os error") && !detail.contains(&at) => format!("{NO_ANSWER}{detail}"),
             _ => format!("{NO_ANSWER}{at}"),
-        }
-    }
-
-    fn post(&self, body: &Value, id: Option<&str>, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
-        match self.post_once(body, id, cancel, on) {
-            Ok(completion) => Ok(completion),
-            Err(Refused::Failed(error)) => Err(error),
-            // (not one that named a picture by digest: the server's words for it, as any refusal of a request)
-            Err(Refused::ImageNotHeld) => Err(LlmError::Rejected(IMAGE_NOT_HELD.to_string())),
         }
     }
 
@@ -1059,6 +1077,16 @@ impl Client {
                 }
                 let Some(data) = line.strip_prefix("data:") else { continue };
                 let data = data.trim_start();
+                if data == "[DONE]" {
+                    return Ok(assembly.finish());
+                }
+                assembly.event(data, on).map_err(|error| self.without_key(error))?;
+            }
+        }
+        if !pending.is_empty() {
+            let line = String::from_utf8_lossy(&pending);
+            let line = line.trim_end();
+            if let Some(data) = line.strip_prefix("data:").map(str::trim_start) {
                 if data == "[DONE]" {
                     return Ok(assembly.finish());
                 }
@@ -1135,22 +1163,36 @@ impl Client {
         if models.is_null() {
             return Err(NOT_FOUND.to_string());
         }
-        let (status, props) = self.get_json(&self.root("/props"), &cancel, within).map_err(|failure| self.no_answer(failure))?;
+        let (status, props) = match self.get_json(&self.root("/props"), &cancel, within) {
+            Ok(got) => got,
+            // (a gateway forwarding only `/v1/*` may reject `/props`: fall back to `/v1/models` `meta`)
+            Err(_) => (0, Value::Null),
+        };
         // (no `/props` is a server without that part of llama-server's interface, and nothing against it; a refused key is the same refusal)
         if matches!(status, 401 | 403) {
             return Err(KEY_REFUSED.to_string());
         }
-        let model = models.pointer("/data/0/id").and_then(Value::as_str).unwrap_or("default").to_string();
-        let context = props.pointer("/default_generation_settings/n_ctx").and_then(Value::as_u64).unwrap_or(0);
+        let meta = models.pointer("/data/0/meta").unwrap_or(&Value::Null);
+        let models_list: Vec<String> = models.get("data").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|item| item.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string))
+            .collect();
+        let model = models_list.first().cloned().unwrap_or_else(|| "default".to_string());
+        let context = props.pointer("/default_generation_settings/n_ctx").and_then(Value::as_u64)
+            .or_else(|| meta.get("n_ctx").and_then(Value::as_u64))
+            .unwrap_or(0);
         let straydog = props.get("build_info").and_then(Value::as_str).is_some_and(|build| build.starts_with("straydog"))
             || models.pointer("/data/0/owned_by").and_then(Value::as_str) == Some("straydog");
-        let vision = props.pointer("/modalities/vision").and_then(Value::as_bool);
-        let suppresses_letters = props.get("suppress").and_then(Value::as_array).is_some_and(|names| names.iter().any(|name| name.as_str() == Some(NOT_CP932_HAN)));
-        let tool_writing = props.get("tool_writing").and_then(Value::as_bool) == Some(true);
-        let image_digests = props.get("image_digests").and_then(Value::as_bool) == Some(true);
-        let latest_reminder = props.get("latest_reminder").and_then(Value::as_bool) == Some(true);
-        let system_after_first = props.get("system_after_first").and_then(Value::as_bool);
-        Ok(ServerInfo { model, context, straydog, vision, suppresses_letters, tool_writing, image_digests, latest_reminder, system_after_first })
+        let vision = props.pointer("/modalities/vision").and_then(Value::as_bool)
+            .or_else(|| meta.get("vision").and_then(Value::as_bool));
+        let has_suppress = |value: &Value| value.get("suppress").and_then(Value::as_array).is_some_and(|names| names.iter().any(|name| name.as_str() == Some(NOT_CP932_HAN)));
+        let suppresses_letters = has_suppress(&props) || has_suppress(meta);
+        let flag = |name: &str| props.get(name).and_then(Value::as_bool).or_else(|| meta.get(name).and_then(Value::as_bool));
+        let tool_writing = flag("tool_writing") == Some(true);
+        let reasoning_off = flag("reasoning_off") == Some(true);
+        let image_digests = flag("image_digests") == Some(true);
+        let latest_reminder = flag("latest_reminder") == Some(true);
+        let system_after_first = flag("system_after_first");
+        Ok(ServerInfo { model, models: models_list, context, straydog, vision, suppresses_letters, tool_writing, reasoning_off, image_digests, latest_reminder, system_after_first })
     }
 }
 
@@ -1173,6 +1215,8 @@ pub enum Health {
 #[derive(Debug, Clone, Default)]
 pub struct ServerInfo {
     pub model: String,
+    /// All model ids `/v1/models` listed, in order.
+    pub models: Vec<String>,
     pub context: u64,
     pub straydog: bool,
     /// Whether the model reads pictures, where the server says: none where it does not, and then only a request can tell.
@@ -1180,6 +1224,8 @@ pub struct ServerInfo {
     pub suppresses_letters: bool,
     /// Whether the server sends the calls as the model writes them.
     pub tool_writing: bool,
+    /// Whether the server accepts `straydog.reasoning: false`.
+    pub reasoning_off: bool,
     /// Whether the server keeps the pictures it was sent and takes one again by its digest.
     pub image_digests: bool,
     /// Whether the server takes the app's own messages in the role `latest_reminder`.
@@ -2077,5 +2123,94 @@ mod tests {
         assert!(!client.answers());
         let said = client.describe().unwrap_err();
         assert!(said.starts_with(NO_ANSWER) && !said.contains("os error"), "{said}");
+    }
+
+    #[test]
+    fn root_preserves_reverse_proxy_subpath_prefix() {
+        let proxied = Client::new("https://proxy.example.com/straydog/v1", None).unwrap();
+        assert_eq!(proxied.root("/props").path, "/straydog/props");
+        assert_eq!(proxied.root("/health").path, "/straydog/health");
+        let plain = Client::new("http://127.0.0.1:8080/v1", None).unwrap();
+        assert_eq!(plain.root("/props").path, "/props");
+    }
+
+    #[test]
+    fn reasoning_off_guards_close_thinking_once_and_meta_fallback_works() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if head.starts_with("GET /sub/v1/models ") {
+                    ("200 OK", json!({"data": [{"id": "Qwen4-35B-A3B", "owned_by": "straydog", "meta": {"n_ctx": 131072, "vision": true, "tool_writing": true, "reasoning_off": true, "image_digests": true, "latest_reminder": true, "system_after_first": false, "suppress": [NOT_CP932_HAN]}}, {"id": "second-model"}]}).to_string())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        let mut client = Client::new(&format!("http://127.0.0.1:{port}/sub/v1"), None).unwrap();
+        let info = client.describe().unwrap();
+        assert_eq!(info.model, "Qwen4-35B-A3B");
+        assert_eq!(info.models, vec!["Qwen4-35B-A3B", "second-model"]);
+        assert_eq!(info.context, 131072);
+        assert!(info.straydog && info.vision == Some(true) && info.tool_writing && info.reasoning_off && info.image_digests && info.latest_reminder && info.suppresses_letters);
+        assert_eq!(info.system_after_first, Some(false));
+        client.reasoning_off = false;
+        assert!(!client.close_thinking_once());
+        assert!(!client.require_call_once());
+    }
+
+    #[test]
+    fn app_role_retry_preserves_close_thinking_and_required_tool_choice() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let kept = bodies.clone();
+        std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 16384];
+                let body_start = loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let head = String::from_utf8_lossy(&req[..at]).to_ascii_lowercase();
+                    let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length: ")?.parse().ok()).unwrap_or(0);
+                    if req.len() >= at + 4 + len {
+                        break at + 4;
+                    }
+                };
+                kept.lock().unwrap().push(serde_json::from_slice(&req[body_start..]).unwrap());
+                if attempt == 0 {
+                    let err = r#"{"error":{"message":"invalid role latest_reminder"}}"#;
+                    let _ = stream.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{err}", err.len()).as_bytes());
+                } else {
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{sse}", sse.len()).as_bytes());
+                }
+            }
+        });
+        let mut client = Client::new(&format!("http://127.0.0.1:{port}/v1"), None).unwrap();
+        client.app_role = Some(REMINDER_ROLE);
+        assert!(client.close_thinking_once() && client.require_call_once());
+        let messages = [
+            Message::text("user", "hi"),
+            Message::text("user", &format!("{} note", crate::prompt::APP_FACTS)),
+        ];
+        let tools = json!([{"type": "function", "function": {"name": "t", "parameters": {}}}]);
+        let req = Request { model: "m", messages: &messages, tools: Some(&tools), effort: None, images: None, japanese_letters: false, request_id: None };
+        let res = client.stream(&req, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(res.content, "ok");
+        let sent = bodies.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].pointer("/straydog/reasoning"), Some(&json!(false)));
+        assert_eq!(sent[1].get("tool_choice"), Some(&json!("required")));
     }
 }
