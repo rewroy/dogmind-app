@@ -62,9 +62,16 @@ fn is_vision_file(name: &str) -> bool {
     name.ends_with(".gguf") && (name.starts_with("mmproj") || name.contains("-Vision-"))
 }
 
-/// Where the engine looks: the bundle's folder and the one above it, which all a model's quantizations share.
+/// The folder Straydog keeps a projector fetched as it is in (Inkling-2-Mini's mmproj-F16.gguf), in the bundle's folder or the one above.
+const PROJECTOR_FOLDER: &str = "mmproj";
+
+/// Where the engine looks, in its order: the projector folder in the bundle's folder and in the one above, then those two folders themselves,
+/// which all a model's quantizations share. (Without the projector folder, a projector setup put there was taken for none, and could not be set
+/// aside; with it after the others, a file beside the bundle was said to be the one in use when the engine took the one in that folder.)
 fn places(installed: &Installed) -> Vec<PathBuf> {
-    std::iter::once(installed.model.clone()).chain(installed.model.parent().map(Path::to_path_buf)).collect()
+    let around: Vec<PathBuf> = std::iter::once(installed.model.clone()).chain(installed.model.parent().map(Path::to_path_buf)).collect();
+    let projectors: Vec<PathBuf> = around.iter().map(|place| place.join(PROJECTOR_FOLDER)).collect();
+    projectors.into_iter().chain(around).collect()
 }
 
 /// Every file the engine would find, or every one set aside: not the first only.
@@ -200,6 +207,33 @@ mod tests {
         let beside = dir.path().join("Qwen").join("mmproj-Qwen3.8-Flash-Next-BF16.gguf");
         file(&beside);
         assert_eq!(state(&read), State::On(beside));
+    }
+
+    /// Inkling-2-Mini's projector, which setup puts in a folder of its own beside the bundle, and which its engine finds there alone.
+    #[test]
+    fn a_projector_in_its_own_folder_counts_and_is_set_aside_there() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (config, read) = setup(dir.path(), "");
+        let projector = dir.path().join("Qwen").join("mmproj").join("mmproj-F16.gguf");
+        std::fs::create_dir_all(projector.parent().unwrap()).unwrap();
+        file(&projector);
+        assert_eq!(state(&read), State::On(projector.clone()));
+        switch(&config, false).unwrap();
+        let aside = dir.path().join("Qwen").join("mmproj").join("mmproj-F16.gguf.off");
+        assert!(!projector.exists() && aside.is_file());
+        assert_eq!(state(&read), State::Off(aside));
+        switch(&config, true).unwrap();
+        assert_eq!(state(&read), State::On(projector.clone()));
+        // A file beside the bundle as well (one fetched by hand) is not the one said to be in use: the engine takes the folder's first.
+        let beside = dir.path().join("Qwen").join("mmproj-F16.gguf");
+        file(&beside);
+        assert_eq!(state(&read), State::On(projector.clone()));
+        std::fs::remove_file(&beside).unwrap();
+        // And in the bundle's own folder too, before the one above.
+        let inside = read.model.join("mmproj").join("mmproj-F16.gguf");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        file(&inside);
+        assert_eq!(state(&read), State::On(inside));
     }
 
     #[test]
