@@ -156,16 +156,60 @@ fn last_engine_error(data: &Path, log: &str) -> String {
     }
 }
 
+/// Case-insensitive replacement on Windows so `C:\Users\Ada` and `c:\users\ada` are both stripped.
+fn replace_case_insensitive(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    let lower_text = text.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    if !lower_text.contains(&lower_needle) {
+        return text.to_string();
+    }
+    // Only safe when ASCII case-folding preserves byte lengths; fall back to exact replace otherwise.
+    if lower_text.len() != text.len() || lower_needle.len() != needle.len() {
+        return text.replace(needle, replacement);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    while let Some(pos) = lower_text[from..].find(&lower_needle) {
+        let at = from + pos;
+        out.push_str(&text[from..at]);
+        out.push_str(replacement);
+        from = at + needle.len();
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
 /// The person's name is not what a report is for.
 fn without_the_person(text: &str, home: Option<&str>, user: Option<&str>) -> String {
     let mut text = text.to_string();
     if let Some(home) = home.filter(|home| !home.is_empty()) {
-        text = text.replace(home, "%USERPROFILE%");
+        text = replace_case_insensitive(&text, home, "%USERPROFILE%");
     }
-    if let Some(user) = user.filter(|user| user.len() >= 3) {
-        text = text.replace(user, "%USERNAME%");
+    if let Some(user) = user.filter(|user| !user.is_empty()) {
+        // Always scrub `\Users\<name>\` even for 1-2 character usernames.
+        text = replace_case_insensitive(&text, &format!("\\Users\\{user}\\"), "\\Users\\%USERNAME%\\");
+        text = replace_case_insensitive(&text, &format!("/Users/{user}/"), "/Users/%USERNAME%/");
+        if user.len() >= 3 {
+            text = replace_case_insensitive(&text, user, "%USERNAME%");
+        }
     }
     text
+}
+
+/// Reads at most the trailing `max_bytes` of `path` so a multi-hundred-MB `engine.log` is never loaded whole into RAM.
+fn read_log_tail(path: &Path, max_bytes: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
+    let len = file.metadata().map_or(0, |meta| meta.len());
+    if len > max_bytes as u64 {
+        let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
+    }
+    let mut buf = Vec::with_capacity((len as usize).min(max_bytes));
+    let _ = file.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn last_lines(text: &str, count: usize) -> String {
@@ -194,10 +238,12 @@ pub fn write_report(data: &Path, settings: &Settings, about_this_pc: &str) -> Re
     for crash in crashes.iter().rev().take(3).rev() {
         text.push_str(&format!("\n--- {} ---\n{}\n", crash.file_name().map_or(String::new(), |name| name.to_string_lossy().into_owned()), std::fs::read_to_string(crash).unwrap_or_default()));
     }
-    let log = std::fs::read(crate::engine::log_path(data)).map_or(String::new(), |bytes| String::from_utf8_lossy(&bytes).into_owned());
+    let log = read_log_tail(&crate::engine::log_path(data), 512 * 1024);
     text.push_str(&format!("\n--- the last engine error ---\n{}\n", last_engine_error(data, &log)));
     text.push_str(&format!("\n--- the last of the engine's log ---\n{}\n", last_lines(&log, MOST_LOG_LINES)));
     let text = without_the_person(&text, std::env::var("USERPROFILE").ok().as_deref(), std::env::var("USERNAME").ok().as_deref());
+    let text = crate::mask::hide_keys(&text);
+    let text = dogmind_agent::safety::hide_secrets(&text);
     let path = data.join("report.txt");
     std::fs::create_dir_all(data).and_then(|()| std::fs::write(&path, text)).map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(path)
@@ -351,5 +397,21 @@ mod tests {
         assert!(!text.contains("192.168.7.7") && !text.contains("credential"), "{text}");
         assert_eq!(without_the_person("C:\\Users\\me\\x and me", Some("C:\\Users\\me"), Some("me")), "%USERPROFILE%\\x and me", "too short a name is not replaced in the words");
         assert_eq!(without_the_person("C:\\Users\\みやけ\\x みやけ", Some("C:\\Users\\みやけ"), Some("みやけ")), "%USERPROFILE%\\x %USERNAME%");
+    }
+
+    #[test]
+    fn report_masks_secrets_handles_case_and_reads_large_log_tail() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let secret_key = concat!("sk-ant-api03-", "0123456789abcdefghijklmnop");
+        let log_path = crate::engine::log_path(dir.path());
+        // Write > 600 KiB of log lines with a secret near the end.
+        let mut big = "padding line for tail test\n".repeat(25_000);
+        big.push_str(&format!("leaked {secret_key} at C:\\users\\ada\\file.txt\n"));
+        std::fs::write(&log_path, big).unwrap();
+        let report = std::fs::read_to_string(write_report(dir.path(), &Settings::default(), "GPU").unwrap()).unwrap();
+        assert!(!report.contains(secret_key), "secret leaked into report");
+        assert!(report.contains("sk-ant-api0") || report.contains("hidden"), "{report}");
+        assert_eq!(without_the_person("c:\\users\\Ada\\work", Some("C:\\Users\\Ada"), Some("Ada")), "%USERPROFILE%\\work");
+        assert_eq!(without_the_person("D:\\Users\\ab\\work", None, Some("ab")), "D:\\Users\\%USERNAME%\\work");
     }
 }

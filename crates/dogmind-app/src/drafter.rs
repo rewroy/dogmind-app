@@ -9,6 +9,7 @@ use crate::vision::Installed;
 use std::path::{Path, PathBuf};
 
 const KEY: &str = "model_draft";
+const DRAFT_MAX_KEY: &str = "draft_max";
 
 /// Which drafter: each has a file of its own name, in a folder of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +35,13 @@ impl DrafterKind {
 
     /// The name the engine looks for in the folder `model_draft` names.
     pub fn file_name(self) -> &'static str {
+        self.file_name_for(None)
+    }
+
+    /// Model-specific drafter filename (Qwen4-35B-A3B uses its own DFlash2 GGUF).
+    pub fn file_name_for(self, model: Option<&str>) -> &'static str {
         match self {
+            DrafterKind::Dflash2 if model == Some("Qwen4-35B-A3B") => "Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
             DrafterKind::Dflash2 => "Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf",
             DrafterKind::Mtp => "Qwen3.8-Flash-Next-MTP-Q2_0.gguf",
         }
@@ -64,7 +71,19 @@ pub fn directory(installed: &Installed, kind: DrafterKind) -> PathBuf {
 
 /// `straydog fetch-mtp` or `straydog fetch-dflash`, for the folder the drafter goes in.
 pub fn fetch_arguments(kind: DrafterKind, directory: &Path) -> Vec<String> {
-    vec![kind.fetch().into(), "--model-draft".into(), directory.display().to_string()]
+    fetch_arguments_for(kind, directory, None)
+}
+
+/// Model-aware fetch arguments: passes `--model-name <model>` to `fetch-dflash` when a non-default model (such as `Qwen4-35B-A3B`) is selected.
+pub fn fetch_arguments_for(kind: DrafterKind, directory: &Path, model: Option<&str>) -> Vec<String> {
+    let mut args = vec![kind.fetch().into()];
+    if kind == DrafterKind::Dflash2 {
+        if let Some(model) = model.filter(|m| !m.is_empty() && *m != "Qwen3.8-Flash-Next") {
+            args.extend(["--model-name".into(), model.to_string()]);
+        }
+    }
+    args.extend(["--model-draft".into(), directory.display().to_string()]);
+    args
 }
 
 /// Whether a run of `straydog` is one of these fetches. Each downloads and converts on the CPU: it reads no shard of the model and takes nothing of the card, so the engine that is running
@@ -73,13 +92,43 @@ pub fn is_fetch(args: &[String]) -> bool {
     args.first().is_some_and(|first| [DrafterKind::Dflash2, DrafterKind::Mtp].iter().any(|kind| first == kind.fetch()))
 }
 
-/// Whether `directory` has the drafter the engine would take: DFlash2's file by the one name the engine looks for, and for MTP a `.gguf` of any name, as `fetch-mtp` has made it since it
-/// began. The tensors a drafter is built from are not one.
+/// Whether `directory` has the drafter the engine would take: DFlash2's file by name (matching Qwen3.8 or Qwen4 `*-DFlash2-*.gguf`),
+/// and for MTP a `.gguf` of any name, as `fetch-mtp` has made it since it began. The tensors a drafter is built from are not one.
 pub fn has_drafter(directory: &Path, kind: DrafterKind) -> bool {
+    has_drafter_for(directory, kind, None)
+}
+
+pub fn has_drafter_for(directory: &Path, kind: DrafterKind, model: Option<&str>) -> bool {
     match kind {
-        DrafterKind::Dflash2 => directory.join(kind.file_name()).is_file(),
+        DrafterKind::Dflash2 => {
+            if let Some(model) = model {
+                return directory.join(kind.file_name_for(Some(model))).is_file();
+            }
+            directory.join(kind.file_name()).is_file()
+                || std::fs::read_dir(directory).into_iter().flatten().flatten().any(|entry| {
+                    let path = entry.path();
+                    path.is_file()
+                        && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                            let lower = name.to_ascii_lowercase();
+                            lower.ends_with(".gguf") && lower.contains("dflash2")
+                        })
+                })
+        }
         DrafterKind::Mtp => std::fs::read_dir(directory).into_iter().flatten().flatten().any(|entry| entry.path().extension().is_some_and(|extension| extension == "gguf")),
     }
+}
+
+/// Whether a line sets `draft_max = 0` (the explicit drafter-off marker).
+fn is_draft_max_zero(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    !trimmed.starts_with('#') && crate::vision::int_of(trimmed, DRAFT_MAX_KEY) == Some(0)
+}
+
+/// Whether a line sets `draft_max` (active or commented).
+fn is_draft_max(line: &str, active_only: bool) -> bool {
+    let trimmed = line.trim_start();
+    let bare = if active_only { trimmed } else { trimmed.trim_start_matches('#').trim_start() };
+    (!active_only || !trimmed.starts_with('#')) && bare.split_once('=').is_some_and(|(name, _)| name.trim() == DRAFT_MAX_KEY)
 }
 
 /// Whether a line of the settings is `model_draft`'s: one that sets it, or with `or_put_aside` one that a `#` has put aside too.
@@ -96,12 +145,15 @@ fn quoted(path: &Path) -> String {
 }
 
 /// The settings with `model_draft` naming `directory`: the line there already, set or put aside, is replaced, and so is one that names the other drafter (there is one line, whichever
-/// drafter it names); with none, it goes after `model`, with the rest of what setup writes at the top of the file.
+/// drafter it names); with none, it goes after `model`, with the rest of what setup writes at the top of the file. Any `draft_max = 0` left by `turn_off` is removed so drafting runs again.
 fn with_drafter(config: &str, directory: &Path) -> Option<String> {
     let line = format!("{KEY} = {}", quoted(directory));
     let mut lines: Vec<String> = Vec::new();
     let mut placed = false;
     for existing in config.lines() {
+        if is_draft_max_zero(existing) {
+            continue;
+        }
         if is_key(existing, true) {
             if !placed {
                 lines.push(line.clone());
@@ -118,9 +170,42 @@ fn with_drafter(config: &str, directory: &Path) -> Option<String> {
     Some(lines.join("\n") + "\n")
 }
 
-/// The settings with `model_draft` put aside by a `#`: its value stays there to read.
+/// Whether `config` names a model whose own GGUF holds a built-in MTP layer (Qwen4-35B-A3B),
+/// so Straydog auto-enables MTP unless `draft_max = 0` is written explicitly.
+fn has_builtin_mtp(config: &str) -> bool {
+    crate::vision::value_of(config, "model_name").as_deref() == Some("Qwen4-35B-A3B")
+}
+
+/// The settings with `model_draft` put aside by a `#` (its value stays there to read). When `write_zero` is true
+/// (such as Qwen4-35B-A3B whose own GGUF holds MTP), `draft_max = 0` is also written so Straydog does not auto-enable drafting.
+fn without_drafter_opts(config: &str, write_zero: bool) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut wrote_zero = false;
+    for line in config.lines() {
+        if is_key(line, false) {
+            lines.push(format!("# {}", line.trim_start()));
+        } else if write_zero && is_draft_max(line, true) {
+            if !wrote_zero {
+                lines.push(format!("{DRAFT_MAX_KEY} = 0"));
+                wrote_zero = true;
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if write_zero && !wrote_zero {
+        if let Some(at) = lines.iter().position(|line| is_key(line, true) || line.trim_start().split_once('=').is_some_and(|(name, _)| name.trim() == "model")) {
+            lines.insert(at + 1, format!("{DRAFT_MAX_KEY} = 0"));
+        } else {
+            lines.push(format!("{DRAFT_MAX_KEY} = 0"));
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
 fn without_drafter(config: &str) -> String {
-    config.lines().map(|line| if is_key(line, false) { format!("# {}", line.trim_start()) } else { line.to_string() }).collect::<Vec<_>>().join("\n") + "\n"
+    without_drafter_opts(config, has_builtin_mtp(config))
 }
 
 /// Puts the drafter that the fetch has made in `directory` into the settings, in place of the one they named before, if any: MTP's gives way to DFlash2's on the same line. Whether
@@ -138,13 +223,21 @@ pub fn turn_on(config_file: &Path, directory: &Path, kind: DrafterKind) -> Resul
     Ok(true)
 }
 
-/// Takes `model_draft` out of the settings, for the engine's next start: its file stays where it is. Whether anything was changed.
+/// Takes `model_draft` out of the settings for the engine's next start: its file stays where it is.
+/// For built-in MTP models (Qwen4-35B-A3B), also writes `draft_max = 0` so Straydog disables drafting.
 pub fn turn_off(config_file: &Path) -> Result<bool, String> {
     let config = std::fs::read_to_string(config_file).map_err(|error| format!("{}: {error}", config_file.display()))?;
-    if !config.lines().any(|line| is_key(line, false)) {
+    let write_zero = has_builtin_mtp(&config);
+    let has_active_draft = config.lines().any(|line| is_key(line, false));
+    let already_zero = config.lines().any(is_draft_max_zero);
+    if !has_active_draft && (!write_zero || already_zero) {
         return Ok(false);
     }
-    crate::settings::write_whole(config_file, without_drafter(&config).as_bytes())?;
+    let written = without_drafter_opts(&config, write_zero);
+    if written.trim_end() == config.trim_end() {
+        return Ok(false);
+    }
+    crate::settings::write_whole(config_file, written.as_bytes())?;
     Ok(true)
 }
 
@@ -211,7 +304,7 @@ mod tests {
     use crate::engine::Bundle;
 
     fn installed(model: &str) -> Installed {
-        Installed { model: PathBuf::from(model), bundle: Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_S"), drafter: None, named: None }
+        Installed { model: PathBuf::from(model), bundle: Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_S"), drafter: None, named: None, draft_disabled: false }
     }
 
     #[test]
@@ -462,5 +555,37 @@ mod tests {
         // (settings of 0.1.3 and before name Qwen3.8 by its quantization alone)
         std::fs::write(&config, "model = 'D:\\m\\Qwen\\IQ2_XS'\nquant = \"IQ2_XS\"\n").unwrap();
         assert_eq!(dflash2_after_setup(&config), Some(PathBuf::from(r"D:\m\Qwen\dflash2")));
+    }
+
+    #[test]
+    fn qwen4_turn_off_writes_draft_max_zero_and_turn_on_removes_it() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let model = dir.path().join("Qwen4-35B-A3B").join("Unsloth-UD-Q4_K_XL");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("Qwen4-35B-A3B-UD-Q4_K_XL.gguf"), b"x").unwrap();
+        let config = dir.path().join("engine.toml");
+        std::fs::write(&config, format!("model = '{}'\nmodel_name = \"Qwen4-35B-A3B\"\nprovider = \"Unsloth\"\nquant = \"UD-Q4_K_XL\"\n", model.display())).unwrap();
+        assert_eq!(turn_off(&config), Ok(true));
+        let off = std::fs::read_to_string(&config).unwrap();
+        assert!(off.contains("draft_max = 0"), "{off}");
+        assert!(crate::vision::installed(&off).unwrap().draft_disabled);
+        assert_eq!(turn_off(&config), Ok(false), "already off");
+        assert_eq!(turn_on(&config, &model, DrafterKind::Mtp), Ok(true));
+        let on = std::fs::read_to_string(&config).unwrap();
+        assert!(!on.contains("draft_max = 0") && !crate::vision::installed(&on).unwrap().draft_disabled, "{on}");
+    }
+
+    #[test]
+    fn qwen4_dflash2_uses_model_name_argument_and_filename() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let folder = dir.path().join("dflash2");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(
+            fetch_arguments_for(DrafterKind::Dflash2, &folder, Some("Qwen4-35B-A3B")),
+            ["fetch-dflash", "--model-name", "Qwen4-35B-A3B", "--model-draft", &folder.display().to_string()]
+        );
+        std::fs::write(folder.join(DrafterKind::Dflash2.file_name_for(Some("Qwen4-35B-A3B"))), b"x").unwrap();
+        assert!(has_drafter_for(&folder, DrafterKind::Dflash2, Some("Qwen4-35B-A3B")));
+        assert!(has_drafter(&folder, DrafterKind::Dflash2));
     }
 }

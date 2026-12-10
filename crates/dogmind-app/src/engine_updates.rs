@@ -239,9 +239,17 @@ fn check_model(exe: &Path, settings: &Settings, data: &Path) -> std::result::Res
     if !engine::is_set_up(data) {
         return Ok(());
     }
+    let check_settings = Settings {
+        keep_conversation: false,
+        speed_first: settings.speed_first && engine::server_takes(exe, "--expert-floor"),
+        no_prefix_cache: settings.no_prefix_cache && engine::server_takes(exe, "--no-prefix-cache"),
+        gpu: settings.gpu.clone().filter(|_| engine::server_takes(exe, "--gpu")),
+        split_mode: settings.split_mode.clone().filter(|_| engine::server_takes(exe, "--split-mode")),
+        ..settings.clone()
+    };
     let mut command = Command::new(exe);
     command
-        .args(engine::engine_arguments(settings, data))
+        .args(engine::engine_arguments(&check_settings, data))
         .arg("--check-model")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -257,38 +265,47 @@ fn check_model(exe: &Path, settings: &Settings, data: &Path) -> std::result::Res
             &[&error],
         )
     })?;
+    // Drain stdout and stderr concurrently so output larger than the ~4 KiB Windows pipe buffer never deadlocks try_wait().
+    fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let out_reader = drain(child.stdout.take());
+    let err_reader = drain(child.stderr.take());
     let start = Instant::now();
-    loop {
-        if child
-            .try_wait()
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            break;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            break status;
         }
         if start.elapsed() >= model_check_limit() {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
             return Err(t("The new Straydog model check timed out.").into());
         }
         std::thread::sleep(Duration::from_millis(25));
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        let said = String::from_utf8_lossy(&output.stdout);
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if status.success() {
+        let said = String::from_utf8_lossy(&stdout);
         if said.lines().count() == 1 && said.starts_with("Straydog model ready: ") {
             return Ok(());
         }
         return Err(t("The new Straydog returned an unreadable model check result.").into());
     }
-    if output.status.code() == Some(2) {
+    if status.code() == Some(2) {
         return Err(
             t("The new Straydog does not support model checks, so it was not selected.").into(),
         );
     }
-    let reason = String::from_utf8_lossy(&output.stderr)
+    let reason = String::from_utf8_lossy(&stderr)
         .lines()
         .next()
         .unwrap_or(t("Model check failed."))
@@ -459,13 +476,14 @@ fn atomic_selection(folder: &Path, text: &str) -> std::io::Result<()> {
 }
 
 pub fn prefer_bundled_if_newer(data: &Path) {
-    let Some(active) = selected(data) else { return };
     let Some(bundled) = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|folder| folder.join("straydog.exe")))
+        .filter(|path| path.is_file())
     else {
         return;
     };
+    let Some(active) = selected(data) else { return };
     let (Some(here), Some(built_in)) = (version(&active), version(&bundled)) else {
         return;
     };
@@ -473,6 +491,52 @@ pub fn prefer_bundled_if_newer(data: &Path) {
         let _ = fs::remove_file(root(data).join(SELECTED));
         let _ = fs::remove_file(root(data).join(PENDING));
     }
+}
+
+/// Removes obsolete `engine-updates/v*` directories that are neither selected, waiting, nor currently running,
+/// preventing ~600 MB per Straydog update from leaking indefinitely on disk.
+pub fn prune_old_versions(data: &Path, keep_extra: Option<&str>) {
+    let folder = root(data);
+    let mut keep = std::collections::HashSet::new();
+    for v in selection(data) {
+        keep.insert(format!("v{v}"));
+    }
+    if let Some(v) = waiting(data) {
+        keep.insert(format!("v{v}"));
+    }
+    if let Some(v) = keep_extra {
+        keep.insert(format!("v{v}"));
+    }
+    for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('v') && !name.ends_with(".partial") && !keep.contains(&name) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Checks whether the volume containing `path` has at least `needed` free bytes available.
+#[cfg(windows)]
+fn has_free_disk_space(path: &Path, needed: u64) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let target = if path.exists() { path } else { path.parent().unwrap_or(path) };
+    let wide: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut avail = 0u64;
+    // SAFETY: valid NUL-terminated wide path and writable u64 pointer.
+    if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+        return true;
+    }
+    avail >= needed
+}
+
+#[cfg(not(windows))]
+fn has_free_disk_space(_path: &Path, _needed: u64) -> bool {
+    true
 }
 
 /// Check in the background after app startup. An unreachable GitHub is a normal offline start.
@@ -490,10 +554,14 @@ pub enum Look {
     Staged(Result),
 }
 
-/// The look and the fetch, with why wherever nothing is done. `asked`: the person pressed "Check for updates", which the switch for the app's own
-/// looks and a metered connection do not hold back, as they do not hold back the app's own update then. `told` hears the release's version and
-/// the bytes that have arrived of the whole (the exe, then the zip with cuBLAS).
+/// The look and the fetch, with why wherever nothing is done. Evaluates metered status on the caller's thread if not pre-evaluated.
 pub fn look_and_stage(settings: &Settings, data: &Path, stop: &AtomicBool, asked: bool, told: &mut dyn FnMut(&str, u64, u64)) -> Look {
+    let metered = !asked && crate::machine::connection_is_metered();
+    look_and_stage_with_metered(settings, data, stop, asked, metered, told)
+}
+
+/// Same as `look_and_stage`, taking a pre-evaluated `metered` flag (computed on the COM-initialized UI thread).
+pub fn look_and_stage_with_metered(settings: &Settings, data: &Path, stop: &AtomicBool, asked: bool, metered: bool, told: &mut dyn FnMut(&str, u64, u64)) -> Look {
     let not = |why: String, trouble: bool| Look::NotLooked { why, trouble };
     if !asked && !settings.check_straydog_updates {
         return not(t("Straydog is not updated automatically.").into(), false);
@@ -527,7 +595,7 @@ pub fn look_and_stage(settings: &Settings, data: &Path, stop: &AtomicBool, asked
     if failed_before(data, &release) {
         return not(tf("Straydog {0} failed to start on this PC before, so it was not fetched again.", &[&release.version]), true);
     }
-    if !asked && crate::machine::connection_is_metered() {
+    if !asked && metered {
         return not(t("The update was not downloaded: this connection is metered. Check for updates downloads it anyway.").into(), false);
     }
     if stop.load(Ordering::Relaxed) {
@@ -540,11 +608,19 @@ pub fn look_and_stage(settings: &Settings, data: &Path, stop: &AtomicBool, asked
             return Look::UpToDate(version(&fetched).unwrap_or_default());
         }
     }
-    // (the exe, then the zip with cuBLAS: their sizes are the whole; SHA256SUMS is a few hundred bytes)
-    let whole = release.exe.size + release.zip.as_ref().map_or(0, |zip| zip.size);
+    let required_bytes = release.exe.size.saturating_add(release.zip.as_ref().map_or(0, |z| z.size)).saturating_add(64 << 20);
+    if !has_free_disk_space(data, required_bytes) {
+        return not(t("Not enough free disk space to download the Straydog update.").into(), true);
+    }
+    // Start progress total with the standalone exe size; only include the cuBLAS zip size if the zip is actually fetched.
+    let mut whole = if running.is_some() { release.exe.size } else { release.exe.size + release.zip.as_ref().map_or(0, |zip| zip.size) };
     let mut done = 0u64;
+    let zip_url = release.zip.as_ref().map(|zip| zip.url.as_str());
     let mut fetch = |asset: &Setup, target: &Path, stop: &AtomicBool| {
         let counted = asset.url != release.sums.url;
+        if running.is_some() && Some(asset.url.as_str()) == zip_url && whole == release.exe.size {
+            whole = whole.saturating_add(asset.size);
+        }
         let before = done;
         let result = updates::fetch_straydog_asset_told(asset, target, stop, &mut |arrived, _| {
             if counted {
@@ -556,7 +632,11 @@ pub fn look_and_stage(settings: &Settings, data: &Path, stop: &AtomicBool, asked
         }
         result
     };
-    Look::Staged(stage_with(&release, running.as_deref(), settings, data, stop, &mut fetch))
+    let outcome = stage_with(&release, running.as_deref(), settings, data, stop, &mut fetch);
+    if matches!(outcome, Result::Ready(_)) {
+        prune_old_versions(data, running_version.as_deref());
+    }
+    Look::Staged(outcome)
 }
 
 /// One staging at a time, in this app: the look after the start and a first fetch the person asked for work in the same folder, and each
@@ -644,6 +724,7 @@ pub fn take_waiting(data: &Path) -> Option<String> {
         select(data, version).ok()?;
     }
     let _ = fs::remove_file(root(data).join(WAITING));
+    prune_old_versions(data, None);
     version
 }
 
