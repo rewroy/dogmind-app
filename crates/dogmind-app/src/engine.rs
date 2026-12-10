@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use dogmind_agent::llm::{Client, Health};
@@ -586,15 +586,38 @@ pub fn not_found_short() -> &'static str {
     if started_inside_a_zip() { t("Started from inside the zip: extract it first") } else { t("straydog.exe is not beside this app") }
 }
 
-/// What Straydog can run here. For another thread: it looks at the GPU, which takes a moment.
-pub fn load_catalog(straydog: &Path) -> Result<Catalog, String> {
+/// What `setup --list --held` is told of the memory this app's engine holds ([`Client::gpus_held`]): GiB a GPU, in the order of the
+/// GPUs' numbers up to the last it uses, 0 for one it does not; None when it holds none. Setup counts that memory as free, as it is once
+/// the engine stops for another model, and the list shown while a conversation runs does not call every model too big for the card.
+pub fn held_argument(held: &[(usize, u64)]) -> Option<String> {
+    let last = held.iter().filter(|(_, bytes)| *bytes > 0).map(|(device, _)| *device).max()?;
+    let mut each = vec![0u64; last + 1];
+    for &(device, bytes) in held.iter().filter(|(device, _)| *device <= last) {
+        each[device] += bytes;
+    }
+    let gib = |bytes: u64| if bytes == 0 { "0".to_string() } else { format!("{:.2}", bytes as f64 / (1u64 << 30) as f64) };
+    Some(each.into_iter().map(gib).collect::<Vec<_>>().join(","))
+}
+
+/// [`held_argument`] for this app's own engine on `port`, asked now: None with no engine, or one that does not say (still loading, or older).
+pub fn held_by_engine(port: Option<u16>) -> Option<String> {
+    held_argument(&client(port?).gpus_held().ok()?)
+}
+
+/// What Straydog can run here, `held` ([`held_argument`]) counted as free where this Straydog takes it. For another thread: it looks at
+/// the GPU, which takes a moment.
+pub fn load_catalog(straydog: &Path, held: Option<&str>) -> Result<Catalog, String> {
     let run = |args: &[&str]| {
         let mut command = Command::new(straydog);
         command.args(args).stdin(Stdio::null());
         hidden(&mut command);
         command.output().map_err(|error| start_failure(straydog, &error))
     };
-    let listed = run(&["setup", "--list"])?;
+    let mut list = vec!["setup", "--list"];
+    if let Some(held) = held.filter(|_| setup_takes(straydog, "--held")) {
+        list.extend(["--held", held]);
+    }
+    let listed = run(&list)?;
     if let Some(why) = why_it_did_not_begin(listed.status.code()) {
         return Err(why);
     }
@@ -934,17 +957,39 @@ impl Drop for Engine {
             return;
         };
         let limit = self.stop_limit;
-        let ending = std::thread::Builder::new().name("engine-stop".into()).spawn(move || {
+        let counted = Ending::begin();
+        // (if the thread cannot be made, the closure is dropped unrun: the job it held ends the engine, and the count goes down with it)
+        let _ = std::thread::Builder::new().name("engine-stop".into()).spawn(move || {
+            // (counted down last, after the end and the job, a panic too: whoever waits sees the engine gone. Moved into locals declared after it, the
+            // child and the job are dropped before it when a panic unwinds; left as the closure's captures, they would be dropped after its locals.)
+            let _counted = counted;
+            let mut child = child;
+            let job = job;
             end_gracefully(&mut child, stop, limit);
             let _ = child.wait();
+            drop(child);
             // (the job is let go once it has ended: until then, an app that is killed takes the engine with it)
             drop(job);
         });
-        match ending {
-            Ok(thread) => ENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(thread),
-            // (nothing was moved out of this value that the closure's failure did not drop: the job it held ended the engine)
-            Err(_) => {}
-        }
+    }
+}
+
+/// One engine asked to stop whose end has not been seen yet, counted in [`ENDING`] from `begin` until this is dropped.
+struct Ending;
+
+impl Ending {
+    fn begin() -> Ending {
+        *ENDING.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+        Ending
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        let (count, changed) = &ENDING;
+        let mut left = count.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *left -= 1;
+        changed.notify_all();
     }
 }
 
@@ -953,15 +998,18 @@ impl Drop for Engine {
 /// when the app is not to keep the conversation.
 pub const ENGINE_STOP: Duration = Duration::from_secs(20);
 
-/// The engines asked to stop whose ends are waited for on threads of their own.
-static ENDING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+/// How many engines asked to stop have not ended yet (each is waited for on a thread of its own), and the signal that the count went down. A count, and
+/// not the threads to join: two that wait at once (a vision switch and a setup started after it) both wait for every one of them, where taking the threads
+/// let the second go at once, with the engine still holding its files and the card.
+static ENDING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
 /// Wait until every engine that was asked to stop has ended (at most [`ENGINE_STOP`] after it was asked): at the end of the app, which a job would
 /// otherwise take the engine from in the middle of its keeping, and before anything that needs the engine's files or the card.
 pub fn wait_for_endings() {
-    let threads = std::mem::take(&mut *ENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-    for thread in threads {
-        let _ = thread.join();
+    let (count, changed) = &ENDING;
+    let mut left = count.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while *left > 0 {
+        left = changed.wait(left).unwrap_or_else(|poisoned| poisoned.into_inner());
     }
 }
 
@@ -1361,6 +1409,22 @@ pub fn run_setup(straydog: &Path, args: &[String], lines: &Sender<SetupLine>, wa
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn what_the_engine_holds_is_told_a_gpu_at_a_time_in_the_order_of_their_numbers() {
+        const GIB: u64 = 1 << 30;
+        // (nothing held, or nothing said: setup is not told)
+        assert_eq!(held_argument(&[]), None);
+        assert_eq!(held_argument(&[(0, 0)]), None);
+        assert_eq!(held_argument(&[(0, 9 * GIB + GIB / 2)]).as_deref(), Some("9.50"));
+        // (the second GPU alone: the first is there, and holds nothing of this engine's)
+        assert_eq!(held_argument(&[(1, 9 * GIB + GIB / 2)]).as_deref(), Some("0,9.50"));
+        assert_eq!(held_argument(&[(1, 12 * GIB), (0, 14 * GIB)]).as_deref(), Some("14.00,12.00"));
+        // (a GPU after the last that holds anything is left out, as one it does not use)
+        assert_eq!(held_argument(&[(0, 3 * GIB), (1, 0)]).as_deref(), Some("3.00"));
+        // With no engine there is nothing to ask.
+        assert_eq!(held_by_engine(None), None);
+    }
 
     /// The quantizations of the bundles an entry list has, and the names it shows.
     fn quants(entries: &[CatalogEntry]) -> Vec<&str> {
@@ -1861,12 +1925,33 @@ mod tests {
         (child, stop)
     }
 
-    /// Whether the process `id` is running (its name shows in the task list).
-    fn is_running(id: u32) -> bool {
-        let mut command = Command::new("tasklist");
-        command.args(["/FI", &format!("PID eq {id}"), "/NH"]).stdin(Stdio::null());
-        hidden(&mut command);
-        String::from_utf8_lossy(&command.output().unwrap().stdout).split_whitespace().any(|word| word == id.to_string())
+    /// A process held by a handle of the test's own, opened while it runs. Its id is not given to another process while the handle is held, and the handle
+    /// tells the end of this process and of no other: Windows gives an ended process's id to the next ones soon, and a look by id alone (the task list) once
+    /// found a process that came after it, while a build was starting processes beside the tests.
+    struct Watched(windows_sys::Win32::Foundation::HANDLE);
+
+    impl Watched {
+        fn new(id: u32) -> Watched {
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+            // SAFETY: a handle opened here, closed when this is dropped.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, id) };
+            assert!(!handle.is_null(), "the process {id} could not be opened");
+            Watched(handle)
+        }
+
+        fn has_ended(&self) -> bool {
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            // SAFETY: the handle is open until this is dropped.
+            unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            // SAFETY: opened in `new`, closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
     }
 
     /// An engine that is asked to stop is waited for: it ends by itself, and is not killed (it exits with the code it chose, which a killed process does not); one
@@ -1905,14 +1990,14 @@ mod tests {
             return;
         }
         let (child, stop) = stoppable(false);
-        let id = child.id();
+        let watched = Watched::new(child.id());
         let engine = Engine { child: Some(child), _job: None, stop: Some(stop), stop_limit: Duration::from_secs(20), not_held: None, said: Said::default(), exited: None, port: 0 };
         assert!(engine.stops_gracefully());
         let began = std::time::Instant::now();
         drop(engine);
         assert!(began.elapsed() < Duration::from_secs(2), "the drop waited {:?}", began.elapsed());
         wait_for_endings();
-        assert!(!is_running(id), "it has ended by the time the app may go");
+        assert!(watched.has_ended(), "it has ended by the time the app may go");
         // one that does not end: killed after the limit it was given
         let (child, stop) = stoppable(true);
         let engine = Engine { child: Some(child), _job: None, stop: Some(stop), stop_limit: Duration::from_millis(500), not_held: None, said: Said::default(), exited: None, port: 0 };
@@ -1927,6 +2012,26 @@ mod tests {
         let began = std::time::Instant::now();
         drop(engine);
         assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    }
+
+    /// Two waits at once, as when a vision switch and then a setup each wait on a thread of their own for the engine they stopped: the second, begun while the
+    /// first is waiting, waits as well for that engine, and returns only once it has ended (it was let go at once, while the engine still held its files and
+    /// the card).
+    #[test]
+    fn a_second_wait_begun_while_the_first_is_waiting_waits_for_the_same_engine() {
+        if crate::in_container::cannot_run(crate::in_container::PROGRAMS) {
+            return;
+        }
+        let (child, stop) = stoppable(true);
+        let watched = Watched::new(child.id());
+        let engine = Engine { child: Some(child), _job: None, stop: Some(stop), stop_limit: Duration::from_millis(1500), not_held: None, said: Said::default(), exited: None, port: 0 };
+        drop(engine);
+        let first = std::thread::spawn(wait_for_endings);
+        // (the first has begun to wait well before this: it is killed only after the limit)
+        std::thread::sleep(Duration::from_millis(300));
+        wait_for_endings();
+        assert!(watched.has_ended(), "the second wait returned while the engine was still running");
+        first.join().unwrap();
     }
 
     /// An engine stand-in: a program that writes `lines` to its error stream and exits with `code`, listened to as the engine is.

@@ -6273,7 +6273,7 @@ impl App {
                 Some(straydog) => {
                     let poster = self.poster.clone();
                     std::thread::spawn(move || {
-                        let size = engine::load_catalog(&straydog).ok().and_then(|catalog| catalog.entries.into_iter().find(|entry| entry.is(&installed.bundle))).and_then(|entry| entry.vision_bytes);
+                        let size = engine::load_catalog(&straydog, None).ok().and_then(|catalog| catalog.entries.into_iter().find(|entry| entry.is(&installed.bundle))).and_then(|entry| entry.vision_bytes);
                         poster.send(Note::VisionSize(size));
                     });
                 }
@@ -9746,8 +9746,8 @@ impl App {
                 };
                 // Whether it can, which takes a look at the GPU: the row changes when that has been done.
                 if let Some(straydog) = straydog.clone().filter(|_| !model_ready) {
-                    let poster = self.poster.clone();
-                    std::thread::spawn(move || { let said = engine::load_catalog(&straydog); poster.send(Note::Catalog(straydog, said)) });
+                    let (poster, port) = (self.poster.clone(), self.engine.as_ref().map(|engine| engine.port));
+                    std::thread::spawn(move || { let said = engine::load_catalog(&straydog, engine::held_by_engine(port).as_deref()); poster.send(Note::Catalog(straydog, said)) });
                 }
                 self.list_rows = vec![
                     ListRow { title: t("On this PC, with Straydog").into(), detail: this_pc.into(), active: false },
@@ -10131,8 +10131,9 @@ impl App {
                             None if !self.setting_up => self.panel_log = t("Asking Straydog...").into(),
                             None => {}
                         }
-                        let poster = self.poster.clone();
-                        std::thread::spawn(move || { let said = engine::load_catalog(&straydog); poster.send(Note::Catalog(straydog, said)) });
+                        // (what this app's running engine holds of the card counts as free: it stops for a model chosen here)
+                        let (poster, port) = (self.poster.clone(), self.engine.as_ref().map(|engine| engine.port));
+                        std::thread::spawn(move || { let said = engine::load_catalog(&straydog, engine::held_by_engine(port).as_deref()); poster.send(Note::Catalog(straydog, said)) });
                     }
                     None => self.panel_log = engine::not_found_words().into(),
                 }
@@ -11784,7 +11785,7 @@ impl App {
         std::thread::spawn(move || {
             let about = match engine::find(&settings) {
                 None => "straydog.exe not found".to_string(),
-                Some(straydog) => match engine::load_catalog(&straydog) {
+                Some(straydog) => match engine::load_catalog(&straydog, None) {
                     Ok(catalog) => format!("{}{}", catalog.machine, catalog.refusal.map_or(String::new(), |refusal| format!("  ({})", refusal.short()))),
                     Err(error) => error,
                 },
@@ -12298,6 +12299,7 @@ impl App {
         let _ = handle.commands.send(Command::SetEffort(self.effort_to_send()));
         if let Some((provider, model, window)) = &self.provider {
             let _ = handle.commands.send(Command::Provider(provider.clone(), model.clone(), *window));
+            let _ = handle.commands.send(Command::ServedModel(self.served_model.clone()));
         }
         (handle, events)
     }
@@ -13428,6 +13430,18 @@ impl App {
         self.panel_problem = true;
         self.panel_scroll = self.panel_extent;
         self.layout();
+    }
+
+    /// An engine that did not start, said on the models page too while it is open: a setup there starts the engine, and the conversation the
+    /// failure is told in is behind the page, where the setup's last line and "starts when you write" were all that showed.
+    unsafe fn start_failure_on_models_page(&mut self, words: &str, said: Option<&str>) {
+        if self.panel == Panel::Models {
+            let text = match said {
+                Some(said) => format!("{}\n{}", words.trim_end(), said.trim_end()),
+                None => words.trim_end().to_string(),
+            };
+            self.problem_in_panel(&text);
+        }
     }
 
     unsafe fn mcp_servers_imported(&mut self, argument: &str) -> String {
@@ -15143,14 +15157,17 @@ impl App {
                 self.vision = vision;
                 self.connection = if straydog { "ready · Straydog".into() } else { "ready".into() };
                 self.model = model.clone();
-                self.served_model = served;
+                self.served_model = served.clone();
                 self.window_tokens = window;
                 self.straydog = straydog;
+                // (each agent is told the model the server runs after the connection, which names it otherwise: what goes by the model, as its drafts' stop)
                 for parked in &self.parked {
                     let _ = parked.agent.commands.send(Command::Provider(provider.clone(), model.clone(), window));
+                    let _ = parked.agent.commands.send(Command::ServedModel(served.clone()));
                 }
                 self.provider = Some((provider.clone(), model.clone(), window));
                 let _ = self.agent.commands.send(Command::Provider(provider, model, window));
+                let _ = self.agent.commands.send(Command::ServedModel(served));
                 self.update_status();
                 self.send_effort();
                 if !self.attachments.is_empty() || self.queued.iter().any(|item| !item.images.is_empty()) {
@@ -15199,6 +15216,7 @@ impl App {
                         self.append(said, Style::Said);
                     }
                 }
+                self.start_failure_on_models_page(&words, said.as_deref());
                 keep_server_line(&self.folder, &self.leaving, &error);
                 // (a key refused or an address that is not one will not put itself right: what was written goes back, to be sent when the settings have been seen to)
                 if self.connect_failed && !self.queued.is_empty() && llm::sentence_of(&error) != llm::KEY_REFUSED && llm::sentence_of(&error) != llm::NOT_FOUND {
@@ -17624,9 +17642,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                         // (never ready, what it said is all a person has to go on: a driver, a folder it could not open)
                         let (words, said) = if never_ready && llm::gone_words(&reason) == llm::SERVER_GONE { (tf("the engine did not start: {0}", &[&engine::in_plain_words(&reason)]), None) } else { lang::failure_parts(&told, true) };
                         app.append(&format!("{words}\n"), Style::Bad);
-                        if let Some(said) = said {
+                        if let Some(said) = &said {
                             app.append(&format!("{said}\n"), Style::Said);
                         }
+                        app.start_failure_on_models_page(&words, said.as_deref());
                     }
                     keep_server_line(&app.folder, &app.leaving, &told);
                     app.update_status();
@@ -19898,7 +19917,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         // (asked once behind the start, for the models page to open on it: the first run of a new engine takes Windows' look at it, a second or more)
         if let Some(straydog) = engine::find(&app.settings) {
             let poster = app.poster.clone();
-            std::thread::spawn(move || { let said = engine::load_catalog(&straydog); poster.send(Note::Catalog(straydog, said)) });
+            std::thread::spawn(move || { let said = engine::load_catalog(&straydog, None); poster.send(Note::Catalog(straydog, said)) });
         }
         SetTimer(window, TIMER_UPDATE, 5000, None);
         SetTimer(window, TIMER_RELEASES, FIRST_RELEASE_LOOK_MS, None);

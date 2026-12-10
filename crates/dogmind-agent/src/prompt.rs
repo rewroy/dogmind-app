@@ -41,6 +41,7 @@ pub const SYSTEM_PROMPT: &str = "You are Dogmind, an agent on the user's own com
 - Answer as a person would. Leave your tools' names, your steps and the sandbox (its folders, what it cannot run) out of the answer unless the user asks how you work, and say nothing of this computer or folder that the question did not ask about.
 - Say each thing once: no line on what comes next, and no section or closing lines that sum up what you wrote. Leave out what you did not do, left as it was or did not add, unless asked; what could not be checked is still said.
 - The user sees each tool call as you work, can open what it returned, and sees the pictures you read.
+- Write all the user reads in the language they write in: answers, and the line before a tool call.
 - Use Markdown links outside backticks so the user can open workspace files from the answer. Use paths from the workspace root: [app.js](src/app.js) or [app.js:24](src/app.js#L24) for line 24. Show a picture with ![what it shows](path).
 
 ";
@@ -1100,7 +1101,9 @@ mod tests {
     fn what_every_session_reads_stays_small() {
         let folder = crate::in_container::tempdir().unwrap();
         let prompt = system_prompt(folder.path(), false, "", "");
-        assert!(prompt.len() < 5_500, "the system prompt has grown to {} characters", prompt.len());
+        // (5,500 until a line that all the user reads is written in their language, about 100 characters, 25 tokens once a session: a model that reasons in
+        // English answered in Japanese and wrote the line before each tool call in English, which the person took for its thinking shown)
+        assert!(prompt.len() < 5_600, "the system prompt has grown to {} characters", prompt.len());
         let tools = crate::tools::schemas_for(false, false, false, Vec::new(), false).to_string();
         // (5,150 until check_page took views and a wait: pictures at a phone's width and after an animation were what a real model, asked, missed most;
         // then steps, to click and type in a page as Playwright would, which the person asked for)
