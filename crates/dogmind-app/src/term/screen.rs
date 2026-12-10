@@ -141,6 +141,8 @@ pub struct Modes {
     pub mouse_drag: bool,
     pub mouse_motion: bool,
     pub mouse_sgr: bool,
+    /// ConPTY win32-input-mode (`ESC[?9001h`): allows sending Ctrl+Space as a Win32 key sequence instead of raw NUL (0x00).
+    pub win32_input: bool,
 }
 
 pub struct Screen {
@@ -152,6 +154,9 @@ pub struct Screen {
     foreground: u32,
     background: u32,
     cell_px: (u16, u16),
+    win32_input: bool,
+    /// Partial CSI `?` sequence carried across `feed()` chunk boundaries when scanning for `ESC[?9001h`/`l`.
+    mode_tail: Vec<u8>,
 }
 
 fn rgb_of(color: u32) -> Rgb {
@@ -167,7 +172,7 @@ impl Screen {
         let events = Listener::default();
         let config = Config { scrolling_history: history, ..Config::default() };
         let term = Term::new(config, &Size { cols: usize::from(cols.max(1)), rows: usize::from(rows.max(1)) }, events.clone());
-        Screen { term, parser: Processor::new(), events, bell: false, light: false, foreground: palette::indexed(false, 15), background: 0, cell_px: (8, 16) }
+        Screen { term, parser: Processor::new(), events, bell: false, light: false, foreground: palette::indexed(false, 15), background: 0, cell_px: (8, 16), win32_input: false, mode_tail: Vec::new() }
     }
 
     /// The theme's text and ground, for what a program asks of them, and for the colours it sets by number.
@@ -184,8 +189,66 @@ impl Screen {
 
     /// What the shell wrote. What the screen answers (a report of the cursor, a colour it was asked for) is returned, to be written back to the shell.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.scan_win32_input_mode(bytes);
         self.parser.advance(&mut self.term, bytes);
         self.answers()
+    }
+
+    /// Scans incoming PTY bytes (preserving partial CSI sequences across chunk boundaries) for DEC private mode 9001
+    /// (`ESC[?9001h` / `ESC[?9001l`, including multi-parameter forms like `ESC[?1004;9001h`).
+    fn scan_win32_input_mode(&mut self, bytes: &[u8]) {
+        const MAX_TAIL: usize = 32;
+        let combined;
+        let data: &[u8] = if self.mode_tail.is_empty() {
+            bytes
+        } else {
+            let mut buf = std::mem::take(&mut self.mode_tail);
+            buf.extend_from_slice(bytes);
+            combined = buf;
+            &combined
+        };
+        let mut i = 0;
+        while i < data.len() {
+            if data[i] != 0x1b {
+                i += 1;
+                continue;
+            }
+            if i + 1 >= data.len() {
+                self.mode_tail.extend_from_slice(&data[i..]);
+                break;
+            }
+            if data[i + 1] != b'[' {
+                i += 1;
+                continue;
+            }
+            if i + 2 >= data.len() {
+                self.mode_tail.extend_from_slice(&data[i..]);
+                break;
+            }
+            if data[i + 2] != b'?' {
+                i += 2;
+                continue;
+            }
+            let mut j = i + 3;
+            while j < data.len() && (data[j].is_ascii_digit() || data[j] == b';') {
+                j += 1;
+            }
+            if j >= data.len() {
+                if data.len() - i <= MAX_TAIL {
+                    self.mode_tail.extend_from_slice(&data[i..]);
+                }
+                break;
+            }
+            if matches!(data[j], b'h' | b'l') {
+                let enable = data[j] == b'h';
+                if data[i + 3..j].split(|&b| b == b';').any(|param| param == b"9001") {
+                    self.win32_input = enable;
+                }
+                i = j + 1;
+            } else {
+                i += 3;
+            }
+        }
     }
 
     /// When a synchronized update that a program begun is to be shown whether it has ended or not.
@@ -257,6 +320,7 @@ impl Screen {
             mouse_drag: mode.contains(TermMode::MOUSE_DRAG),
             mouse_motion: mode.contains(TermMode::MOUSE_MOTION),
             mouse_sgr: mode.contains(TermMode::SGR_MOUSE),
+            win32_input: self.win32_input,
         }
     }
 
@@ -698,6 +762,26 @@ mod tests {
         assert_eq!((cursor.col, cursor.row, cursor.shape), (0, 1, Shape::Beam));
         screen.feed(b"\x1b[?25l");
         assert!(screen.snapshot().cursor.is_none());
+    }
+
+    #[test]
+    fn win32_input_mode_tracks_9001_across_chunks_and_multi_params() {
+        let mut screen = screen(20, 5);
+        assert!(!screen.modes().win32_input);
+        screen.feed(b"\x1b[?9001h\x1b[?1004h");
+        assert!(screen.modes().win32_input);
+        screen.feed(b"\x1b[?9001l");
+        assert!(!screen.modes().win32_input);
+        // Split across feed chunks.
+        screen.feed(b"hello\x1b[?90");
+        assert!(!screen.modes().win32_input);
+        screen.feed(b"01hworld");
+        assert!(screen.modes().win32_input);
+        // Multi-parameter reset and enable.
+        screen.feed(b"\x1b[?1004;9001l");
+        assert!(!screen.modes().win32_input);
+        screen.feed(b"\x1b[?1004;9001h");
+        assert!(screen.modes().win32_input);
     }
 }
 

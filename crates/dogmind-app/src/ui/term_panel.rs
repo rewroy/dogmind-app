@@ -629,7 +629,7 @@ impl App {
             InvalidateRect(self.term.window, std::ptr::null(), 0);
             return TermKey::Taken;
         }
-        match keymap::key(vk, mods, modes.application_cursor) {
+        match keymap::key_for_mode(vk, mods, modes.application_cursor, modes.win32_input) {
             Keyed::Send(bytes) => {
                 self.terminal_send(&bytes);
                 TermKey::Taken
