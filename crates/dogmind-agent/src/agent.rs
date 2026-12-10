@@ -11715,8 +11715,12 @@ Body").unwrap();
         let tools = of_kind(&lines, "tool");
         assert_eq!(tools.iter().map(|line| line["outcome"].as_str().unwrap()).collect::<Vec<_>>(), ["ok", "declined_person"], "{lines:?}");
         assert!(tools.iter().all(|line| line["wait_ms"].as_u64().unwrap() >= 140), "the wait is the person's, and is said apart");
-        // What ran is not charged the wait: a file written takes milliseconds, not the 150 that were waited.
-        assert!(tools[0]["ms"].as_u64().unwrap() < 140, "{:?}", tools[0]);
+        // What ran is not charged the wait: the call's time from its start to its end is the wait and the run, each said once. (Not a bound on the
+        // run: beside the whole suite, writing that file took 296 ms.)
+        let millis = |key: &str| crate::timeline::millis(tools[0][key].as_str().unwrap()).unwrap();
+        let (elapsed, ran, waited) = (millis("t") - millis("started"), tools[0]["ms"].as_i64().unwrap(), tools[0]["wait_ms"].as_i64().unwrap());
+        // (a run that took the wait in would be some 150 ms over; a line written late only makes the time from start to end longer)
+        assert!(ran + waited <= elapsed + 5, "{elapsed} ms from start to end, {ran} said run and {waited} waited: {:?}", tools[0]);
         // A hash of the file as it is after the edit, and none for the one that was not written.
         assert_eq!(tools[0]["edit_hash"].as_str().map(str::len), Some(12));
         assert!(tools[1].get("edit_hash").is_none() && dir.path().join("yes.txt").exists() && !dir.path().join("no.txt").exists());
