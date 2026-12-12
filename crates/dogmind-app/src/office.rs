@@ -238,7 +238,7 @@ fn column_of(reference: &str) -> usize {
 /// A sheet's rows of values: shared strings looked up, inline strings, numbers and booleans as Excel saved them, and empty cells in their place.
 fn sheet_rows(xml: &str, strings: &[String], most_rows: usize, most_columns: usize) -> (Vec<Vec<String>>, usize) {
     let (mut rows, mut row, mut total): (Vec<Vec<String>>, Vec<String>, usize) = (Vec::new(), Vec::new(), 0);
-    let (mut column, mut kind, mut value, mut in_value) = (0usize, String::new(), String::new(), false);
+    let (mut column, mut kind, mut value, mut in_value, mut phonetic) = (0usize, String::new(), String::new(), false, false);
     let mut shown_bytes = 0usize;
     for item in items(xml) {
         // (what will be shown is all read: the rest of the sheet is only counted, by its rows)
@@ -274,7 +274,9 @@ fn sheet_rows(xml: &str, strings: &[String], most_rows: usize, most_columns: usi
                     }
                 }
             }
-            Item::Open("v" | "t", _, false) => in_value = true,
+            Item::Open("rPh", _, empty) => phonetic = !empty,
+            Item::Close("rPh") => phonetic = false,
+            Item::Open("v" | "t", _, false) if !phonetic => in_value = true,
             Item::Close("v" | "t") => in_value = false,
             Item::Text(text) if in_value && value.len() < MOST_CELL => value.push_str(&text),
             Item::Close("c") => {
@@ -382,13 +384,13 @@ mod tests {
         let workbook = r#"<?xml version="1.0"?><workbook xmlns:r="x"><sheets><sheet name="売上" sheetId="1" r:id="rId1"/><sheet name="Notes" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
         let relations = r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>"#;
         let strings = r#"<sst><si><t>Name</t></si><si><r><t>To</t></r><r><t>tal</t></r></si><si><t>A &amp; B</t><rPh><t>エイ</t></rPh></si></sst>"#;
-        let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="b"><v>1</v></c><c r="C2"><v>12.5</v></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>inline</t></is></c></row></sheetData></worksheet>"#;
+        let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="b"><v>1</v></c><c r="C2"><v>12.5</v></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></is></c></row></sheetData></worksheet>"#;
         let book = zip(&[("[Content_Types].xml", "<Types/>"), ("xl/workbook.xml", workbook), ("xl/_rels/workbook.xml.rels", relations),
                          ("xl/sharedStrings.xml", strings), ("xl/worksheets/sheet1.xml", sheet)]);
         let (rows, names, total) = first_sheet(&book, 100, 10).unwrap();
         assert_eq!(names, ["売上", "Notes"]);
         assert_eq!(total, 3);
-        assert_eq!(rows, [vec!["Name", "", "Total"], vec!["A & B", "TRUE", "12.5"], vec!["inline"]]);
+        assert_eq!(rows, [vec!["Name", "", "Total"], vec!["A & B", "TRUE", "12.5"], vec!["東京"]]);
     }
 
     /// One shared string named by every cell shows a cell's worth in each, and the rows past those wanted are only counted; an `&` that is

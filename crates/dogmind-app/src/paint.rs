@@ -535,7 +535,7 @@ fn break_lines(units: &[u16], across: &[i32], flags: u32, width: i32) -> Vec<std
             let end = last_break.unwrap_or(at);
             lines.push(start..end);
             start = end;
-            while start < units.len() && matches!(units[start], 0x20) {
+            while start < units.len() && matches!(units[start], 0x20 | 0x3000) {
                 start += 1;
             }
             at = start;
@@ -545,7 +545,10 @@ fn break_lines(units: &[u16], across: &[i32], flags: u32, width: i32) -> Vec<std
         // The next line may begin after this unit: after a space, or between Japanese characters, as the rules for each allow.
         if let Some(&next) = units.get(at + 1) {
             let japanese_here = unit_is_japanese(units, at) || unit_is_japanese(units, at + 1);
-            if !(0xD800..=0xDBFF).contains(&unit) && (unit == 0x20 || (japanese_here && !stays_after(next) && !stays_before(unit))) {
+            if (!wraps || across[at] - across[start] <= width)
+                && !(0xD800..=0xDBFF).contains(&unit)
+                && (unit == 0x20 || (japanese_here && !stays_after(next) && !stays_before(unit)))
+            {
                 last_break = Some(at + 1);
             }
         }
@@ -829,6 +832,33 @@ impl Fonts {
             dpi,
         }
     }
+
+    /// Destroys all GDI HFONT handles owned by this set (including Japanese partner fonts) and unregisters them from `PARTNERS` and `render::FACES`.
+    pub unsafe fn destroy(&self) {
+        let handles = [self.body, self.small, self.strong, self.title, self.heading, self.greeting, self.code, self.field];
+        let mut partners = PARTNERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut partner_handles = Vec::new();
+        partners.retain(|&(latin, jp)| {
+            if handles.iter().any(|&h| h as isize == latin) {
+                partner_handles.push(jp as HFONT);
+                false
+            } else {
+                true
+            }
+        });
+        drop(partners);
+        for font in handles {
+            crate::render::unregister(font);
+            if !font.is_null() {
+                DeleteObject(font);
+            }
+        }
+        for jp in partner_handles {
+            if !jp.is_null() {
+                DeleteObject(jp);
+            }
+        }
+    }
 }
 
 pub unsafe fn draw_text(device: HDC, text: &str, area: RECT, font: HFONT, color: u32, flags: u32) {
@@ -923,6 +953,165 @@ pub enum Thumb {
 
 thread_local! {
     static THUMBS: std::cell::RefCell<std::collections::HashMap<isize, Thumb>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static BUTTON_TIPS: std::cell::RefCell<std::collections::HashMap<isize, String>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Records the localized tooltip text for a `DogButton` so UI Automation exposes a human-readable
+/// accessible name on icon-only and round buttons instead of raw icon slugs.
+pub fn set_button_tip(window: HWND, tip: &str) {
+    BUTTON_TIPS.with(|tips| {
+        tips.borrow_mut().insert(window as isize, tip.to_string());
+    });
+}
+
+fn button_tip(window: HWND) -> Option<String> {
+    BUTTON_TIPS.with(|tips| tips.borrow().get(&(window as isize)).cloned())
+}
+
+/// Human-readable accessible name for a `DogButton`, stripping internal `icon|` prefixes and `\u{1F}` part separators.
+pub fn accessible_button_name(kind: ButtonKind, raw: &str, tip: Option<&str>) -> String {
+    let tip = tip.map(str::trim).filter(|s| !s.is_empty());
+    match kind {
+        ButtonKind::Icon | ButtonKind::Round => {
+            if let Some(tip) = tip {
+                return tip.to_string();
+            }
+            raw.split_once('|').map_or(raw, |(_, label)| label).trim().to_string()
+        }
+        ButtonKind::Choice => {
+            let mut parts = raw.split(PART);
+            let number = parts.next().unwrap_or("").trim();
+            let suggested = parts.next().unwrap_or("").trim();
+            let label = parts.next().unwrap_or("").trim();
+            let meaning = parts.next().unwrap_or("").trim();
+            let mut out = String::new();
+            if !number.is_empty() {
+                out.push_str(number);
+                out.push_str(". ");
+            }
+            out.push_str(label);
+            if !suggested.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push('(');
+                out.push_str(suggested);
+                out.push(')');
+            }
+            if !meaning.is_empty() {
+                if !out.is_empty() {
+                    out.push_str(" — ");
+                }
+                out.push_str(meaning);
+            }
+            out.trim().to_string()
+        }
+        ButtonKind::FileRow => {
+            let parts: Vec<&str> = raw.split(PART).collect();
+            let path = parts.get(4).copied().unwrap_or("").trim();
+            let added = parts.first().copied().unwrap_or("0").trim();
+            let removed = parts.get(1).copied().unwrap_or("0").trim();
+            if path.is_empty() {
+                raw.replace(PART, " ").trim().to_string()
+            } else {
+                format!("{path} (+{added}, -{removed})")
+            }
+        }
+        _ => {
+            let clean = if raw.contains(PART) {
+                raw.replace(PART, " ")
+            } else {
+                raw.split_once('|').map_or(raw, |(_, label)| label).to_string()
+            };
+            let trimmed = clean.trim();
+            if trimmed.is_empty() {
+                tip.unwrap_or("").to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
+}
+
+#[windows::core::implement(windows::Win32::UI::Accessibility::IRawElementProviderSimple)]
+struct SimpleUiaProvider {
+    window: windows::Win32::Foundation::HWND,
+    name: String,
+    control_type: i32,
+    focusable: bool,
+}
+
+#[allow(non_upper_case_globals)]
+impl windows::Win32::UI::Accessibility::IRawElementProviderSimple_Impl for SimpleUiaProvider_Impl {
+    fn ProviderOptions(&self) -> windows::core::Result<windows::Win32::UI::Accessibility::ProviderOptions> {
+        std::result::Result::Ok(windows::Win32::UI::Accessibility::ProviderOptions_ServerSideProvider)
+    }
+
+    fn GetPatternProvider(&self, _pattern: windows::Win32::UI::Accessibility::UIA_PATTERN_ID) -> windows::core::Result<windows::core::IUnknown> {
+        std::result::Result::Err(windows::core::Error::empty())
+    }
+
+    fn GetPropertyValue(&self, property: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID) -> windows::core::Result<windows::Win32::System::Variant::VARIANT> {
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::*;
+        std::result::Result::Ok(match property {
+            UIA_NamePropertyId => VARIANT::from(self.name.as_str()),
+            UIA_ControlTypePropertyId => VARIANT::from(self.control_type),
+            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(true),
+            UIA_IsKeyboardFocusablePropertyId => VARIANT::from(self.focusable),
+            _ => VARIANT::default(),
+        })
+    }
+
+    fn HostRawElementProvider(&self) -> windows::core::Result<windows::Win32::UI::Accessibility::IRawElementProviderSimple> {
+        // SAFETY: `self.window` is the HWND receiving WM_GETOBJECT.
+        unsafe { windows::Win32::UI::Accessibility::UiaHostProviderFromHwnd(self.window) }
+    }
+}
+
+/// Returns a lightweight server-side UI Automation provider for a custom Win32 control (`DogButton`, `DogTimeline`, etc.).
+pub unsafe fn simple_uia_object(window: HWND, wparam: WPARAM, lparam: LPARAM, name: String, control_type: i32, focusable: bool) -> LRESULT {
+    use windows::Win32::UI::Accessibility::{IRawElementProviderSimple, UiaReturnRawElementProvider};
+    let provider: IRawElementProviderSimple = SimpleUiaProvider {
+        window: windows::Win32::Foundation::HWND(window),
+        name,
+        control_type,
+        focusable,
+    }
+    .into();
+    let windows::Win32::Foundation::LRESULT(result) = UiaReturnRawElementProvider(
+        windows::Win32::Foundation::HWND(window),
+        windows::Win32::Foundation::WPARAM(wparam),
+        windows::Win32::Foundation::LPARAM(lparam),
+        &provider,
+    );
+    result
+}
+
+fn button_kind_of(state: isize) -> ButtonKind {
+    match state & 0xFF {
+        0 => ButtonKind::Primary,
+        1 => ButtonKind::Secondary,
+        2 => ButtonKind::Ghost,
+        3 => ButtonKind::Chip,
+        4 => ButtonKind::Round,
+        5 => ButtonKind::Segment,
+        6 => ButtonKind::SegmentOn,
+        7 => ButtonKind::Icon,
+        8 => ButtonKind::Attached,
+        10 => ButtonKind::Nav,
+        11 => ButtonKind::NavOn,
+        12 => ButtonKind::Toggle,
+        13 => ButtonKind::ToggleOn,
+        14 => ButtonKind::Select,
+        15 => ButtonKind::Link,
+        17 => ButtonKind::Danger,
+        18 => ButtonKind::Choice,
+        19 => ButtonKind::FileRow,
+        20 => ButtonKind::Frame,
+        21 => ButtonKind::Hidden,
+        _ => ButtonKind::Secondary,
+    }
 }
 
 pub unsafe fn set_thumb(window: HWND, thumb: Thumb) {
@@ -1107,8 +1296,22 @@ unsafe extern "system" fn button_procedure(window: HWND, message: u32, wparam: W
             SendMessageW(GetParent(window), WM_COMMAND, id | (THUMB_REMOVE << 16), window as LPARAM);
             0
         }
+        WM_GETOBJECT if lparam as i32 == windows::Win32::UI::Accessibility::UiaRootObjectId => {
+            let mut buffer = [0u16; 640];
+            let length = GetWindowTextW(window, buffer.as_mut_ptr(), 640);
+            let raw = String::from_utf16_lossy(&buffer[..length.max(0) as usize]);
+            let kind = button_kind_of(state);
+            let name = accessible_button_name(kind, &raw, button_tip(window).as_deref());
+            let control_type = match kind {
+                ButtonKind::Toggle | ButtonKind::ToggleOn => windows::Win32::UI::Accessibility::UIA_CheckBoxControlTypeId.0,
+                ButtonKind::Link => windows::Win32::UI::Accessibility::UIA_HyperlinkControlTypeId.0,
+                _ => windows::Win32::UI::Accessibility::UIA_ButtonControlTypeId.0,
+            };
+            simple_uia_object(window, wparam, lparam, name, control_type, IsWindowEnabled(window) != 0)
+        }
         WM_DESTROY => {
             THUMBS.with(|thumbs| thumbs.borrow_mut().remove(&(window as isize)));
+            BUTTON_TIPS.with(|tips| tips.borrow_mut().remove(&(window as isize)));
             0
         }
         WM_ENABLE | WM_SETTEXT => {
@@ -1452,7 +1655,7 @@ pub fn next_stop(stops: &[HWND], focus: HWND, backwards: bool) -> Option<HWND> {
     Some(stops[next])
 }
 
-/// What Tab can reach in a window: what can take input and is on screen, top to bottom and left to right, past the sidebar.
+/// What Tab can reach in a window: what can take input and is on screen, main pane first (top to bottom, left to right) followed by the sidebar.
 pub unsafe fn tab_stops(parent: HWND, sidebar_right: i32) -> Vec<HWND> {
     unsafe extern "system" fn one(window: HWND, found: LPARAM) -> BOOL {
         let found = &mut *(found as *mut Vec<HWND>);
@@ -1461,7 +1664,7 @@ pub unsafe fn tab_stops(parent: HWND, sidebar_right: i32) -> Vec<HWND> {
     }
     let mut all: Vec<HWND> = Vec::new();
     EnumChildWindows(parent, Some(one), std::ptr::addr_of_mut!(all) as LPARAM);
-    let mut stops: Vec<(i32, i32, HWND)> = Vec::new();
+    let mut stops: Vec<(bool, i32, i32, HWND)> = Vec::new();
     for window in all {
         if IsWindowVisible(window) == 0 || IsWindowEnabled(window) == 0 {
             continue;
@@ -1471,7 +1674,7 @@ pub unsafe fn tab_stops(parent: HWND, sidebar_right: i32) -> Vec<HWND> {
         let name = String::from_utf16_lossy(&class[..length.max(0) as usize]);
         let style = GetWindowLongPtrW(window, GWL_STYLE) as u32;
         let takes_input = match name.as_str() {
-            "DogButton" | "ListBox" | "DogTerm" => true,
+            "DogButton" | "ListBox" | "DogTerm" | "DogTimeline" => true,
             "Edit" | "RICHEDIT50W" | crate::textview::CLASS => style & ES_READONLY as u32 == 0,
             _ => false,
         };
@@ -1482,12 +1685,11 @@ pub unsafe fn tab_stops(parent: HWND, sidebar_right: i32) -> Vec<HWND> {
         GetWindowRect(window, &mut area);
         let mut corner = POINT { x: area.left, y: area.top };
         ScreenToClient(parent, &mut corner);
-        if corner.x >= sidebar_right {
-            stops.push((corner.y, corner.x, window));
-        }
+        let in_sidebar = corner.x < sidebar_right;
+        stops.push((in_sidebar, corner.y, corner.x, window));
     }
-    stops.sort_by_key(|(top, left, _)| (*top, *left));
-    stops.into_iter().map(|(_, _, window)| window).collect()
+    stops.sort_by_key(|(in_sidebar, top, left, _)| (*in_sidebar, *top, *left));
+    stops.into_iter().map(|(_, _, _, window)| window).collect()
 }
 
 #[cfg(test)]
@@ -1545,6 +1747,26 @@ mod tab_tests {
         assert_eq!(next_stop(&stops, 9 as HWND, false), Some(1 as HWND), "from elsewhere, the first");
         assert_eq!(next_stop(&stops, 9 as HWND, true), Some(3 as HWND));
         assert_eq!(next_stop(&[], 1 as HWND, false), None);
+    }
+
+    #[test]
+    fn accessible_button_name_strips_icon_slugs_and_part_separators() {
+        assert_eq!(accessible_button_name(ButtonKind::Primary, "plus|New session", None), "New session");
+        assert_eq!(accessible_button_name(ButtonKind::Icon, "panel-right", Some("Show or hide the panel on the right")), "Show or hide the panel on the right");
+        assert_eq!(accessible_button_name(ButtonKind::Choice, &choice_text(1, "Recommended", "Yes", "Apply now"), None), "1. Yes (Recommended) — Apply now");
+        assert_eq!(accessible_button_name(ButtonKind::FileRow, &file_row_text(12, 3, 4, 1, "src/main.rs"), None), "src/main.rs (+12, -3)");
+        assert!(!accessible_button_name(ButtonKind::Choice, &choice_text(2, "", "No", ""), None).contains(PART));
+    }
+
+    #[test]
+    fn break_lines_trims_leading_fullwidth_space_after_wrap() {
+        let text = "ああ\u{3000}\u{3000}いい";
+        let units: Vec<u16> = text.encode_utf16().collect();
+        // Width 20 fits "ああ"; the first '\u{3000}' hangs on line 1, and wrapping at 'い' trims the remaining leading '\u{3000}' on line 2.
+        let across = vec![0, 10, 20, 30, 40, 50, 60];
+        let lines = break_lines(&units, &across, DT_WORDBREAK, 20);
+        let rendered: Vec<String> = lines.into_iter().map(|r| String::from_utf16_lossy(&units[r])).collect();
+        assert_eq!(rendered, vec!["ああ\u{3000}", "いい"]);
     }
 }
 

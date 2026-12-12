@@ -275,10 +275,10 @@ pub fn is_table_rule(cells: &[String]) -> bool {
     !cells.is_empty() && cells.iter().all(|cell| cell.contains('-') && cell.chars().all(|c| c == '-' || c == ':'))
 }
 
-/// How wide a text is, in half-width characters: what is not plain ASCII takes two.
+/// How wide a text is, in half-width columns using Unicode East Asian width.
 fn columns_of(text: &str) -> i32 {
     // (as it is shown: a hidden character is the eight characters of its mark)
-    crate::markdown::show_hidden(text).chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+    crate::markdown::show_hidden(text).chars().map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as i32).sum()
 }
 
 /// Where each column of these rows ends: each as wide as it needs. When the column they stand in is too narrow, a column that needs no more than an even share

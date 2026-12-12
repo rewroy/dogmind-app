@@ -275,6 +275,18 @@ const JA: &[(&str, &str)] = &[
     ("Name this session", "このセッションに名前を付ける"),
     ("Sum up the conversation to make room", "会話を要約して空きを作る"),
     ("Ask the last request again", "最後の依頼をもう一度送る"),
+    ("Edit and resend the last sent message", "最後に送ったメッセージを編集して再送"),
+    ("Edit and resend", "編集して再送"),
+    ("Edit and resend (restore files)", "ファイルを戻して編集・再送"),
+    ("That message can no longer be edited and resent.", "そのメッセージはもう編集・再送できません。"),
+    ("Revert hunk", "この変更を戻す"),
+    ("Revert this hunk", "この変更ブロックを戻す"),
+    ("Could not revert this change: {0}", "この変更を戻せませんでした: {0}"),
+    ("Binary files cannot be reverted hunk by hunk.", "バイナリファイルはハンク単位では戻せません。"),
+    ("That change block is no longer present.", "その変更ブロックはもう存在しません。"),
+    ("Reverting a newly created file is not supported hunk by hunk.", "新規作成ファイルのハンク単位の差し戻しには対応していません。"),
+    ("The file has changed since this diff was loaded; reload /diff and try again.", "差分を読み込んだ後にファイルが変更されました。/diff を開き直してからやり直してください。"),
+    ("... and {0} more lines", "... 残り {0} 行"),
     ("Go back to an earlier turn: its files, the conversation, or both", "前のターンに戻る: ファイル、会話、またはその両方"),
     ("Copy the last answer", "最後の回答をコピー"),
     ("What changed in the folder, file by file", "フォルダーの変更をファイルごとに見る"),
@@ -550,6 +562,9 @@ const JA: &[(&str, &str)] = &[
     ("Faster-writing data ({0})", "高速化データ ({0})"),
     ("Faster-writing data", "高速化データ"),
     ("DFlash2 (recommended)", "DFlash2 (推奨)"),
+    ("DSpark (recommended)", "DSpark (推奨)"),
+    ("Faster-writing data ({0}, not used on this PC)", "高速化データ ({0}・この PC では使われていません)"),
+    ("Faster-writing data (not used on this PC)", "高速化データ (この PC では使われていません)"),
     ("Brave Search key", "Brave Search のキー"),
     ("No skills yet.", "スキルはまだありません。"),
     ("Theme", "テーマ"),
@@ -1453,6 +1468,12 @@ const JA: &[(&str, &str)] = &[
     ("Windows PowerShell", "Windows PowerShell"),
     ("Command Prompt", "コマンド プロンプト"),
     ("Git Bash", "Git Bash"),
+    ("Export this conversation as Markdown or JSON: /export [json]", "この会話を Markdown または JSON で書き出す: /export [json]"),
+    ("There is no saved conversation to export yet.", "書き出せる保存済みの会話がまだありません。"),
+    ("Conversation exported to {0}.", "会話を {0} に書き出しました。"),
+    ("Lock encrypted conversations now", "暗号化された会話を今すぐロックする"),
+    ("Conversations are not encrypted.", "会話は暗号化されていません。"),
+    ("Wait until the current turn finishes before locking.", "現在の応答が終わってからロックしてください。"),
 ];
 
 pub const HELP_JA: &str = "# はじめに
@@ -1476,7 +1497,7 @@ Ctrl+1 から 9\tサイドバーのそのセッション
 Ctrl+,\t設定
 Ctrl+Shift+C\t最後の回答をコピー
 Ctrl+B\t右側のパネル
-Ctrl+`\tそこに新しいターミナル
+Ctrl+`\t下に新しいターミナル
 F6\tターミナルから出て、メッセージ欄へ
 Ctrl+F\tこの会話を検索
 Ctrl+Shift+F\t全セッションを検索
@@ -1502,7 +1523,7 @@ N / P\t次と前の変更 (変更の画面で)
 MCP サーバー: 設定 > ツール で追加・変更・削除できます (プログラム、またはサーバーの URL)。自分で追加したプログラムの返す内容は信頼します (そこでオフにできます)。URL のサーバーの返す内容は、オンにしたときだけ信頼します。呼び出しのたびに確認し、常に許可はそのセッションの間、そのツールに効きます。
 Web: 返ってきた内容はデータとして扱い、会話に入ると以後のコマンドはすべて確認します。
 カスタム指示 (設定) は全セッション共通、DOGMIND.md はそのプロジェクト用です。/init でモデルに書かせることもできます。
-ターミナル: 右側のパネルの「ターミナル」は、あなた自身のシェルです。コマンドはエージェントの権限とは別に、あなた自身の権限で動き、そこに表示される内容はモデルには送られません。キーはすべてシェルに渡ります。Ctrl+C は選択があるときはコピー、ないときは実行中のものを止め、Ctrl+V は貼り付けです。
+ターミナル: 下のパネルの「ターミナル」は、あなた自身のシェルです。コマンドはエージェントの権限とは別に、あなた自身の権限で動き、そこに表示される内容はモデルには送られません。キーはすべてシェルに渡ります。Ctrl+C は選択があるときはコピー、ないときは実行中のものを止め、Ctrl+V は貼り付けです。
 ";
 
 #[cfg(test)]

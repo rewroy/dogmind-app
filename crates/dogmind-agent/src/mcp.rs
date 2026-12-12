@@ -522,9 +522,53 @@ impl Events {
 /// A server of the older transport (HTTP with server-sent events, before Streamable HTTP): a stream (a GET of its URL) that says first where to post, then
 /// carries every answer; each message is posted there. Its JSON-RPC is that of a program's pipes (`Rpc::over`): the stream's messages are its lines, and a
 /// line written is posted. `limit` is how long the stream is given to say where to post.
+/// Expands `${NAME}` and `${NAME:-default}` placeholders in MCP server headers and environment values
+/// using the current process environment (leaving unset `${NAME}` literals intact).
+fn expand_env_vars_with(value: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
+    if !value.contains("${") {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(open) = rest.find("${") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let expr = &after[..close];
+        let (name, fallback) = expr.split_once(":-").map_or((expr, None), |(n, d)| (n, Some(d)));
+        let valid = !name.is_empty()
+            && name.bytes().enumerate().all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()));
+        if valid {
+            if let Some(found) = lookup(name) {
+                if !found.is_empty() || fallback.is_none() {
+                    out.push_str(&found);
+                } else if let Some(default) = fallback {
+                    out.push_str(default);
+                }
+            } else if let Some(default) = fallback {
+                out.push_str(default);
+            } else {
+                out.push_str(&rest[open..open + 2 + close + 1]);
+            }
+        } else {
+            out.push_str(&rest[open..open + 2 + close + 1]);
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn expand_env_vars(value: &str) -> String {
+    expand_env_vars_with(value, &|name| std::env::var(name).ok())
+}
+
 fn older_transport(url: &str, headers: &BTreeMap<String, String>, limit: Duration) -> Result<Rpc, String> {
     let stream = crate::http::Url::parse(url)?;
-    let headers: Vec<(String, String)> = headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
+    let headers: Vec<(String, String)> = headers.iter().map(|(name, value)| (name.clone(), expand_env_vars(value))).collect();
     let stop = Arc::new(AtomicBool::new(false));
     let (said, heard) = channel();
     let (told, where_to) = channel();
@@ -735,7 +779,7 @@ const SESSION_GONE: &str = "the server no longer knows this session";
 impl HttpLink {
     fn new(url: &str, headers: &BTreeMap<String, String>) -> Result<HttpLink, String> {
         let url = crate::http::Url::parse(url)?;
-        let headers = headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
+        let headers = headers.iter().map(|(name, value)| (name.clone(), expand_env_vars(value))).collect();
         Ok(HttpLink { url, headers, session: None, initialized: false, changed: Arc::new(AtomicBool::new(false)), listening: None })
     }
 
@@ -1498,7 +1542,8 @@ fn start_server_within(config: &ServerConfig, limit: Duration, job: bool) -> Res
     if let Some(cwd) = &config.cwd {
         command.current_dir(cwd);
     }
-    command.args(&config.args).envs(&config.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let expanded_env: Vec<(String, String)> = config.env.iter().map(|(k, v)| (k.clone(), expand_env_vars(v))).collect();
+    command.args(&config.args).envs(expanded_env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -3374,5 +3419,19 @@ enabled = false
         assert_eq!(pids.len(), 2);
         drop(hub);
         waited("the servers to end with the hub", || pids.iter().all(|pid| !alive(*pid)));
+    }
+
+    #[test]
+    fn expand_env_vars_substitutes_known_vars_and_defaults_while_preserving_unknowns() {
+        let lookup = |name: &str| match name {
+            "API_TOKEN" => Some("tok_123".to_string()),
+            "EMPTY_VAR" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(expand_env_vars_with("Bearer ${API_TOKEN}", &lookup), "Bearer tok_123");
+        assert_eq!(expand_env_vars_with("${MISSING:-fallback}", &lookup), "fallback");
+        assert_eq!(expand_env_vars_with("${EMPTY_VAR:-fallback}", &lookup), "fallback");
+        assert_eq!(expand_env_vars_with("${UNKNOWN_VAR}", &lookup), "${UNKNOWN_VAR}");
+        assert_eq!(expand_env_vars_with("plain value", &lookup), "plain value");
     }
 }

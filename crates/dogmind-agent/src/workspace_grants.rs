@@ -308,25 +308,16 @@ unsafe fn strip_tree(root: &Path, watch: &Path, sid: PSID, masks: &[u32]) -> Opt
 
 /// As `release`, for the start's sweep: what is listed of a folder still on the person's list is left, but for an earlier version's grant to the container.
 fn release_unlisted(file: &Path, path: &Path, on_the_list: &dyn Fn(&Path) -> bool) -> Released {
-    if !on_the_list(path) {
-        return release(file, path);
-    }
-    // (only the container's: the capability's stays)
-    let journal = read(file);
-    let mut only_old = journal.clone();
-    only_old.grants.retain(|grant| grant.sid.is_none());
-    let kept: Vec<Grant> = journal.grants.into_iter().filter(|grant| grant.sid.is_some()).collect();
-    let _ = write(file, &only_old);
-    let outcome = release(file, path);
-    let mut after = read(file);
-    after.grants.extend(kept);
-    let _ = write(file, &after);
-    outcome
+    release_matching(file, path, on_the_list(path))
 }
 
 /// Takes back all that the list says of this folder, if nothing uses it by the time this can begin. `done` if it did. A grant whose take-back left something behind stays on the list, and its
 /// root is in `failed`: the next start tries again.
 fn release(file: &Path, path: &Path) -> Released {
+    release_matching(file, path, false)
+}
+
+fn release_matching(file: &Path, path: &Path, only_legacy_container: bool) -> Released {
     let _one = WORK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut failed = Vec::new();
     // SAFETY: what each call below is given lives until it returns.
@@ -335,6 +326,9 @@ fn release(file: &Path, path: &Path) -> Released {
         let mut journal = read(file);
         let place = sandbox::key(path);
         let roots: Vec<Grant> = journal.grants.iter().filter(|grant| {
+            if only_legacy_container && grant.sid.is_some() {
+                return false;
+            }
             let root = sandbox::key(&grant.root);
             sandbox::under(&root, &place) || sandbox::under(&place, &root)
         }).cloned().collect();
@@ -1039,5 +1033,21 @@ mod tests {
         assert!(!holds_grant(&first) && !holds_grant(&first.join("again.txt")));
         std::fs::remove_dir(&link).unwrap();
         assert!(first.join("a.txt").is_file(), "the folder itself is there");
+    }
+
+    /// Sweeping an earlier container grant on a still-listed workspace must leave capability grants untouched in the journal the whole time.
+    #[test]
+    fn release_unlisted_keeps_capability_grants_without_stripping_the_journal() {
+        let stand = stand();
+        let listed = folder(&stand, "listed");
+        let missing_legacy = stand.base.join("listed");
+        let capability_grant = Grant { root: listed.clone(), sid: Some("S-1-15-3-1024-1-2-3-4".into()), id: None, guarded: Vec::new() };
+        let legacy_grant = Grant { root: missing_legacy.clone(), sid: None, id: None, guarded: Vec::new() };
+        write(&stand.file, &Journal { grants: vec![legacy_grant, capability_grant.clone()] }).unwrap();
+        let outcome = release_unlisted(&stand.file, &listed, &|_| true);
+        assert!(outcome.done && outcome.failed.is_empty());
+        let after = read(&stand.file);
+        assert_eq!(after.grants.len(), 1);
+        assert_eq!(after.grants[0].sid, capability_grant.sid);
     }
 }

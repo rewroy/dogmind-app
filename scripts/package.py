@@ -20,6 +20,7 @@ an error for it to be missing, as an app without it behaves differently from wha
 
 LICENSE.txt holds this app's license, those of Straydog (which it fetches and runs) and Lucide, and the list of Rust crates in the executable.
 """
+import array
 import filecmp
 import hashlib
 import importlib.util
@@ -27,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -128,8 +130,57 @@ for (const name of ["lstat", "stat"]) {
 NODE_PIPE_NAME = (b"\\\\?\\pipe\\uv\\%llu-%lu\x00", b"\\\\?\\pipe\\LOCAL\\%llu\x00\x00")
 
 
+def pe_checksum(data, checksum_off):
+    """Standard PE optional-header checksum (16-bit carry-folded sum skipping the 4-byte checksum field, plus image length)."""
+    padded_len = len(data) - (len(data) & 1)
+    words = array.array("H")
+    words.frombytes(memoryview(data)[:padded_len])
+    if sys.byteorder != "little":
+        words.byteswap()
+    total = sum(words)
+    # Subtract the two 16-bit words inside the CheckSum field itself.
+    total -= words[checksum_off // 2] + words[checksum_off // 2 + 1]
+    if len(data) & 1:
+        total += data[-1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (total + len(data)) & 0xFFFFFFFF
+
+
+def strip_authenticode(data):
+    """Remove a PE image's Authenticode certificate table (DataDirectory[4]) and update its PE checksum.
+    Used after patching node.exe so Windows reports NotSigned instead of a broken HashMismatch signature."""
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        sys.exit("node.exe is not a PE image")
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe_off:pe_off + 4] != b"PE\x00\x00":
+        sys.exit("node.exe has no PE signature")
+    opt_off = pe_off + 24
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x10B:
+        rva_count_off, data_dir_off = opt_off + 92, opt_off + 96
+    elif magic == 0x20B:
+        rva_count_off, data_dir_off = opt_off + 108, opt_off + 112
+    else:
+        sys.exit(f"node.exe has an unknown PE optional header magic: {magic:#x}")
+    if struct.unpack_from("<I", data, rva_count_off)[0] <= 4:
+        return data
+    sec_off = data_dir_off + 4 * 8
+    cert_off, cert_size = struct.unpack_from("<II", data, sec_off)
+    if cert_size == 0:
+        return data
+    if cert_off + cert_size != len(data):
+        sys.exit(f"node.exe certificate table does not end at EOF ({cert_off} + {cert_size} != {len(data)})")
+    out = bytearray(data[:cert_off])
+    struct.pack_into("<II", out, sec_off, 0, 0)
+    checksum_off = opt_off + 64
+    struct.pack_into("<I", out, checksum_off, pe_checksum(out, checksum_off))
+    return bytes(out)
+
+
 def with_local_pipes(exe, pinned):
-    """node.exe with libuv's pipe names under LOCAL\\ (NODE_PIPE_NAME): the string found there exactly once, replaced by one of its length, and the result the hash
+    """node.exe with libuv's pipe names under LOCAL\\ (NODE_PIPE_NAME) and the now-invalid Authenticode signature stripped:
+    the string found there exactly once, replaced by one of its length, signature removed, and the result the hash
     tools.lock.json pins for it. Anything else stops the bundle from being made."""
     data = exe.read_bytes()
     old, new = NODE_PIPE_NAME
@@ -138,7 +189,7 @@ def with_local_pipes(exe, pinned):
     found = data.count(old)
     if found != 1:
         sys.exit(f"{exe}: libuv's pipe name is there {found} times, not once: this is not the node the change was made for, and no bundle is made")
-    patched = data.replace(old, new)
+    patched = strip_authenticode(data.replace(old, new))
     made = hashlib.sha256(patched).hexdigest()
     if made != pinned:
         sys.exit(f"{exe} with its pipe names changed is {made}, not the {pinned or 'nothing'} that tools.lock.json pins as node's patched_sha256")
@@ -325,7 +376,7 @@ def assemble_tools(target):
     (node / "sandbox_fix.cjs").write_text(NODE_FIX, encoding="utf-8", newline="\n")
     sizes.append((f"Node.js {lock['node']['version']} with npm and npx", size_of(node)))
     parts.append((f"Node.js {lock['node']['version']}", node / "LICENSE", "In tools\\node, from nodejs.org, with one string in node.exe changed: the format of the names libuv gives the pipes of a child process "
-                  "(\\\\?\\pipe\\uv\\%llu-%lu became \\\\?\\pipe\\LOCAL\\%llu), so that a command in the sandbox can start children that it talks to by pipes. "
+                  "(\\\\?\\pipe\\uv\\%llu-%lu became \\\\?\\pipe\\LOCAL\\%llu), so that a command in the sandbox can start children that it talks to by pipes, and the invalidated Authenticode signature removed. "
                   "npm and the packages under node_modules\\npm carry their licences beside them."))
     # Git.
     git = building / "git"
@@ -429,8 +480,8 @@ def main():
     archive = dist / f"DogmindApp-{version}.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zip_file:
         for file in sorted(target.rglob("*")):
-            # (`.open-to-sandbox` belongs to a folder that has been opened on this machine)
-            if file.is_file() and file.suffix.lower() != ".pdb" and file.name != ".open-to-sandbox" and ".previous-" not in file.name:
+            # (`.open-to-sandbox*` belongs to a folder that has been opened on this machine)
+            if file.is_file() and file.suffix.lower() != ".pdb" and not file.name.startswith(".open-to-sandbox") and ".previous-" not in file.name:
                 zip_file.write(file, Path("DogmindApp") / file.relative_to(target))
     print(f"{archive}: {archive.stat().st_size / 1048576:.0f} MB, {size_of(target) / 1048576:.0f} MB unpacked")
     make_setup(target, dist / f"DogmindSetup-{version}.exe", version)

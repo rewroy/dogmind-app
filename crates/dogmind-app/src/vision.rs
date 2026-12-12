@@ -17,12 +17,24 @@ pub struct Installed {
     pub drafter: Option<PathBuf>,
     /// A file named by hand, in `model_vision`.
     pub named: Option<PathBuf>,
+    /// Whether `draft_max = 0` explicitly disables drafting (including built-in MTP such as Qwen4-35B-A3B).
+    pub draft_disabled: bool,
 }
 
 impl Installed {
     /// Which drafter the settings name, by its folder's name (`DrafterKind::named_by`).
+    /// Returns `None` when `draft_max = 0` explicitly turns drafting off.
+    /// For models with a built-in MTP layer (such as Qwen4-35B-A3B), an older config with
+    /// neither `model_draft` nor `draft_max = 0` still runs built-in MTP, so this reports `Mtp`.
     pub fn drafter_kind(&self) -> Option<DrafterKind> {
-        self.drafter.as_deref().map(DrafterKind::named_by)
+        if self.draft_disabled {
+            return None;
+        }
+        self.drafter
+            .as_deref()
+            .map(DrafterKind::named_by)
+            .or_else(|| crate::drafter::model_has_builtin_mtp(self.bundle.model.as_deref()).then_some(DrafterKind::Mtp))
+            .or_else(|| crate::drafter::dspark_file(self).map(|_| DrafterKind::Dspark))
     }
 }
 
@@ -35,16 +47,83 @@ pub enum State {
     Absent,
 }
 
-/// The value of `key = "..."` or `key = '...'` on a line of its own.
+/// Strips an inline `#` comment outside single or double quotes.
+fn strip_toml_comment(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    let (mut in_single, mut in_double, mut escaped) = (false, false, false);
+    for (idx, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single && !in_double => return value[..idx].trim_end(),
+            _ => {}
+        }
+    }
+    value.trim_end()
+}
+
+/// Unescapes a TOML basic string (`"..."`) in a single pass.
+fn unescape_basic(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// The value of `key = "..."` or `key = '...'` on a line of its own, tolerating inline `#` comments and escaped quotes.
 pub(crate) fn value_of(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|line| {
-        let (name, value) = line.split_once('=')?;
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            return None;
+        }
+        let (name, value) = trimmed.split_once('=')?;
         if name.trim() != key {
             return None;
         }
-        let value = value.trim();
+        let value = strip_toml_comment(value.trim());
         let quoted = value.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\''));
-        quoted.map(str::to_string).or_else(|| value.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).map(|inner| inner.replace("\\\\", "\\")))
+        quoted.map(str::to_string).or_else(|| value.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).map(unescape_basic))
+    })
+}
+
+/// An integer value of `key = N` on a line of its own (e.g. `draft_max = 0`).
+pub(crate) fn int_of(text: &str, key: &str) -> Option<i64> {
+    text.lines().find_map(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            return None;
+        }
+        let (name, value) = trimmed.split_once('=')?;
+        if name.trim() != key {
+            return None;
+        }
+        strip_toml_comment(value.trim()).parse::<i64>().ok()
     })
 }
 
@@ -54,6 +133,7 @@ pub fn installed(config: &str) -> Option<Installed> {
         bundle: Bundle::from_settings(value_of(config, "model_name").as_deref(), value_of(config, "provider").as_deref(), &value_of(config, "quant")?),
         drafter: value_of(config, "model_draft").map(PathBuf::from),
         named: value_of(config, "model_vision").map(PathBuf::from),
+        draft_disabled: int_of(config, "draft_max") == Some(0),
     })
 }
 
@@ -174,7 +254,7 @@ mod tests {
     fn the_settings_are_read_as_setup_writes_them() {
         // (settings of 0.1.3 and before have no model and no provider: the table read them)
         let read = installed("# Written by setup\nmodel = 'C:\\m\\IQ3_XXS'\nmodel_draft = 'C:\\m\\mtp'\nquant = \"IQ3_XXS\"\n").unwrap();
-        assert_eq!(read, Installed { model: PathBuf::from(r"C:\m\IQ3_XXS"), bundle: Bundle::new("Qwen3.8-Flash-Next", "ISTA-DASLab", "IQ3_XXS"), drafter: Some(PathBuf::from(r"C:\m\mtp")), named: None });
+        assert_eq!(read, Installed { model: PathBuf::from(r"C:\m\IQ3_XXS"), bundle: Bundle::new("Qwen3.8-Flash-Next", "ISTA-DASLab", "IQ3_XXS"), drafter: Some(PathBuf::from(r"C:\m\mtp")), named: None, draft_disabled: false });
         assert_eq!(read.drafter_kind(), Some(DrafterKind::Mtp));
         assert_eq!(installed("port = 9000\n"), None, "no model set up");
         // (a newer setup says whose bundle it is, and who quantized it: two models may each have a UD-IQ1_M)
@@ -300,5 +380,35 @@ mod tests {
         assert!(elsewhere.is_file(), "where the person put it");
         switch(&config, true).unwrap();
         assert_eq!(installed(&std::fs::read_to_string(&config).unwrap()).unwrap().named, Some(elsewhere));
+    }
+
+    #[test]
+    fn value_of_handles_inline_comments_escaped_quotes_and_draft_max_zero() {
+        let cfg = "model = 'C:\\m\\Qwen4' # user note\nmodel_name = \"Qwen4-35B-A3B\" # comment\nquant = \"UD-Q4_K_XL\"\nmodel_draft = \"C:\\\\m\\\\quote\\\"dir\" # inline\ndraft_max = 0 # disabled\n";
+        let read = installed(cfg).unwrap();
+        assert_eq!(read.model, PathBuf::from(r"C:\m\Qwen4"));
+        assert_eq!(read.drafter, Some(PathBuf::from(r#"C:\m\quote"dir"#)));
+        assert!(read.draft_disabled);
+        assert_eq!(read.drafter_kind(), None);
+    }
+
+    #[test]
+    fn legacy_qwen4_config_without_model_draft_or_draft_max_reports_builtin_mtp_and_turns_off() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let cfg = dir.path().join("engine.toml");
+        // Legacy 0.1.26 config created with --no-mtp: neither model_draft nor draft_max is written,
+        // yet Straydog runs Qwen4's built-in MTP layer unless draft_max = 0 is set.
+        std::fs::write(&cfg, "model = 'C:\\m\\Qwen4-35B-A3B\\UD-Q4_K_XL'\nmodel_name = \"Qwen4-35B-A3B\"\nprovider = \"Unsloth\"\nquant = \"UD-Q4_K_XL\"\n").unwrap();
+        let before = installed(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(before.drafter, None);
+        assert!(!before.draft_disabled);
+        assert_eq!(before.drafter_kind(), Some(DrafterKind::Mtp));
+
+        assert!(crate::drafter::turn_off(&cfg).unwrap());
+        let after_text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(after_text.contains("draft_max = 0"), "{after_text}");
+        let after = installed(&after_text).unwrap();
+        assert!(after.draft_disabled);
+        assert_eq!(after.drafter_kind(), None);
     }
 }

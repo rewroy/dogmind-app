@@ -222,9 +222,12 @@ impl App {
         } else {
             None
         };
-        // (the time now, for the band of the turn at work to reach: with no turn at work it is none, as nothing reaches it. The rows are made again whenever what they are
-        // made from changes, and a clock in it had them made, and every row measured again, at each paint: 9 ms of the 44 a paint took with a turn of 199 rows open)
-        let wall_ms = if self.running { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|since| since.as_millis() as i64) } else { None };
+        // Quantize to 1-second buckets while running so high-frequency 16ms frame ticks do not rebuild every timeline row on every paint.
+        let wall_ms = if self.running {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|since| (since.as_secs() as i64) * 1000)
+        } else {
+            None
+        };
         path::Inputs { running: self.running, wait, background: self.waiting.commands.len() + self.waiting.waits.len(), wall_ms, query: self.timeline.query.clone(), spans: self.timeline.spans.clone() }
     }
 
@@ -1160,6 +1163,15 @@ unsafe extern "system" fn timeline_procedure(window: HWND, message: u32, wparam:
     GetClientRect(window, &mut client);
     match message {
         WM_ERASEBKGND => 1,
+        WM_GETOBJECT if lparam as i32 == windows::Win32::UI::Accessibility::UiaRootObjectId => {
+            let name = app.timeline.selected.and_then(|key| {
+                app.timeline.rows.iter().find(|row| row.key == Some(key)).map(|row| {
+                    let detail = if !row.text.is_empty() { row.text.as_str() } else { row.label.as_str() };
+                    if detail.is_empty() { t("Timeline").to_string() } else { format!("{} — {detail}", t("Timeline")) }
+                })
+            }).unwrap_or_else(|| t("Timeline").to_string());
+            crate::paint::simple_uia_object(window, wparam, lparam, name, windows::Win32::UI::Accessibility::UIA_ListControlTypeId.0, true)
+        }
         WM_PAINT => {
             let mut paint: PAINTSTRUCT = std::mem::zeroed();
             let target = BeginPaint(window, &mut paint);

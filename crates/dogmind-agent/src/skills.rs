@@ -151,7 +151,7 @@ pub fn frontmatter(text: &str) -> (Vec<(String, String)>, &str) {
             continue;
         }
         let unquoted = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-            value[1..value.len() - 1].replace("\\\"", "\"").replace("\\n", "\n").replace("\\\\", "\\")
+            unescape_double_quoted(&value[1..value.len() - 1])
         } else if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
             value[1..value.len() - 1].replace("''", "'")
         } else {
@@ -161,6 +161,31 @@ pub fn frontmatter(text: &str) -> (Vec<(String, String)>, &str) {
     }
     // A frontmatter that never ends is not one.
     (Vec::new(), text)
+}
+
+/// Unescapes a YAML double-quoted scalar in a single pass so `\\n` becomes `\n` rather than backslash + newline.
+fn unescape_double_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn read_skill(file: &Path, scope: &'static str) -> Option<Skill> {
@@ -681,5 +706,12 @@ mod tests {
         assert!(section.contains("`list`") && section.contains("more:"), "{section}");
         assert!(listing(&all).contains("skill-39") && !section.contains("skill-39"));
         assert!(!prompt_section(&all[..2], &[]).contains("`list`"), "nothing left out, nothing to say");
+    }
+
+    #[test]
+    fn frontmatter_double_quoted_unescapes_in_single_pass() {
+        let (fields, _) = frontmatter("---\nname: demo\ndescription: \"path C:\\\\new\\\\test and \\\"quote\\\"\\nline2\"\n---\nbody");
+        let desc = fields.iter().find(|(k, _)| k == "description").map(|(_, v)| v.as_str()).unwrap();
+        assert_eq!(desc, "path C:\\new\\test and \"quote\"\nline2");
     }
 }

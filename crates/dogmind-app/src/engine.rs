@@ -62,9 +62,9 @@ impl Bundle {
         self.quant == set_up.quant && same(&self.model, &set_up.model) && same(&self.provider, &set_up.provider)
     }
 
-    /// Whether DFlash2 is made for this bundle's model: Qwen3.8-Flash-Next's, and no other.
+    /// Whether DFlash2 is made for this bundle's model: Qwen3.8-Flash-Next and Qwen4-35B-A3B.
     pub fn has_dflash2(&self) -> bool {
-        self.model.as_deref() == Some(QWEN)
+        matches!(self.model.as_deref(), Some(QWEN) | Some("Qwen4-35B-A3B"))
     }
 
     /// What a person reads as its name: the labels it has, in order.
@@ -141,6 +141,9 @@ pub struct CatalogEntry {
     pub dflash: bool,
     /// The model's own file holds its MTP layer (Qwen4's): MTP drafts with no download, the settings' `model_draft` naming the model's own folder.
     pub mtp_in_model: bool,
+    /// What DSpark takes to download, where the list names it (DeepSeek-V4.1's and Inkling-2-Mini's drafter, beside the bundle). The total counts it, as setup
+    /// gets it unless told `--no-dspark`.
+    pub dspark_bytes: Option<u64>,
     /// Straydog says it runs on this PC as it is now. One that does not is short of graphics memory: shown greyed, and set up only when chosen.
     pub runs: bool,
 }
@@ -158,7 +161,15 @@ impl CatalogEntry {
 
     /// The drafter this app recommends for the bundle: DFlash2 where this Straydog fetches it, or else MTP's where the list names it; none for a model that has neither.
     pub fn drafter(&self) -> Option<DrafterKind> {
-        if self.dflash { Some(DrafterKind::Dflash2) } else if self.mtp_in_model { Some(DrafterKind::Mtp) } else { self.drafter_bytes.map(|_| DrafterKind::Mtp) }
+        if self.dflash {
+            Some(DrafterKind::Dflash2)
+        } else if self.mtp_in_model {
+            Some(DrafterKind::Mtp)
+        } else if self.dspark_bytes.is_some() {
+            Some(DrafterKind::Dspark)
+        } else {
+            self.drafter_bytes.map(|_| DrafterKind::Mtp)
+        }
     }
 
     /// What a drafter takes to download: DFlash2's as the list says it, or the size of the tensors it is made from; MTP's as the list says it.
@@ -167,6 +178,7 @@ impl CatalogEntry {
             DrafterKind::Dflash2 => Some(self.dflash_bytes.unwrap_or(crate::drafter::DFLASH2_DOWNLOAD_BYTES)),
             DrafterKind::Mtp if self.mtp_in_model => Some(0),
             DrafterKind::Mtp => self.drafter_bytes,
+            DrafterKind::Dspark => self.dspark_bytes,
         }
     }
 
@@ -177,7 +189,7 @@ impl CatalogEntry {
         if !vision {
             total = total.saturating_sub(self.vision_bytes.unwrap_or(0));
         }
-        total = total.saturating_sub(self.drafter_bytes.unwrap_or(0));
+        total = total.saturating_sub(self.drafter_bytes.unwrap_or(0)).saturating_sub(self.dspark_bytes.unwrap_or(0));
         if let Some(kind) = drafter {
             total += self.drafter_download(kind).unwrap_or(0);
         }
@@ -240,7 +252,7 @@ pub struct Catalog {
 /// quantization names of 0.1.3 and before, which `legacy_labels` reads. What it does not say or does not read is not offered, and Straydog's own choice
 /// always is. It says no creator and no licence of a bundle.
 pub fn parse_catalog(help: &str) -> Vec<CatalogEntry> {
-    let mut entries = vec![CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, mtp_in_model: false, bundle: None, name: t("The best for this PC").into(), origin: String::new(), detail: t("Straydog looks at this machine and chooses").into(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true }];
+    let mut entries = vec![CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, mtp_in_model: false, dspark_bytes: None, bundle: None, name: t("The best for this PC").into(), origin: String::new(), detail: t("Straydog looks at this machine and chooses").into(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true }];
     for line in help.lines().filter(|line| line.contains(" GB)")) {
         let line = line.split(". ").next().unwrap_or(line);
         for part in line.split(';') {
@@ -256,7 +268,7 @@ pub fn parse_catalog(help: &str) -> Vec<CatalogEntry> {
                 // (the model the help names is the table's, under the name it had then: `DeepSeek-V4.1-Flash` is `DeepSeek-V4.1-Flash-1017`'s start)
                 let Some((labelled, provider, quant)) = legacy_labels(quant).filter(|(labelled, ..)| labelled.starts_with(model)) else { continue };
                 let bundle = Bundle::new(labelled, provider, quant);
-                entries.push(CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, mtp_in_model: false, name: bundle.name(), bundle: Some(bundle), origin: origin("", provider), detail: size.to_string(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true });
+                entries.push(CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, mtp_in_model: false, dspark_bytes: None, name: bundle.name(), bundle: Some(bundle), origin: origin("", provider), detail: size.to_string(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true });
             }
         }
     }
@@ -474,6 +486,7 @@ pub fn parse_list(json: &str, driver_here: bool) -> Option<Catalog> {
             dflash_bytes: extra("dflash2").or_else(|| extra("dflash")),
             dflash: false,
             mtp_in_model: bundle.get("mtp_in_model").and_then(Value::as_bool).unwrap_or(false),
+            dspark_bytes: extra("dspark"),
             name: named.name(),
             licence: licence_in(bundle),
             origin: origin(&word(bundle, "creator"), &provider),
@@ -635,13 +648,13 @@ pub fn load_catalog(straydog: &Path, held: Option<&str>) -> Result<Catalog, Stri
     Ok(Catalog { entries: parse_catalog(&String::from_utf8_lossy(&help.stdout)), ..Catalog::default() })
 }
 
-/// The catalog of a Straydog that fetches DFlash2: it is the drafter of Qwen3.8's bundles that have one (the list names MTP's for them), and of Straydog's own choice, which may be one of
-/// them (`dflash_after_setup` fetches it only for Qwen3.8). Another model's bundles are as the list has them.
+/// The catalog of a Straydog that fetches DFlash2: it is the drafter of Qwen3.8 / Qwen4 bundles that have one (or any bundle advertising `dflash` / `dflash2` in extras),
+/// and of Straydog's own choice. Another model's bundles are as the list has them.
 pub fn offer_dflash2(catalog: &mut Catalog) {
     for entry in &mut catalog.entries {
         let made_for_it = match &entry.bundle {
             None => true,
-            Some(bundle) => bundle.has_dflash2() && (entry.drafter_bytes.is_some() || entry.dflash_bytes.is_some()),
+            Some(bundle) => entry.dflash_bytes.is_some() || (bundle.has_dflash2() && (entry.drafter_bytes.is_some() || entry.mtp_in_model)),
         };
         entry.dflash |= made_for_it;
     }
@@ -663,14 +676,25 @@ pub fn is_set_up(folder: &Path) -> bool {
 pub fn engine_arguments(settings: &Settings, folder: &Path) -> Vec<String> {
     let mut args: Vec<String> = vec!["--config".into(), config_path(folder).display().to_string(),
         "--host".into(), "127.0.0.1".into(), "--port".into(), settings.port.to_string(), "--log-file".into(), log_path(folder).display().to_string()];
-    if let Some(vram) = settings.vram {
+    if let Some(gpu) = settings.gpu.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+        args.extend(["--gpu".to_string(), gpu.to_string()]);
+    }
+    if let Some(per_gpu) = settings.vram_per_gpu.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        args.extend(["--vram".to_string(), per_gpu.to_string()]);
+    } else if let Some(vram) = settings.vram {
         args.extend(["--vram".to_string(), vram.to_string()]);
+    }
+    if let Some(split) = settings.split_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.extend(["--split-mode".to_string(), split.to_string()]);
     }
     if let Some(context) = settings.context {
         args.extend(["--ctx-size".to_string(), context.to_string()]);
     }
     if settings.speed_first {
         args.extend(["--expert-floor".to_string(), SPEED_FIRST_FLOOR.to_string()]);
+    }
+    if settings.no_prefix_cache {
+        args.push("--no-prefix-cache".to_string());
     }
     if settings.keep_conversation {
         // (the engine keeps the conversation's state when it stops on purpose, and this app stops it by a line on the pipe only it holds: `Engine::stop`)
@@ -689,28 +713,37 @@ pub fn vision_arguments(installed: &crate::vision::Installed, config: &Path) -> 
     let drafter = installed.drafter_kind().filter(|kind| *kind == DrafterKind::Mtp);
     let mut args = setup_arguments(Some(&installed.bundle), &installed.model, config, drafter, true);
     // (the model is there: without this its shards are all read again, for one small file)
-    args.extend(["--no-dspark".to_string(), "--vision-only".to_string()]);
+    if !args.iter().any(|arg| arg == "--no-dspark") {
+        args.push("--no-dspark".into());
+    }
+    args.push("--vision-only".into());
     args
 }
 
 /// What this Straydog prints for `args` (its help), asked once for each program, by its path, time and size: each start of the engine asked it again, 120 to
-/// 320 ms each (1.5 s the first time, its cuBLAS loading). None where it cannot be run.
+/// 320 ms each (1.5 s the first time, its cuBLAS loading). Runs outside the cache mutex and only caches successful non-empty outputs.
 fn help_of(straydog: &Path, args: &[&str]) -> Option<String> {
     type Kept = Vec<(PathBuf, Vec<String>, std::time::SystemTime, u64, String)>;
     static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
     let found = std::fs::metadata(straydog).ok()?;
     let (modified, size) = (found.modified().ok()?, found.len());
     let asked: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, _, _, _, said)) = kept.iter().find(|(at, with, when, length, _)| at == straydog && *with == asked && *when == modified && *length == size) {
-        return Some(said.clone());
+    {
+        let kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, _, _, _, said)) = kept.iter().find(|(at, with, when, length, _)| at == straydog && *with == asked && *when == modified && *length == size) {
+            return Some(said.clone());
+        }
     }
     let mut command = Command::new(straydog);
     command.args(args).stdin(Stdio::null());
     hidden(&mut command);
-    let said = String::from_utf8_lossy(&command.output().ok()?.stdout).into_owned();
-    kept.retain(|(at, with, _, _, _)| !(at == straydog && *with == asked));
-    kept.push((straydog.to_path_buf(), asked, modified, size, said.clone()));
+    let output = command.output().ok()?;
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    if output.status.success() && !said.is_empty() {
+        let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        kept.retain(|(at, with, _, _, _)| !(at == straydog && *with == asked));
+        kept.push((straydog.to_path_buf(), asked, modified, size, said.clone()));
+    }
     Some(said)
 }
 
@@ -740,10 +773,25 @@ fn help_has(help: &str, option: &str) -> bool {
     help.lines().any(|line| line.split_whitespace().take(2).any(|word| word.trim_end_matches(',') == option))
 }
 
-/// The arguments of a setup as this Straydog takes them. `--dflash` stays for one whose setup lists it; one that fetches DFlash2 alone sets the model up with no drafter (`--no-mtp`), and
-/// DFlash2 is fetched after it (`dflash_after_setup`); one older than DFlash2 is asked for MTP's, as it was before. `--mtp` is left out for one that does not know it, which then decides
-/// the drafter by its own rule, as every Straydog did before. Anything else is as it was given.
+/// The arguments of a setup or drafter fetch as this Straydog takes them. `--dflash` stays for one whose setup lists it; one that fetches DFlash2 alone sets the model up with no drafter (`--no-mtp`), and
+/// DFlash2 is fetched after it (`dflash_after_setup`); one older than DFlash2 is asked for MTP's, as it was before. `--mtp` and `--vision-only` are stripped for older versions that do not know them,
+/// and `--vision-only` gets `--force` when supported so an already-installed model can add vision even under tight transient VRAM.
 pub fn for_this_straydog(straydog: &Path, args: Vec<String>) -> Vec<String> {
+    if args.first().is_some_and(|first| first == "fetch-dflash") {
+        if args.iter().any(|arg| arg == "--model-name") && !help_of(straydog, &["fetch-dflash", "--help"]).is_some_and(|help| help_has(&help, "--model-name")) {
+            let mut filtered = Vec::with_capacity(args.len());
+            let mut iter = args.into_iter();
+            while let Some(arg) = iter.next() {
+                if arg == "--model-name" {
+                    let _ = iter.next();
+                    continue;
+                }
+                filtered.push(arg);
+            }
+            return filtered;
+        }
+        return args;
+    }
     if !args.first().is_some_and(|first| first == "setup") {
         return args;
     }
@@ -753,7 +801,14 @@ pub fn for_this_straydog(straydog: &Path, args: Vec<String>) -> Vec<String> {
         args = args.into_iter().map(|arg| if arg == "--dflash" { instead.to_string() } else { arg }).collect();
     }
     if args.iter().any(|arg| arg == "--mtp") && !setup_takes(straydog, "--mtp") {
-        return args.into_iter().filter(|arg| arg != "--mtp").collect();
+        args.retain(|arg| arg != "--mtp");
+    }
+    if args.iter().any(|arg| arg == "--vision-only") {
+        if !setup_takes(straydog, "--vision-only") {
+            args.retain(|arg| arg != "--vision-only");
+        } else if !args.iter().any(|arg| arg == "--force") && setup_can_force(straydog) {
+            args.push("--force".to_string());
+        }
     }
     args
 }
@@ -775,8 +830,12 @@ pub fn setup_arguments(bundle: Option<&Bundle>, folder: &Path, config: &Path, dr
     args.push(match drafter {
         Some(DrafterKind::Mtp) => "--mtp",
         Some(DrafterKind::Dflash2) => "--dflash",
-        None => "--no-mtp",
+        Some(DrafterKind::Dspark) | None => "--no-mtp",
     }.into());
+    // (DSpark, which setup gets for its models unless told not to: left out where it is not the drafter chosen)
+    if drafter != Some(DrafterKind::Dspark) && bundle.is_some_and(|bundle| crate::drafter::model_has_dspark(bundle.model.as_deref())) {
+        args.push("--no-dspark".into());
+    }
     if !vision {
         args.push("--no-vision".into());
     }
@@ -895,11 +954,30 @@ pub struct Engine {
     pub port: u16,
 }
 
+/// Rotates `engine.log` to `engine.log.old` when it exceeds 10 MiB so unbounded logs never fill disk.
+fn rotate_log_if_large(folder: &Path) {
+    const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+    let path = log_path(folder);
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_LOG_BYTES) {
+        let old = folder.join("engine.log.old");
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::rename(&path, &old);
+    }
+}
+
 impl Engine {
     pub fn start(straydog: &Path, settings: &Settings, folder: &Path) -> Result<Engine, String> {
         std::fs::create_dir_all(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
-        // (a Straydog that does not know the option is started without it, and stopped as it always was)
-        let settings = &Settings { keep_conversation: settings.keep_conversation && server_takes(straydog, "--keep-conversation"), ..settings.clone() };
+        rotate_log_if_large(folder);
+        // (a Straydog that does not know an option is started without it)
+        let settings = &Settings {
+            keep_conversation: settings.keep_conversation && server_takes(straydog, "--keep-conversation"),
+            speed_first: settings.speed_first && server_takes(straydog, "--expert-floor"),
+            no_prefix_cache: settings.no_prefix_cache && server_takes(straydog, "--no-prefix-cache"),
+            gpu: settings.gpu.clone().filter(|_| server_takes(straydog, "--gpu")),
+            split_mode: settings.split_mode.clone().filter(|_| server_takes(straydog, "--split-mode")),
+            ..settings.clone()
+        };
         let mut command = Command::new(straydog);
         command.args(engine_arguments(settings, folder)).stdin(if settings.keep_conversation { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::null()).stderr(Stdio::piped());
         hidden(&mut command);
@@ -1191,15 +1269,25 @@ pub fn progress_text(progress: &Value) -> String {
 /// machine that is short of memory, is waited for.
 const FAILED_POLLS_IN_A_ROW: usize = 3;
 
+/// Maximum time to wait for a newly spawned local engine to open its HTTP port before giving up.
+const INITIAL_REACH_LIMIT: Duration = Duration::from_secs(120);
+
 /// Waits for the server. `say` hears its loading; ends when it is ready or cannot be.
 pub fn wait_ready(client: &Client, keep_going: &dyn Fn() -> bool, say: &mut dyn FnMut(String)) -> Result<(), String> {
-    wait_until_ready(&mut || client.health(), Duration::from_millis(500), keep_going, say)
+    wait_until_ready(&mut || client.health(), Duration::from_millis(500), false, INITIAL_REACH_LIMIT, keep_going, say)
+}
+
+/// Waits for a server whose `/health` endpoint has already answered (such as a remote `Kind::Server` returning `Loading`),
+/// so dropping the connection immediately counts toward `FAILED_POLLS_IN_A_ROW` instead of looping forever.
+pub fn wait_ready_reached(client: &Client, keep_going: &dyn Fn() -> bool, say: &mut dyn FnMut(String)) -> Result<(), String> {
+    wait_until_ready(&mut || client.health(), Duration::from_millis(500), true, INITIAL_REACH_LIMIT, keep_going, say)
 }
 
 /// `wait_ready` for any way of asking after `/health`, and any pause between two asks.
-fn wait_until_ready(ask: &mut dyn FnMut() -> Result<Health, String>, pause: Duration, keep_going: &dyn Fn() -> bool, say: &mut dyn FnMut(String)) -> Result<(), String> {
-    let mut reached = false;
+fn wait_until_ready(ask: &mut dyn FnMut() -> Result<Health, String>, pause: Duration, already_reached: bool, reach_limit: Duration, keep_going: &dyn Fn() -> bool, say: &mut dyn FnMut(String)) -> Result<(), String> {
+    let mut reached = already_reached;
     let mut failed_in_a_row = 0;
+    let started = std::time::Instant::now();
     while keep_going() {
         match ask() {
             Ok(Health::Ready) => return Ok(()),
@@ -1214,7 +1302,12 @@ fn wait_until_ready(ask: &mut dyn FnMut() -> Result<Health, String>, pause: Dura
                     return Err(t("the engine stopped answering: /log shows why, and writing again tries once more").to_string());
                 }
             }
-            Err(_) => say(t("starting the engine").to_string()),
+            Err(_) => {
+                if started.elapsed() >= reach_limit {
+                    return Err(t("the engine stopped answering: /log shows why, and writing again tries once more").to_string());
+                }
+                say(t("starting the engine").to_string());
+            }
         }
         std::thread::sleep(pause);
     }
@@ -1447,7 +1540,7 @@ mod tests {
 
     #[test]
     fn a_vision_file_alone_keeps_the_rest_as_the_settings_have_it() {
-        let installed = crate::vision::Installed { model: PathBuf::from(r"D:\models\Qwen\IQ2_XS"), bundle: Bundle::from_settings(None, None, "IQ2_XS"), drafter: Some(PathBuf::from(r"D:\models\Qwen\mtp")), named: None };
+        let installed = crate::vision::Installed { model: PathBuf::from(r"D:\models\Qwen\IQ2_XS"), bundle: Bundle::from_settings(None, None, "IQ2_XS"), drafter: Some(PathBuf::from(r"D:\models\Qwen\mtp")), named: None, draft_disabled: false };
         let args = vision_arguments(&installed, Path::new("C"));
         let joined = args.join(" ");
         assert!(joined.contains(r"--dir D:\models\Qwen\IQ2_XS"), "the bundle's own folder, which setup then does not put a level down: {joined}");
@@ -1818,9 +1911,29 @@ mod tests {
         let own = whole(None);
         assert!(!own.contains("--model-name") && !own.contains("--provider") && !own.contains("--quant"), "{own}");
         // the vision file of a model set up by 0.1.3 asks for it by the labels it has now
-        let installed = crate::vision::Installed { model: PathBuf::from(r"D:\m\GSQ-RCO-IQ2_XS"), bundle: Bundle::from_settings(None, None, "GSQ-RCO-IQ2_XS"), drafter: Some(PathBuf::from(r"D:\m\mtp")), named: None };
+        let installed = crate::vision::Installed { model: PathBuf::from(r"D:\m\GSQ-RCO-IQ2_XS"), bundle: Bundle::from_settings(None, None, "GSQ-RCO-IQ2_XS"), drafter: Some(PathBuf::from(r"D:\m\mtp")), named: None, draft_disabled: false };
         let vision = vision_arguments(&installed, Path::new("C")).join(" ");
         assert!(vision.contains("--model-name DeepSeek-V4.1-Flash-1017 --provider ISTA-DASLab --quant IQ2_XS"), "{vision}");
+        assert_eq!(vision.matches("--no-dspark").count(), 1, "said once: {vision}");
+    }
+
+    /// A model with DSpark beside its bundle: setup is told `--no-dspark` where DSpark is not the drafter chosen, and nothing where it is (setup gets it by
+    /// itself); the list's total, which counts DSpark, counts it once whichever is chosen.
+    #[test]
+    fn dspark_is_asked_of_setup_and_counted_once() {
+        let deepseek = Bundle::new("DeepSeek-V4.1-Flash-1017", "Unsloth", "UD-IQ1_M");
+        let args = |drafter| setup_arguments(Some(&deepseek), Path::new("M"), Path::new("C"), drafter, true);
+        assert_eq!(args(None).iter().filter(|arg| *arg == "--no-dspark").count(), 1, "{:?}", args(None));
+        assert!(!args(Some(DrafterKind::Dspark)).contains(&"--no-dspark".to_string()), "{:?}", args(Some(DrafterKind::Dspark)));
+        let qwen = setup_arguments(Some(&Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_M")), Path::new("M"), Path::new("C"), None, true);
+        assert!(!qwen.contains(&"--no-dspark".to_string()), "no DSpark to leave out: {qwen:?}");
+        let list = r#"{"bundles":[{"model":"DeepSeek-V4.1-Flash-1017","provider":"Unsloth","quant":"UD-IQ1_M","download_bytes":100,"runs":true,
+            "extras":[{"name":"dspark","download_bytes":8},{"name":"vision","download_bytes":2}]}]}"#;
+        let entry = parse_list(list, true).unwrap().entries.into_iter().find(|entry| entry.bundle.is_some()).unwrap();
+        assert_eq!((entry.drafter(), entry.dspark_bytes), (Some(DrafterKind::Dspark), Some(8)));
+        assert_eq!(entry.download(true, Some(DrafterKind::Dspark)), Some(100));
+        assert_eq!(entry.download(true, None), Some(92));
+        assert_eq!(entry.download(false, None), Some(90));
     }
 
     #[test]
@@ -2366,7 +2479,7 @@ mod tests {
                         Health::Loading(progress) => json!({"status": "loading", "progress": progress}).to_string(),
                         _ => json!({"status": "ok"}).to_string(),
                     };
-                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
                     // (the client closes first)
                     while matches!(stream.read(&mut block), Ok(count) if count > 0) {}
                 });
@@ -2384,7 +2497,7 @@ mod tests {
     /// `wait_until_ready` over a list of what each ask comes to, with no pause: what it comes to, and how many asks were made.
     fn waited_over(asks: Vec<Result<Health, String>>) -> (Result<(), String>, usize, Vec<String>) {
         let (mut asks, mut made, mut said) = (asks.into_iter(), 0, Vec::new());
-        let result = wait_until_ready(&mut || { made += 1; asks.next().expect("asked after the list was over") }, Duration::ZERO, &|| true, &mut |line| said.push(line));
+        let result = wait_until_ready(&mut || { made += 1; asks.next().expect("asked after the list was over") }, Duration::ZERO, false, INITIAL_REACH_LIMIT, &|| true, &mut |line| said.push(line));
         (result, made, said)
     }
 

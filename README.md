@@ -37,7 +37,7 @@ Choose one in *Settings > Models and connections*.
 
 | Kind | What it is | Key |
 | --- | --- | --- |
-| Straydog on this PC | The newest Straydog release, fetched by the app when this is chosen (about 0.6 GB), and a model | none |
+| Straydog on this PC | The newest Straydog release, fetched by the app when this is chosen (first time: engine ~75 MB and cuBLAS pack ~407 MB; updates: engine only), and a model | none |
 | OpenAI-compatible | Straydog on another machine, or any service with such an API | pasted, or `env:NAME` |
 | Codex | A ChatGPT plan through the official Codex CLI (`codex login` first) | the CLI's |
 | Claude | The Messages API | pasted, or `env:ANTHROPIC_API_KEY` |
@@ -48,7 +48,7 @@ Keys are kept in Windows' Credential Manager, never in the settings file.
 
 - Commands run in a sandbox (an AppContainer): they write only to the workspace and reach the network only when you allow it.
 - Edits and commands ask before they run.
-- Conversations can be encrypted in *Settings > Privacy* (off by default).
+- Conversations can be encrypted in *Settings > Privacy* (off by default); `/lock` locks them at once, and locking Windows locks them automatically when *Remember on this PC* is off.
 
 ## Privacy
 

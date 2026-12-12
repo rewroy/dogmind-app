@@ -17,7 +17,7 @@
   "file": "node-v26.15.0-win-x64.zip",
   "url": "https://nodejs.org/dist/v26.15.0/node-v26.15.0-win-x64.zip",
   "sha256": "879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53",
-  "patched_sha256": "2b059c131559c26e611321940c1e51eab979323f74426ff4030e2ced98764ecb"
+  "patched_sha256": "d15cf4a2b13b33371293f520f816dbf8546704b9c4cfa2e4c3f981d74c4b6caa"
  },
  "git": {
   "version": "2.56.1.windows.1",

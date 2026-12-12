@@ -36,6 +36,10 @@ pub fn register(font: HFONT, face: Face) {
     faces.push((font as isize, face));
 }
 
+pub fn unregister(font: HFONT) {
+    FACES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|(handle, _)| *handle != font as isize);
+}
+
 /// A font's face: as registered, or as GDI describes it.
 unsafe fn face_of(font: HFONT) -> Face {
     if let Some((_, face)) = FACES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|(handle, _)| *handle == font as isize) {
@@ -56,7 +60,7 @@ struct Engine {
     collection: Option<IDWriteFontCollection>,
     fallback: Option<IDWriteFontFallback>,
     target: Option<ID2D1DCRenderTarget>,
-    formats: HashMap<(String, u32, u32), IDWriteTextFormat>,
+    formats: HashMap<(String, u32, u32, bool), IDWriteTextFormat>,
     round: Option<ID2D1StrokeStyle>,
 }
 
@@ -73,9 +77,72 @@ impl Drop for Kept {
     }
 }
 
+/// Bounded two-generation cache of immutable `IDWriteTextLayout` objects for terminal cells and short runs.
+/// Eliminates per-frame DirectWrite shaping/font-fallback allocations on CJK-heavy terminals while keeping exact per-cell centering.
+#[derive(Default)]
+struct TermLayoutCache {
+    signature: (String, u32, i32, i32, bool),
+    hot: HashMap<String, Vec<(u8, usize, IDWriteTextLayout)>>,
+    warm: HashMap<String, Vec<(u8, usize, IDWriteTextLayout)>>,
+}
+
+const TERM_LAYOUT_MAX_BYTES: usize = 64;
+const TERM_LAYOUT_GENERATION_CAP: usize = 1024;
+
+impl TermLayoutCache {
+    fn ensure_signature(&mut self, font: &TermFont, japanese: bool) {
+        let sig = (font.family.clone(), font.size.to_bits(), font.cell_width, font.cell_height, japanese);
+        if self.signature != sig {
+            self.hot.clear();
+            self.warm.clear();
+            self.signature = sig;
+        }
+    }
+
+    fn get(&mut self, style: u8, cells: usize, text: &str) -> Option<IDWriteTextLayout> {
+        if text.len() > TERM_LAYOUT_MAX_BYTES {
+            return None;
+        }
+        if let Some(found) = self.hot.get(text).and_then(|list| list.iter().find(|(s, c, _)| *s == style && *c == cells)) {
+            return Some(found.2.clone());
+        }
+        let promoted = self.warm.get(text).and_then(|list| list.iter().find(|(s, c, _)| *s == style && *c == cells)).map(|(_, _, l)| l.clone());
+        if let Some(layout) = promoted {
+            self.insert(style, cells, text, layout.clone());
+            return Some(layout);
+        }
+        None
+    }
+
+    fn insert(&mut self, style: u8, cells: usize, text: &str, layout: IDWriteTextLayout) {
+        if text.len() > TERM_LAYOUT_MAX_BYTES {
+            return;
+        }
+        if self.hot.len() >= TERM_LAYOUT_GENERATION_CAP && !self.hot.contains_key(text) {
+            self.warm = std::mem::take(&mut self.hot);
+        }
+        let entry = self.hot.entry(text.to_string()).or_default();
+        if let Some(existing) = entry.iter_mut().find(|(s, c, _)| *s == style && *c == cells) {
+            existing.2 = layout;
+        } else {
+            entry.push((style, cells, layout));
+        }
+    }
+}
+
+struct KeptLayouts(RefCell<TermLayoutCache>);
+
+impl Drop for KeptLayouts {
+    fn drop(&mut self) {
+        let taken = std::mem::take(self.0.get_mut());
+        std::mem::forget(taken);
+    }
+}
+
 thread_local! {
     /// Made on first use, on the window's thread; None for good once it could not be.
     static ENGINE: Kept = const { Kept(RefCell::new(None)) };
+    static TERM_LAYOUTS: KeptLayouts = KeptLayouts(RefCell::new(TermLayoutCache::default()));
     /// A paint drawn as one (`batch`): the device, the area it is bound over, and whether it is bound now. Each drawing then goes into it at its own place, with no
     /// binding of its own. A binding reads the device's pixels in and writes them back: a path of 25 rows in view had some 125 of those a paint, 35 ms of it.
     static BATCH: std::cell::Cell<Option<(isize, RECT, bool)>> = const { std::cell::Cell::new(None) };
@@ -144,11 +211,12 @@ impl Engine {
     }
 
     unsafe fn format(&mut self, face: &Face) -> windows::core::Result<IDWriteTextFormat> {
-        let key = (face.family.clone(), face.weight, (face.size * 100.0) as u32);
+        let jp = crate::lang::is_japanese();
+        let key = (face.family.clone(), face.weight, (face.size * 100.0) as u32, jp);
         if let Some(format) = self.formats.get(&key) {
             return Ok(format.clone());
         }
-        let locale = if crate::lang::is_japanese() { "ja-jp" } else { "en-us" };
+        let locale = if jp { "ja-jp" } else { "en-us" };
         let format = self.write.CreateTextFormat(&HSTRING::from(face.family.as_str()), self.collection.as_ref(), DWRITE_FONT_WEIGHT(face.weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, face.size, &HSTRING::from(locale))?;
         if let (Some(fallback), Ok(newer)) = (&self.fallback, format.cast::<IDWriteTextFormat1>()) {
             newer.SetFontFallback(fallback)?;
@@ -309,14 +377,26 @@ pub fn cut_path(text: &str, fits: &mut dyn FnMut(&str) -> bool) -> String {
     }
     let chars: Vec<char> = text.chars().collect();
     let tail = chars.iter().rposition(|&c| c == '\\' || c == '/').unwrap_or(0);
-    let mut head = tail;
-    loop {
-        let tried: String = chars[..head].iter().copied().chain("...".chars()).chain(chars[tail..].iter().copied()).collect();
-        if head == 0 || fits(&tried) {
-            return tried;
-        }
-        head -= 1;
+    let make = |head: usize| -> String {
+        chars[..head].iter().copied().chain("...".chars()).chain(chars[tail..].iter().copied()).collect()
+    };
+    if tail == 0 {
+        return make(0);
     }
+    // Binary search for the largest prefix length in 0..=tail that fits.
+    let (mut lo, mut hi) = (0usize, tail);
+    let mut best = make(0);
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        let tried = make(mid);
+        if fits(&tried) {
+            best = tried;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
 }
 
 /// `text` in `area`, as GDI's `DrawTextW` would put it with these flags, in colour where the font has colour (emoji). False: not drawn.
@@ -648,11 +728,12 @@ pub struct TermScene {
 impl Engine {
     /// The format of a terminal's text: its family at the size tuned, in the weight and style asked for.
     unsafe fn terminal_format(&mut self, font: &TermFont, bold: bool, italic: bool) -> windows::core::Result<IDWriteTextFormat> {
-        let key = (format!("{}\u{1}{}", font.family, italic), if bold { 700 } else { 400 }, (font.size * 100.0) as u32);
+        let jp = crate::lang::is_japanese();
+        let key = (format!("{}\u{1}{}", font.family, italic), if bold { 700 } else { 400 }, (font.size * 100.0) as u32, jp);
         if let Some(format) = self.formats.get(&key) {
             return Ok(format.clone());
         }
-        let locale = if crate::lang::is_japanese() { "ja-jp" } else { "en-us" };
+        let locale = if jp { "ja-jp" } else { "en-us" };
         let style = if italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL };
         let format = self.write.CreateTextFormat(&HSTRING::from(font.family.as_str()), self.collection.as_ref(), DWRITE_FONT_WEIGHT(key.1 as i32), style, DWRITE_FONT_STRETCH_NORMAL, font.size, &HSTRING::from(locale))?;
         if let (Some(fallback), Ok(newer)) = (&self.fallback, format.cast::<IDWriteTextFormat1>()) {
@@ -725,15 +806,26 @@ pub unsafe fn terminal(device: HDC, area: RECT, font: &TermFont, scene: &TermSce
                 brush.SetColor(&color(ground.color));
                 target.FillRectangle(&rectangle(ground.row, ground.col, ground.cells), &brush);
             }
+            let japanese = crate::lang::is_japanese();
+            TERM_LAYOUTS.with(|cache| cache.0.borrow_mut().ensure_signature(font, japanese));
             let draw_run = |run: &TermRun, ink: u32, brush: &ID2D1SolidColorBrush| -> windows::core::Result<()> {
-                let units: Vec<u16> = run.text.encode_utf16().collect();
                 let place = rectangle(run.row, run.col, run.cells);
-                let layout = write.CreateTextLayout(&units, format_of(run.bold, run.italic), (place.right - place.left).max(1.0), cell_h)?;
-                layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                // (a wide character is centred in its cells, whichever face drew it)
-                layout.SetTextAlignment(if run.cells > 1 && run.text.chars().count() == 1 { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING })?;
-                // (the baseline is where the measured cell has it, whichever face a character falls back to)
-                layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, cell_h, font.baseline)?;
+                let style = u8::from(run.bold) | (u8::from(run.italic) << 1);
+                let cached = TERM_LAYOUTS.with(|cache| cache.0.borrow_mut().get(style, run.cells, &run.text));
+                let layout = match cached {
+                    Some(layout) => layout,
+                    None => {
+                        let units: Vec<u16> = run.text.encode_utf16().collect();
+                        let layout = write.CreateTextLayout(&units, format_of(run.bold, run.italic), (place.right - place.left).max(1.0), cell_h)?;
+                        layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                        // (a wide character is centred in its cells, whichever face drew it)
+                        layout.SetTextAlignment(if run.cells > 1 && run.text.chars().count() == 1 { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING })?;
+                        // (the baseline is where the measured cell has it, whichever face a character falls back to)
+                        layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, cell_h, font.baseline)?;
+                        TERM_LAYOUTS.with(|cache| cache.0.borrow_mut().insert(style, run.cells, &run.text, layout.clone()));
+                        layout
+                    }
+                };
                 brush.SetColor(&color(ink));
                 target.DrawTextLayout(Vector2 { X: place.left, Y: place.top }, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 Ok(())
@@ -970,5 +1062,44 @@ mod tests {
         assert!((x - 0.0).abs() < 1e-4 && (y - 10.0).abs() < 1e-4, "{x} {y}");
         let (x, y) = on_arc(0.0, 0.0, 20.0, 20.0, 270.0);
         assert!((x - 10.0).abs() < 1e-4 && (y - 0.0).abs() < 1e-4, "{x} {y}");
+    }
+
+    #[test]
+    fn terminal_layout_cache_reuses_cjk_layouts_and_clears_on_font_change() {
+        use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject};
+        unsafe {
+            let font = terminal_font(&["Cascadia Mono", "Consolas"], 9, 96).expect("DirectWrite");
+            let scene = TermScene {
+                ground: 0x00181818,
+                origin: (4, 4),
+                grounds: Vec::new(),
+                runs: vec![
+                    TermRun { row: 0, col: 0, cells: 2, text: "日".into(), color: 0x00FFFFFF, bold: false, italic: false },
+                    TermRun { row: 0, col: 2, cells: 2, text: "本".into(), color: 0x00FFFFFF, bold: false, italic: false },
+                    TermRun { row: 0, col: 4, cells: 2, text: "日".into(), color: 0x0000FF00, bold: false, italic: false },
+                ],
+                lines: Vec::new(),
+                cursor: None,
+                thumb: None,
+            };
+            let area = RECT { left: 0, top: 0, right: 160, bottom: 40 };
+            let screen = GetDC(std::ptr::null_mut());
+            let device = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, area.right, area.bottom);
+            let old = SelectObject(device, bitmap);
+            assert!(terminal(device, area, &font, &scene));
+            let hit = TERM_LAYOUTS.with(|cache| cache.0.borrow_mut().get(0, 2, "日").is_some());
+            assert!(hit, "CJK terminal layout should be cached after first draw");
+            // Signature change (different cell size) invalidates stale layouts cleanly.
+            let mut other = font.clone();
+            other.cell_width += 2;
+            TERM_LAYOUTS.with(|cache| cache.0.borrow_mut().ensure_signature(&other, crate::lang::is_japanese()));
+            let after_reset = TERM_LAYOUTS.with(|cache| cache.0.borrow_mut().get(0, 2, "日").is_some());
+            assert!(!after_reset, "cache must clear when terminal font metrics change");
+            SelectObject(device, old);
+            DeleteObject(bitmap);
+            DeleteDC(device);
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
     }
 }

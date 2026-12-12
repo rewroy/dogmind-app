@@ -287,6 +287,10 @@ const M_EDIT_CUT: usize = 9301;
 const M_EDIT_COPY: usize = 9302;
 const M_EDIT_PASTE: usize = 9303;
 const M_EDIT_ALL: usize = 9304;
+const M_EDIT_RESEND: usize = 9305;
+const M_EDIT_RESEND_FILES: usize = 9306;
+const M_DIFF_COPY: usize = 9307;
+const M_DIFF_REVERT_HUNK: usize = 9308;
 const ID_PROVIDER_DOWN: isize = 9051;
 /// Hidden controls of no size, one for each icon over the transcript that is in view: they are what Tab reaches and what a screen reader names, and an icon is pressed through them
 /// with Enter or Space as it is with the pointer. The icons themselves are drawn in the transcript's own paint (`paint_overlays`).
@@ -316,6 +320,7 @@ const ID_MCP_REMOVE: isize = 9625;
 const ID_MCP_CANCEL: isize = 9626;
 const ID_VISION: isize = 9903;
 const ID_VISION_DELETE: isize = 9904;
+const ID_ABOUT_REPORT: isize = 9919;
 const ID_DRAFTER_SEGMENT: isize = 9916; // ..+ 3
 const ID_VISION_OFFER: isize = 9905;
 const ID_UPDATE_OFFER: isize = 9906;
@@ -489,9 +494,11 @@ const M_PROVIDER: usize = 200; // and on
 const M_MODEL_CHOICE: usize = 9500; // and on
 
 /// What `/` offers, in this order.
-const COMMANDS: [(&str, &str); 48] = [
+const COMMANDS: [(&str, &str); 51] = [
     ("/setup", "Go through the first setup again"),
     ("/report", "Write what can be sent about a problem"),
+    ("/export", "Export this conversation as Markdown or JSON: /export [json]"),
+    ("/lock", "Lock encrypted conversations now"),
     ("/help", "How to use this app"),
     ("/status", "Version, model, folder and connection"),
     ("/about", "Which versions these are"),
@@ -505,6 +512,7 @@ const COMMANDS: [(&str, &str); 48] = [
     ("/pin", "Pin this session to the top of the sidebar, or unpin it"),
     ("/compact", "Sum up the conversation to make room"),
     ("/retry", "Ask the last request again"),
+    ("/edit", "Edit and resend the last sent message"),
     ("/rewind", "Go back to an earlier turn: its files, the conversation, or both"),
     ("/copy", "Copy the last answer"),
     ("/attach", "Add a picture to the next message: /attach file, or choose one"),
@@ -560,7 +568,7 @@ Ctrl+1 to 9\tthat session of the sidebar
 Ctrl+,\tsettings
 Ctrl+Shift+C\tcopy the last answer
 Ctrl+B\tthe panel on the right
-Ctrl+`\ta new terminal in it
+Ctrl+`\ta new terminal below
 F6\tleave the terminal, for the message
 Ctrl+F\tfind in this conversation
 Ctrl+Shift+F\tsearch all sessions
@@ -586,7 +594,7 @@ Skills: .claude/skills, .agents/skills, .codex/skills and .dogmind/skills, in th
 MCP servers: Settings > Tools adds, changes and removes them (a program, or a server's URL). What a program you added returns is trusted, unless you turn that off there; what a server at a URL returns, only when you turn it on. Each call asks, and Always covers that tool for the session.
 Web: what comes back is marked as data, and once it is in a conversation every command asks.
 Your instructions (Settings) go for every session; a DOGMIND.md for its project. /init has the model write one.
-Terminal: the panel on the right has your own shell. Its commands run with your rights, apart from the agent's, and what it shows is not sent to the model. Every key goes to the shell: Ctrl+C copies when something is selected and otherwise stops what runs, and Ctrl+V pastes.
+Terminal: the panel below the conversation has your own shell. Its commands run with your rights, apart from the agent's, and what it shows is not sent to the model. Every key goes to the shell: Ctrl+C copies when something is selected and otherwise stops what runs, and Ctrl+V pastes.
 ";
 const INIT_PROMPT: &str = "Look through this project and write a DOGMIND.md at its root for agents who work here: what the project is, how to build and test it, its layout and its conventions. Keep it short, and only what you have checked.";
 
@@ -738,9 +746,10 @@ fn effort_offered(model: &str, known: Option<&str>) -> bool {
     !(is_qwen4(model) && known == Some("medium"))
 }
 
-/// Whether a model's name is one of those whose efforts are named their own way (Qwen4, DeepSeek) or Qwen3.8, which Straydog runs.
+/// Whether a model's name is one of those whose efforts are named their own way (Qwen4, DeepSeek, Inkling) or Qwen3.8, which Straydog runs.
 fn known_model(model: &str) -> bool {
-    is_qwen4(model) || is_deepseek(model) || model.to_ascii_lowercase().contains("qwen3")
+    let lower = model.to_ascii_lowercase();
+    is_qwen4(model) || is_deepseek(model) || lower.contains("qwen3") || lower.contains("inkling")
 }
 
 /// The model the efforts are named for: what a Straydog server says it runs, where that is a model known here (a connection set to the name "Straydog"
@@ -844,7 +853,11 @@ enum Note {
     Models(u64, Vec<String>),
     EngineStarted(u64, Engine),
     /// `served`: what a Straydog server says it runs (its /v1/models id), whatever name the connection asks for.
-    Connected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool>, served: Option<String> },
+    Connected { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool>, served: Option<String>, info: Option<llm::ServerInfo> },
+    /// A pre-send check of a remote server found the same model and capabilities as before.
+    ServerUnchanged(u64),
+    /// A remote server changed its served model, context window, or capabilities since the last describe.
+    ServerRefreshed { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool>, served: Option<String>, info: llm::ServerInfo },
     ConnectFailed(u64, String),
     /// What a Straydog said it can run here, and which Straydog it was.
     Catalog(PathBuf, Result<Catalog, String>),
@@ -2259,6 +2272,10 @@ struct App {
     straydog: bool,
     /// What a Straydog server says it runs, by its /v1/models id: the effort menu is named for it ([`model_of_effort`]).
     served_model: Option<String>,
+    /// Last `ServerInfo` read from a remote server, used to detect live model or context switches.
+    server_info: Option<llm::ServerInfo>,
+    /// A pre-send probe of a remote server is currently in flight.
+    server_checking: bool,
     toggle_language: HWND,
     toggle_display: HWND,
     folder_chip: HWND,
@@ -2279,6 +2296,8 @@ struct App {
     picker_at: Option<(i32, i32, i32, i32, i32)>,
     /// How many lines the composer last had: the card grows with them.
     composer_lines: i32,
+    /// Prompts sent in this session, cycled with Up/Down in the composer.
+    prompt_history: PromptHistory,
     provider_up: HWND,
     provider_down: HWND,
     /// What a dialog stands on: over the whole of the window, with a picture of the app under it, darkened. The dialog's controls are its children, so
@@ -2540,10 +2559,17 @@ struct App {
     diff_rows: Vec<diffview::Row>,
     diff_starts: Vec<usize>,
     diff_scroll: i32,
+    diff_wheel_rest: i32,
     diff_across: i32,
     /// Rows chosen, first and last as they were pointed at.
     diff_chosen: Option<(usize, usize)>,
     diff_thumb_grab: Option<i32>,
+    /// Clickable "Revert hunk" pill rects in `diff_view` coordinates, populated on each `paint_diff`.
+    diff_revert_hits: std::cell::RefCell<Vec<(RECT, usize)>>,
+    /// Whether the currently displayed `/diff` file is inside the workspace and eligible for hunk revert.
+    diff_can_revert: bool,
+    /// Pending in-place edit & resend target waiting on `Command::ListTurns` -> `Event::Turns`.
+    pending_edit_resend: Option<EditResendTarget>,
     /// What stands in place of rows.
     diff_words: String,
     diff_file: Option<usize>,
@@ -2572,6 +2598,8 @@ struct App {
     /// Whether the model reads pictures: a switch in a dialog, a choice on the first screens.
     vision_chip: HWND,
     vision_delete: HWND,
+    about_report: HWND,
+    vision_switching: bool,
     vision_offer_button: HWND,
     /// For a model not yet there: whether to fetch its vision file with it.
     vision_wanted: bool,
@@ -2709,6 +2737,8 @@ struct App {
     thinking_revealed_at: std::time::Instant,
     /// The reply's keys, hidden as they come in pieces: what is shown of it (the reply itself is kept as it was written).
     stream_mask: crate::mask::StreamMask,
+    /// Streaming secret mask for reasoning/thinking text shown on screen.
+    reasoning_mask: crate::mask::StreamMask,
     /// When text last went in from it.
     revealed_at: std::time::Instant,
     /// `reveal` is going in now, at the end of a transcript whose paragraphs before it stay as they are.
@@ -3839,9 +3869,9 @@ impl App {
     }
 
     /// A table's cell is square, and RichEdit has no other: what is left of the page goes over the corners of each card in
-    /// view. Where a card is comes from its pixels, as the control alone knows its row's edges. They are looked for once, as this runs for
-    /// every paint and a pixel read from a window costs a tenth of a millisecond or more; a card seen whole keeps its shape from then on, and its
-    /// corners are only drawn where this paint, whose area is `dirty`, can have drawn over them: when the view scrolls they move with the rest.
+    /// view. Where a card is comes from its pixels, as the control alone knows its row's edges. Pixels are read in at most one
+    /// DIB capture per paint (`ViewPixels::of`), and corners are composited with cached premultiplied `GdiAlphaBlend` stamps
+    /// (4 blits per card instead of hundreds of `GetPixel`/`SetPixelV` calls).
     unsafe fn round_user_cards(&mut self, given: HDC, dirty: RECT) {
         if self.user_cards.is_empty() || self.panel != Panel::Chat {
             return;
@@ -3862,15 +3892,18 @@ impl App {
             let mut point = POINT { x: 0, y: 0 };
             SendMessageW(edit, EM_POSFROMCHAR_RICH, std::ptr::addr_of_mut!(point) as WPARAM, user_card.start as LPARAM);
             if point.y < client.bottom {
+                let px = view.get_or_insert_with(|| ViewPixels::of(device, client));
                 // A card that has grown since its shape was taken (the rows of a command's output keep coming) has the card's colour at its old foot and under it: the corners drawn at that foot
                 // are in the card now, and are filled with it; and the card is looked for again, as it is now.
                 if let Some(shape) = user_card.shape {
                     let card = shape.at(point);
                     let x = card.left + radius;
+                    let foot_here = px.at(x, card.bottom);
+                    let foot_below = px.at(x, card.bottom + 1);
                     if test_log_on() {
-                        test_log(&format!("card kept {},{},{},{} foot pixels {:06x} {:06x}", card.left, card.top, card.right, card.bottom, GetPixel(device, x, card.bottom), GetPixel(device, x, card.bottom + 1)));
+                        test_log(&format!("card kept {},{},{},{} foot pixels {:06x} {:06x}", card.left, card.top, card.right, card.bottom, foot_here, foot_below));
                     }
-                    if !test_stale_shapes() && card.bottom >= client.top && card.bottom + 1 < client.bottom && card_has_grown(GetPixel(device, x, card.bottom), GetPixel(device, x, card.bottom + 1), back) {
+                    if !test_stale_shapes() && card.bottom >= client.top && card.bottom + 1 < client.bottom && card_has_grown(foot_here, foot_below, back) {
                         let brush = CreateSolidBrush(back);
                         for area in foot_corners(&card, radius) {
                             FillRect(device, &area, brush);
@@ -3878,6 +3911,7 @@ impl App {
                         DeleteObject(brush);
                         user_card.shape = None;
                         user_card.looked_at = None;
+                        view = None;
                     }
                 }
                 let found = match user_card.shape {
@@ -3887,23 +3921,24 @@ impl App {
                         card.bottom_open = !overlaps(&RECT { left: card.left, top: card.bottom + 1 - radius, right: card.right + 1, bottom: card.bottom + 1 }, &dirty);
                         // (selected, it is not the colour of a card, and is left square as it was)
                         let middle = (card.top.max(client.top) + card.bottom.min(client.bottom - 1)) / 2;
-                        let in_view = !(card.top_open && card.bottom_open) && card.bottom >= client.top && GetPixel(device, point.x - 2, middle) == back;
+                        let px = view.get_or_insert_with(|| ViewPixels::of(device, client));
+                        let in_view = !(card.top_open && card.bottom_open) && card.bottom >= client.top && px.at(point.x - 2, middle) == back;
                         in_view.then_some((card, shape.page))
                     }
                     // (one pixel says when it is above the view, which is where it mostly is by now)
-                    None if GetPixel(device, point.x - 2, point.y.max(client.top + fade)) != back => None,
+                    None if view.get_or_insert_with(|| ViewPixels::of(device, client)).at(point.x - 2, point.y.max(client.top + fade)) != back => None,
                     None if user_card.looked_at.is_some_and(|at| at.elapsed().as_millis() < 250) => None,
                     None => {
                         user_card.looked_at = Some(std::time::Instant::now());
-                        let view = view.get_or_insert_with(|| ViewPixels::of(device, client));
-                        find_card(client, point, fade, radius, scale(self.dpi, 3), |x, y| view.at(x, y) == back).map(|mut card| {
-                            let page = view.at(card.left - 1, card.top + radius);
+                        let px = view.get_or_insert_with(|| ViewPixels::of(device, client));
+                        find_card(client, point, fade, radius, scale(self.dpi, 3), |x, y| px.at(x, y) == back).map(|mut card| {
+                            let page = px.at(card.left - 1, card.top + radius);
                             // With the view at the top of the text, the top of the view is the top of a card that reaches it.
                             card.top_open = card.top_open && scrolled.y > 0;
                             // (what goes on below where the card was found to end, or above where it begins, in a colour that is not the page's, is the card in the fade at an edge of the view: it is
                             // not rounded there, as its end is not in sight)
-                            card.bottom_open |= card.bottom + 1 < client.bottom && view.at(card.left + radius, card.bottom + 1) != page;
-                            card.top_open |= card.top > client.top && view.at(card.left + radius, card.top - 1) != page;
+                            card.bottom_open |= card.bottom + 1 < client.bottom && px.at(card.left + radius, card.bottom + 1) != page;
+                            card.top_open |= card.top > client.top && px.at(card.left + radius, card.top - 1) != page;
                             if test_log_on() {
                                 test_log(&format!("card found {},{},{},{} top_open={} bottom_open={}", card.left, card.top, card.right, card.bottom, card.top_open, card.bottom_open));
                             }
@@ -3915,22 +3950,7 @@ impl App {
                     }
                 };
                 if let Some((card, page)) = found {
-                    for j in 0..radius {
-                        for i in 0..radius {
-                            let cover = corner_cover(radius, i, j);
-                            if cover < 1.0 {
-                                let color = mix(page, back, cover);
-                                if !card.top_open {
-                                    SetPixelV(device, card.left + i, card.top + j, color);
-                                    SetPixelV(device, card.right - i, card.top + j, color);
-                                }
-                                if !card.bottom_open {
-                                    SetPixelV(device, card.left + i, card.bottom - j, color);
-                                    SetPixelV(device, card.right - i, card.bottom - j, color);
-                                }
-                            }
-                        }
-                    }
+                    paint_rounded_card_corners(device, &card, radius, page);
                 }
             }
             // Those above this one have scrolled out of view.
@@ -4783,6 +4803,10 @@ impl App {
     /// The answer has been said: what is still held back goes out, and it can be copied. Ends also with a call beginning to be written, whose row comes under it.
     unsafe fn end_of_answer(&mut self) {
         self.thinking.clear();
+        let held_thinking = self.reasoning_mask.finish();
+        if self.settings.show_thinking && !held_thinking.is_empty() {
+            self.thinking_reveal.push_str(&held_thinking);
+        }
         // (a word held back, in case it was a key, goes out with the rest)
         let held = self.stream_mask.finish();
         self.reveal.push_str(&held);
@@ -6097,6 +6121,7 @@ impl App {
 
     /// Words for a control when the pointer rests on it.
     unsafe fn tip(&self, window: HWND, words: &str) {
+        crate::paint::set_button_tip(window, words);
         let text = wide(words);
         let mut tool: TTTOOLINFOW = std::mem::zeroed();
         tool.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
@@ -6201,10 +6226,7 @@ impl App {
         }
         let (pictures, others): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|path| attach::is_image(path));
         if !others.is_empty() {
-            let named: Vec<String> = others.iter().map(|path| match path.strip_prefix(&self.workspace) {
-                Ok(inside) => format!("@{} ", inside.display()),
-                Err(_) => format!("{} ", path.display()),
-            }).collect();
+            let named: Vec<String> = others.iter().map(|path| format_dropped_path(path, &self.workspace)).collect();
             SendMessageW(self.composer, EM_SETSEL, usize::MAX, -1);
             let text = wide(&named.concat());
             SendMessageW(self.composer, EM_REPLACESEL, 1, text.as_ptr() as LPARAM);
@@ -6341,6 +6363,40 @@ impl App {
     }
 
     /// The command (or what is to be written) on the card, in a monospace face with a Japanese one for what is Japanese in it, and room between its lines.
+    /// Shows a colored, background-tinted diff inside the approval card's RichEdit (`self.note`).
+    unsafe fn show_command_diff(&self, lines: &[(diffview::RowKind, String)]) {
+        set_text(self.note, "");
+        let base = char_format(theme::text(), 0, "Consolas", ds::points::CODE, None);
+        SendMessageW(self.note, EM_SETCHARFORMAT, SCF_ALL as WPARAM, std::ptr::addr_of!(base) as LPARAM);
+        associate_japanese(self.note, ds::points::CODE);
+        let append_line = |text: &str, color: u32, effects: u32, back: Option<u32>| {
+            let end = SendMessageW(self.note, EM_GETTEXTLENGTHEX, std::ptr::addr_of!(TEXT_LENGTH_CHARS) as WPARAM, 0);
+            SendMessageW(self.note, EM_SETSEL, end as WPARAM, end as LPARAM);
+            let format = char_format(color, effects, "Consolas", ds::points::CODE, back);
+            SendMessageW(self.note, EM_SETCHARFORMAT, SCF_SELECTION as WPARAM, std::ptr::addr_of!(format) as LPARAM);
+            let units = wide(text);
+            SendMessageW(self.note, EM_REPLACESEL, 0, units.as_ptr() as LPARAM);
+        };
+        let last = lines.len().saturating_sub(1);
+        for (idx, (kind, line)) in lines.iter().enumerate() {
+            let visible = markdown::show_hidden(line);
+            let suffix = if idx < last { "\r\n" } else { "" };
+            match kind {
+                RowKind::Hunk => append_line(&format!("{visible}{suffix}"), theme::accent_hover(), CFE_BOLD, None),
+                RowKind::Removed => append_line(&format!("- {visible}{suffix}"), theme::bad(), 0, Some(theme::removed_back())),
+                RowKind::Added => append_line(&format!("+ {visible}{suffix}"), theme::good(), 0, Some(theme::added_back())),
+                RowKind::Same => append_line(&format!("  {visible}{suffix}"), theme::text(), 0, None),
+                RowKind::Note => append_line(&format!("{visible}{suffix}"), theme::muted(), 0, None),
+            }
+        }
+        let mut paragraph = para_format(ds::points::CODE, 0, 0, 0);
+        paragraph.line_spacing = command_line_twips();
+        SendMessageW(self.note, EM_SETSEL, 0, -1);
+        SendMessageW(self.note, EM_SETPARAFORMAT, 0, std::ptr::addr_of!(paragraph) as LPARAM);
+        SendMessageW(self.note, EM_SETSEL, 0, 0);
+    }
+
+    /// Shows `text` as a command or code in the approval card's RichEdit (`self.note`).
     unsafe fn show_command(&self, text: &str) {
         set_text(self.note, "");
         let format = char_format(theme::text(), 0, "Consolas", ds::points::CODE, None);
@@ -6470,6 +6526,8 @@ impl App {
         match name {
             "help" => self.set_panel(Panel::Help),
             "report" => self.write_report(),
+            "export" => self.export_conversation(argument.trim()),
+            "lock" => self.lock_conversations(false),
             "about" => self.set_panel(Panel::About),
             "status" => {
                 let straydog = engine::find(&self.settings);
@@ -6553,10 +6611,12 @@ impl App {
                 None => self.say(t("This session has no messages yet.")),
             },
             "compact" => self.on_menu(M_COMPACT),
+            "edit" => self.request_edit_resend(None, String::new(), false),
             "rewind" => {
                 if self.running {
                     self.say(t("Stop the work first."));
                 } else {
+                    self.pending_edit_resend = None;
                     let _ = self.agent.commands.send(Command::ListTurns);
                 }
             }
@@ -6574,8 +6634,11 @@ impl App {
             "copy" => {
                 if self.last_answer.is_empty() {
                     self.say(t("There is no answer to copy yet."));
-                } else if self.copy_to_clipboard(&self.last_answer.clone()) {
-                    self.say(t("Copied the last answer."));
+                } else {
+                    let answer = self.last_answer.clone();
+                    if self.copy_to_clipboard(&answer) {
+                        self.say(t("Copied the last answer."));
+                    }
                 }
             }
             "diff" => {
@@ -7405,6 +7468,7 @@ impl App {
         show(self.speed_chip, self.panel == Panel::Models && !refused);
         show(self.vision_chip, self.panel == Panel::Models && !refused && self.vision_row().is_some());
         show(self.vision_delete, false);
+        show(self.about_report, false);
         show(self.licence_link, self.panel == Panel::Models && !refused && !get_text(self.licence_link).is_empty());
         show(self.toggle_display, matches!(self.panel, Panel::Setup | Panel::Welcome));
         let field_count: usize = match self.panel {
@@ -7629,6 +7693,7 @@ impl App {
         all.extend(self.skill_toggles.iter().copied());
         all.extend(self.memory_remove.iter().copied());
         all.push(self.vision_delete);
+        all.push(self.about_report);
         all.extend(self.read_folder_remove.iter().copied());
         all.extend([self.read_folder_add, self.read_folder_stop]);
         all.extend([self.toggle_thinking, self.toggle_safe, self.toggle_web, self.toggle_code_mode, self.toggle_compact, self.toggle_updates, self.toggle_straydog_updates, self.toggle_remember, self.toggle_keep, self.toggle_language, self.mode_select, self.key_replace, self.key_remove, self.advanced_button, self.variable_toggle, self.mcp_import, self.setup_again, self.remove_all]);
@@ -8408,6 +8473,7 @@ impl App {
                 let tall = text_height(self.fonts.small, what_it_does, form.width);
                 form.shapes.push(Shape::Text { area: rect(0, form.y, form.width, tall + s(ds::space::HAIR)), text: what_it_does.to_string(), font: FontKind::Small, color: theme::muted(), flags: DT_CENTER | DT_WORDBREAK });
                 form.y += tall + s(ds::space::HAIR) + s(ds::space::S);
+                form.link_centered(self.about_report);
                 form.link_centered(self.buttons[0]);
                 if !log.is_empty() {
                     let tall = text_height(self.fonts.small, &log, form.width);
@@ -9565,7 +9631,7 @@ impl App {
                 right -= size + s(ds::space::S);
             }
             if wide >= s(250) {
-                let words = format!("{}K / {}K", self.used / 1000, self.window_tokens / 1000);
+                let words = format!("{} / {}", short_tokens(self.used), short_tokens(self.window_tokens));
                 let across = text_width(self.fonts.small, &words);
                 draw_text(device, &words, RECT { left: right - across, right, ..area }, self.fonts.small, color, DT_RIGHT | ONE_LINE);
                 right -= across + s(ds::space::M);
@@ -9812,6 +9878,7 @@ impl App {
             Panel::About => {
                 self.panel_title = t("About").into();
                 self.read_engine_version();
+                set_text(self.about_report, t("Write a problem report"));
                 set_text(self.buttons[0], t("Licenses"));
                 self.set_button_kinds(&[ButtonKind::Link, ButtonKind::Secondary, ButtonKind::Link, ButtonKind::Link]);
                 self.update_toggles();
@@ -10278,6 +10345,7 @@ impl App {
         self.diff_starts = diffview::change_starts(&self.diff_rows);
         self.diff_words = if self.diff_rows.is_empty() { t("No changes.").to_string() } else { String::new() };
         self.diff_file = Some(at);
+        self.diff_can_revert = diff_path_in_workspace(&self.workspace, &change.path).is_some();
         self.diff_scroll = 0;
         self.diff_across = 0;
         self.diff_chosen = None;
@@ -10389,9 +10457,15 @@ impl App {
         InvalidateRect(self.diff_view, std::ptr::null(), 0);
     }
 
-    /// Up and down, or with Shift across what is too long for the window.
+    /// Up and down, or with Shift across what is too long for the window (accumulates precision touchpad deltas).
     unsafe fn diff_wheel(&mut self, wparam: WPARAM) {
-        let notches = i32::from(((wparam >> 16) & 0xFFFF) as u16 as i16) / 120;
+        let delta = i32::from(((wparam >> 16) & 0xFFFF) as u16 as i16);
+        let total = self.diff_wheel_rest + delta;
+        let notches = total / 120;
+        self.diff_wheel_rest = total % 120;
+        if notches == 0 {
+            return;
+        }
         if wparam & 0x0004 != 0 { // MK_SHIFT in the wheel message
             self.diff_sideways(-notches);
         } else {
@@ -10480,6 +10554,7 @@ impl App {
     /// The window of the Changes page: only the rows in view are drawn, as long as a file may be.
     unsafe fn paint_diff(&self, device: HDC, client: RECT) {
         use crate::highlight::Kind;
+        self.diff_revert_hits.borrow_mut().clear();
         let dpi = self.dpi;
         let s = |value: i32| scale(dpi, value);
         let brush = CreateSolidBrush(theme::background());
@@ -10515,6 +10590,14 @@ impl App {
             Kind::Comment => theme::muted(),
             Kind::Number => theme::warn(),
         };
+        // Determine whether hunk 0 starts without a RowKind::Hunk header (when changes begin at line 1).
+        let top_hunk_row = (!self.diff_rows.iter().any(|r| r.kind == RowKind::Hunk && r.hunk == Some(0)))
+            .then(|| self.diff_rows.iter().position(|r| r.hunk == Some(0) && matches!(r.kind, RowKind::Added | RowKind::Removed)))
+            .flatten();
+        let can_revert_hunk = !self.running && self.turn_view.is_none() && self.diff_file.is_some() && self.diff_can_revert;
+        let revert_label = t("Revert hunk");
+        let pill_w = (text_width(self.fonts.small, revert_label) + 2 * pad).min((width - text_x).max(0));
+        let pill_h = (row - s(4)).max(s(14));
         SetBkMode(device, TRANSPARENT as _);
         for (at, line) in self.diff_rows.iter().enumerate().skip(first) {
             if y >= client.bottom {
@@ -10532,10 +10615,15 @@ impl App {
                 FillRect(device, &band, brush);
                 DeleteObject(brush);
             }
+            let show_revert_pill = can_revert_hunk
+                && pill_w > 0
+                && line.hunk.is_some()
+                && (line.kind == RowKind::Hunk || top_hunk_row == Some(at));
+            let line_right = if show_revert_pill { (width - pill_w - pad).max(text_x) } else { width };
             match line.kind {
                 RowKind::Hunk => {
                     // Where lines were passed over: a thin rule, with what the diff says of where it is now.
-                    let rule = rect(0, y + row / 2, width, 1);
+                    let rule = rect(0, y + row / 2, line_right, 1);
                     let brush = CreateSolidBrush(theme::line());
                     FillRect(device, &rule, brush);
                     DeleteObject(brush);
@@ -10543,11 +10631,11 @@ impl App {
                     if !words.is_empty() {
                         // (as wide as `draw_text` draws it)
                         let across = text_width(self.fonts.code, &words);
-                        let place = rect(text_x - pad, y, (across + 2 * pad).min(width - text_x), row);
+                        let place = rect(text_x - pad, y, (across + 2 * pad).min((line_right - text_x).max(0)), row);
                         let brush = CreateSolidBrush(theme::background());
                         FillRect(device, &place, brush);
                         DeleteObject(brush);
-                        draw_text(device, &words, RECT { left: text_x, right: width, top: y, bottom: y + row }, self.fonts.code, theme::muted(), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                        draw_text(device, &words, RECT { left: text_x, right: line_right, top: y, bottom: y + row }, self.fonts.code, theme::muted(), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
                     }
                 }
                 RowKind::Note => draw_text(device, &line.text(), RECT { left: text_x, right: width, top: y, bottom: y + row }, self.fonts.code, theme::muted(), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS),
@@ -10564,15 +10652,15 @@ impl App {
                     };
                     draw_text(device, mark, RECT { left: mark_x, right: text_x, top: y, bottom: y + row }, self.fonts.code, mark_color, DT_SINGLELINE | DT_VCENTER);
                     // The line as one layout, from where it is moved sideways to; what is pushed aside stays behind the numbers.
-                    let words = RECT { left: text_x, right: width, top: y, bottom: y + row };
+                    let words = RECT { left: text_x, right: line_right, top: y, bottom: y + row };
                     let coloured: Vec<(&str, u32)> = line.runs.iter().map(|(text, kind)| (text.as_str(), colour(*kind))).collect();
                     if !crate::render::runs(device, words, self.diff_across, &coloured, self.fonts.code) {
                         // (with GDI, run by run, each as wide as GDI draws it: a run of Japanese in the face that has it)
-                        let clip = CreateRectRgn(text_x, y.max(0), width, (y + row).min(client.bottom));
+                        let clip = CreateRectRgn(text_x, y.max(0), line_right, (y + row).min(client.bottom));
                         SelectClipRgn(device, clip);
                         let mut x = text_x - self.diff_across;
                         for (text, kind) in &line.runs {
-                            if x > width {
+                            if x > line_right {
                                 break;
                             }
                             let across = width_on(device, self.fonts.code, text);
@@ -10584,6 +10672,14 @@ impl App {
                         SelectClipRgn(device, std::ptr::null_mut());
                         DeleteObject(clip);
                     }
+                }
+            }
+            if show_revert_pill {
+                if let Some(hunk_idx) = line.hunk {
+                    let pill = rect(width - pill_w - pad / 2, y + (row - pill_h) / 2, pill_w, pill_h);
+                    rounded(device, pill, s(ds::radius::SMALL), Some(theme::surface()), Some(theme::line()));
+                    draw_text(device, revert_label, pill, self.fonts.small, theme::soft(), DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                    self.diff_revert_hits.borrow_mut().push((pill, hunk_idx));
                 }
             }
             y += row;
@@ -10666,7 +10762,7 @@ impl App {
             self.vram_steps = next.clamp(0, self.vram_max_steps);
         } else {
             self.context_follows_model = false;
-            self.context_steps = next.clamp(1, self.context_max_steps);
+            self.context_steps = next.clamp(0, self.context_max_steps);
         }
         InvalidateRect(window, std::ptr::null(), 0);
     }
@@ -10991,6 +11087,108 @@ impl App {
         }
     }
 
+    /// Reverts a single unified-diff hunk on the currently shown workspace file in `Panel::Diff`.
+    unsafe fn revert_diff_hunk(&mut self, hunk_index: usize) {
+        if self.running {
+            self.say(t("Stop the work first."));
+            return;
+        }
+        if self.turn_view.is_some() {
+            return;
+        }
+        let Some(change) = self.diff_file.and_then(|at| self.changes.get(at)).cloned() else { return };
+        let Some(target_canon) = diff_path_in_workspace(&self.workspace, &change.path) else {
+            return;
+        };
+        let content = match std::fs::read_to_string(&target_canon) {
+            Ok(text) => text,
+            Err(error) => {
+                self.say(&tf("Could not revert this change: {0}", &[&error]));
+                return;
+            }
+        };
+        match diffview::revert_hunk(&content, &change.diff, hunk_index) {
+            Ok(reverted) => {
+                if let Err(error) = std::fs::write(&target_canon, reverted.as_bytes()) {
+                    self.say(&tf("Could not revert this change: {0}", &[&error]));
+                    return;
+                }
+                self.change_wanted = self.diff_file;
+                self.refresh_changes();
+            }
+            Err(error) => {
+                self.say(&tf("Could not revert this change: {0}", &[&error]));
+            }
+        }
+    }
+
+    /// Right-click context menu on `diff_view`: Copy selection/file and, when over a hunk, revert that hunk.
+    unsafe fn diff_context_menu(&mut self, lparam: LPARAM, row_at_click: usize) {
+        let menu = CreatePopupMenu();
+        let copy = wide(t("Copy"));
+        AppendMenuW(menu, MF_STRING, M_DIFF_COPY, copy.as_ptr());
+        let hunk = if self.trajectory.is_none() && self.turn_view.is_none() && !self.running && self.diff_can_revert {
+            self.diff_rows.get(row_at_click).and_then(|r| r.hunk)
+        } else {
+            None
+        };
+        if hunk.is_some() {
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            let revert = wide(t("Revert this hunk"));
+            AppendMenuW(menu, MF_STRING, M_DIFF_REVERT_HUNK, revert.as_ptr());
+        }
+        let mut at = POINT { x: (lparam & 0xFFFF) as i16 as i32, y: ((lparam >> 16) & 0xFFFF) as i16 as i32 };
+        ClientToScreen(self.diff_view, &mut at);
+        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, 0, self.window, std::ptr::null());
+        DestroyMenu(menu);
+        match chosen as usize {
+            M_DIFF_COPY => self.copy_from_diff(),
+            M_DIFF_REVERT_HUNK => {
+                if let Some(hunk_idx) = hunk {
+                    self.revert_diff_hunk(hunk_idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Requests an in-place edit & resend of a sent user message via `Command::ListTurns` -> `Command::Rewind`.
+    unsafe fn request_edit_resend(&mut self, person_card_index: Option<usize>, snippet: String, restore_files: bool) {
+        if self.running {
+            self.say(t("Stop the work first."));
+            return;
+        }
+        self.pending_edit_resend = Some(EditResendTarget { person_card_index, snippet, restore_files });
+        let _ = self.agent.commands.send(Command::ListTurns);
+    }
+
+    /// Identifies which sent user message card (`CardKind::Person` 0-based index and snippet) lies under `(x, y)` in `self.transcript`.
+    unsafe fn person_card_at_point(&self, x: i32, y: i32) -> Option<(usize, String)> {
+        let person_cards: Vec<&UserCard> = self.user_cards.iter().filter(|c| c.kind == CardKind::Person).collect();
+        if person_cards.is_empty() {
+            return None;
+        }
+        let pt = POINT { x, y };
+        const EM_CHARFROMPOS: u32 = 0x00D7;
+        let char_at = SendMessageW(self.transcript, EM_CHARFROMPOS, 0, std::ptr::addr_of!(pt) as LPARAM) as i32;
+        for (idx, card) in person_cards.iter().enumerate() {
+            let mut origin = POINT { x: 0, y: 0 };
+            SendMessageW(self.transcript, EM_POSFROMCHAR_RICH, std::ptr::addr_of_mut!(origin) as WPARAM, card.start as LPARAM);
+            let hit = if let Some(shape) = card.shape {
+                let area = shape.at(origin);
+                x >= area.left && x <= area.right && y >= area.top && y <= area.bottom
+            } else {
+                let next_start = person_cards.get(idx + 1).map_or(i32::MAX, |next| next.start);
+                char_at >= card.start && char_at < next_start && y >= origin.y - scale(self.dpi, 12)
+            };
+            if hit {
+                let snippet = self.rail_turns.get(idx).map(|m| m.prompt.clone()).unwrap_or_default();
+                return Some((idx, snippet));
+            }
+        }
+        None
+    }
+
     /// Cut, copy and paste on the right button: RichEdit has no menu of its own. `lparam`: where, in the control.
     unsafe fn edit_menu(&mut self, edit: HWND, lparam: LPARAM, can_change: bool) {
         let mut range = CharRange { first: 0, last: 0 };
@@ -10998,6 +11196,19 @@ impl App {
         let selected = range.first != range.last;
         let menu = CreatePopupMenu();
         let grayed = |on: bool| MF_STRING | if on { 0 } else { MF_GRAYED };
+        let (x, y) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
+        let person_hit = if edit == self.transcript && !self.running {
+            self.person_card_at_point(x, y)
+        } else {
+            None
+        };
+        if person_hit.is_some() {
+            let resend = wide(t("Edit and resend"));
+            let resend_files = wide(t("Edit and resend (restore files)"));
+            AppendMenuW(menu, MF_STRING, M_EDIT_RESEND, resend.as_ptr());
+            AppendMenuW(menu, MF_STRING, M_EDIT_RESEND_FILES, resend_files.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        }
         let (cut, copy, paste, all) = (wide(t("Cut")), wide(t("Copy")), wide(t("Paste")), wide(t("Select all")));
         if can_change {
             AppendMenuW(menu, grayed(selected), M_EDIT_CUT, cut.as_ptr());
@@ -11009,11 +11220,21 @@ impl App {
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, M_EDIT_ALL, all.as_ptr());
-        let mut at = POINT { x: (lparam & 0xFFFF) as i16 as i32, y: ((lparam >> 16) & 0xFFFF) as i16 as i32 };
+        let mut at = POINT { x, y };
         ClientToScreen(edit, &mut at);
         let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, 0, self.window, std::ptr::null());
         DestroyMenu(menu);
         match chosen as usize {
+            M_EDIT_RESEND => {
+                if let Some((idx, snippet)) = person_hit {
+                    self.request_edit_resend(Some(idx), snippet, false);
+                }
+            }
+            M_EDIT_RESEND_FILES => {
+                if let Some((idx, snippet)) = person_hit {
+                    self.request_edit_resend(Some(idx), snippet, true);
+                }
+            }
             M_EDIT_CUT => {
                 SendMessageW(edit, WM_CUT, 0, 0);
             }
@@ -11695,11 +11916,13 @@ impl App {
         }
         // (the switch turned off stops the app's look; the person's has a stop of its own, which nothing but the app's end sets)
         let cancel = if asked { Arc::new(AtomicBool::new(false)) } else { self.engine_update_cancel.clone() };
+        // Evaluate metered connection on this COM-initialized UI thread before spawning the worker.
+        let metered = !asked && crate::machine::connection_is_metered();
         let (poster, settings, data, inflight) = (self.poster.clone(), self.settings.clone(), self.folder.clone(), self.engine_update_inflight.clone());
         std::thread::spawn(move || {
             let progress = poster.clone();
             let mut said = None;
-            let look = engine_updates::look_and_stage(&settings, &data, &cancel, asked, &mut |version, done, total| {
+            let look = engine_updates::look_and_stage_with_metered(&settings, &data, &cancel, asked, metered, &mut |version, done, total| {
                 // (a note for each percent: the bytes come in pieces of a few kilobytes)
                 let percent = done * 100 / total.max(1);
                 if said != Some(percent) {
@@ -11778,6 +12001,90 @@ impl App {
             let made = std::fs::metadata(&straydog).and_then(|file| file.modified()).ok().and_then(|made| made.duration_since(std::time::UNIX_EPOCH).ok()).map(|since| since.as_secs());
             poster.send(Note::EngineVersion(engine::version(&straydog), made));
         });
+    }
+
+    /// Exports the current conversation to a Markdown (default) or JSON file with API keys masked.
+    unsafe fn export_conversation(&mut self, format_arg: &str) {
+        let Some(path) = self.current_session.clone() else {
+            self.say(t("There is no saved conversation to export yet."));
+            return;
+        };
+        let opened = match session::Session::open_checked(&path) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.say(&error);
+                return;
+            }
+        };
+        let as_json = format_arg.eq_ignore_ascii_case("json");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let ext = if as_json { "json" } else { "md" };
+        let dest = self.folder.join(format!("export-{stamp}.{ext}"));
+        let content = if as_json {
+            let items: Vec<serde_json::Value> = opened.messages.iter().filter(|m| m.role != "system").map(|m| {
+                serde_json::json!({
+                    "role": m.role,
+                    "content": m.content.as_deref().map(|s| crate::mask::hide_keys(s).into_owned()),
+                })
+            }).collect();
+            serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
+        } else {
+            let mut md = format!("# Conversation Export ({stamp})\n\n");
+            for msg in &opened.messages {
+                if msg.role == "system" {
+                    continue;
+                }
+                let heading = match msg.role.as_str() {
+                    "user" => "## User",
+                    "assistant" => "## Assistant",
+                    "tool" => "## Tool",
+                    other => other,
+                };
+                if let Some(text) = msg.content.as_deref().filter(|t| !t.trim().is_empty()) {
+                    md.push_str(heading);
+                    md.push_str("\n\n");
+                    md.push_str(&crate::mask::hide_keys(text));
+                    md.push_str("\n\n");
+                }
+            }
+            md
+        };
+        match std::fs::write(&dest, content) {
+            Ok(()) => self.say(&tf("Conversation exported to {0}.", &[&dest.display()])),
+            Err(error) => self.say(&format!("{}: {error}", dest.display())),
+        }
+    }
+
+    /// Locks encrypted conversations in memory, forgetting the cached DEK and hiding visible transcript content.
+    unsafe fn lock_conversations(&mut self, automatic: bool) {
+        if self.crypt.keystore.is_none() {
+            if !automatic {
+                self.say(t("Conversations are not encrypted."));
+            }
+            return;
+        }
+        if self.running {
+            if !automatic {
+                self.say(t("Wait until the current turn finishes before locking."));
+            }
+            return;
+        }
+        if let Some(cipher) = self.crypt.cipher.take() {
+            conversation_key::forget(cipher.fingerprint());
+            drop(cipher);
+        }
+        self.policy.set_locked();
+        if let Some(current) = self.current_session.take() {
+            self.crypt.resume = Some(current);
+        }
+        self.shown.clear();
+        self.last_answer.clear();
+        set_text(self.transcript, "");
+        self.all_sessions.clear();
+        self.fill_side();
+        self.set_panel(Panel::Unlock);
     }
 
     unsafe fn write_report(&mut self) {
@@ -11985,11 +12292,16 @@ impl App {
 
     /// The engine lets go of the file, it is moved, and the engine starts again if it is the one in use.
     unsafe fn vision_switch(&mut self, on: bool) {
+        if self.vision_switching {
+            return;
+        }
         if self.engine_is_busy() {
             let words = t("That can be done once the work under way has ended.");
             if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
             return;
         }
+        self.vision_switching = true;
+        self.connected = false;
         self.engine = None;
         let (poster, config) = (self.poster.clone(), engine::config_path(&self.folder));
         std::thread::spawn(move || {
@@ -12084,9 +12396,25 @@ impl App {
 
     /// The choices the row offers, left to right: none and MTP's always, and DFlash2 where this Straydog fetches it for the model, or where the settings name it already.
     fn drafter_choices(&self) -> Vec<HWND> {
+        // (a model with DSpark beside its bundle has no MTP drafter to offer: none, or DSpark)
+        if self.dspark_row() {
+            return vec![self.drafter_segments[0], self.drafter_segments[2]];
+        }
         let dflash2 = Some(drafter::DrafterKind::Dflash2);
         let offered = self.drafter_entry().and_then(CatalogEntry::drafter) == dflash2 || self.drafter_selected() == dflash2;
         self.drafter_segments[..if offered { 3 } else { 2 }].to_vec()
+    }
+
+    /// Whether this PC's own engine, running the model set up, said it left its DSpark drafter out (`ServerInfo::dspark_placed`).
+    fn dspark_left_out(&self) -> bool {
+        let embedded = self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded);
+        embedded && self.drafter_for_installed().is_some() && self.server_info.as_ref().and_then(|info| info.dspark_placed) == Some(false)
+    }
+
+    /// Whether the row is about a model whose drafter is DSpark (DeepSeek-V4.1's, Inkling-2-Mini's): as the list says it, or the settings.
+    fn dspark_row(&self) -> bool {
+        let dspark = Some(drafter::DrafterKind::Dspark);
+        self.drafter_entry().and_then(CatalogEntry::drafter) == dspark || self.drafter_selected() == dspark
     }
 
     /// The drafter the row stands at: the one being fetched for the model set up, the one its settings name, or for a model to come the one chosen.
@@ -12112,13 +12440,23 @@ impl App {
             Some(drafter::DrafterKind::Dflash2) => tf("Faster-writing data ({0})", &[&engine::gb_file(self.dflash2_bytes())]),
             Some(drafter::DrafterKind::Mtp) if self.drafter_entry().is_some_and(|entry| entry.mtp_in_model) => t("Faster-writing data (built in)").to_string(),
             Some(drafter::DrafterKind::Mtp) => t("Faster-writing data (5 GB)").to_string(),
+            // (the engine that runs it said it left DSpark out, as a partly resident Inkling-2-Mini does: chosen, it is not drafting)
+            Some(drafter::DrafterKind::Dspark) if self.dspark_left_out() => match self.drafter_entry().and_then(|entry| entry.dspark_bytes) {
+                Some(bytes) => tf("Faster-writing data ({0}, not used on this PC)", &[&engine::gb_file(bytes)]),
+                None => t("Faster-writing data (not used on this PC)").to_string(),
+            },
+            Some(drafter::DrafterKind::Dspark) => match self.drafter_entry().and_then(|entry| entry.dspark_bytes) {
+                Some(bytes) => tf("Faster-writing data ({0})", &[&engine::gb_file(bytes)]),
+                None => t("Faster-writing data").to_string(),
+            },
             None => t("Faster-writing data").to_string(),
         }
     }
 
     unsafe fn update_drafter_segments(&self) {
         let chosen = drafter::Pick::of(self.drafter_selected());
-        for ((segment, pick), words) in self.drafter_segments.iter().zip(drafter::Pick::ALL).zip([t("None"), "MTP", t("DFlash2 (recommended)")]) {
+        let recommended = if self.dspark_row() { t("DSpark (recommended)") } else { t("DFlash2 (recommended)") };
+        for ((segment, pick), words) in self.drafter_segments.iter().zip(drafter::Pick::ALL).zip([t("None"), "MTP", recommended]) {
             set_text(*segment, words);
             set_button_style(*segment, if pick == chosen { ButtonKind::SegmentOn } else { ButtonKind::Segment }, theme::surface());
         }
@@ -12158,8 +12496,12 @@ impl App {
             self.start_drafter_off(&installed);
             return;
         };
+        // (a drafter chosen again: what the panel said when it was turned off is no longer so)
+        if !self.panel_problem {
+            self.panel_log.clear();
+        }
         // (an MTP layer in the model's own file: nothing to fetch, the settings name the model's folder and the engine starts again with it)
-        if in_model {
+        if in_model && kind == drafter::DrafterKind::Mtp {
             match drafter::turn_on(&engine::config_path(&self.folder), &installed.model, kind) {
                 Ok(_) => {
                     self.update_drafter_segments();
@@ -12170,8 +12512,25 @@ impl App {
             }
             return;
         }
+        // (DSpark lies beside the bundle: the settings' draft_max = 0 goes where its file is there, and where it is not, a setup of the bundle again gets it
+        // first, which reads none of the shards of a bundle read on demand)
+        if kind == drafter::DrafterKind::Dspark {
+            if drafter::dspark_file(&installed).is_some() {
+                match drafter::turn_on_dspark(&engine::config_path(&self.folder)) {
+                    Ok(_) => {
+                        self.update_drafter_segments();
+                        self.layout();
+                        self.restart_for_drafter();
+                    }
+                    Err(error) => if self.panel == Panel::Chat { self.say(&error) } else { self.problem_in_panel(&error) },
+                }
+            } else {
+                self.start_dspark_setup(&installed);
+            }
+            return;
+        }
         let config = std::fs::read_to_string(engine::config_path(&self.folder)).unwrap_or_default();
-        self.start_drafter_setup(drafter::folder_for(&config, &installed, kind), kind);
+        self.start_drafter_setup(drafter::folder_for(&config, &installed, kind), kind, installed.bundle.model.clone());
     }
 
     /// Whether a setup under way keeps an engine from running (see `setup_holds_off_the_engine`).
@@ -12181,14 +12540,36 @@ impl App {
 
     /// The drafter alone for the model that is there, with the progress, the cancel and the going on from where it stopped of the model's own download: its shards are not read again. The
     /// engine keeps running meanwhile. The settings take the drafter in when it is built (`Note::SetupDone`), and the engine starts again with it, when no work is under way.
-    unsafe fn start_drafter_setup(&mut self, folder: PathBuf, kind: drafter::DrafterKind) {
+    unsafe fn start_drafter_setup(&mut self, folder: PathBuf, kind: drafter::DrafterKind, model_name: Option<String>) {
         let Some(straydog) = engine::find(&self.settings) else {
             let words = engine::not_found_words();
             if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
             return;
         };
-        let args = drafter::fetch_arguments(kind, &folder);
+        let args = drafter::fetch_arguments_for(kind, &folder, model_name.as_deref());
         self.drafter_fetch = Some((folder, kind));
+        self.run_setup(straydog, args, t("Getting the faster-writing data...").to_string());
+        self.update_drafter_segments();
+        if self.panel == Panel::Chat {
+            self.layout();
+        }
+    }
+
+    /// DSpark for the model set up, whose file is not there: a setup of its bundle again, which reads none of its shards and fetches only what is missing, while
+    /// the engine goes on with what it has (`--force`: the VRAM the running engine holds is not free for setup to count). Its end takes the settings'
+    /// `draft_max = 0` away (`drafter::turn_on`).
+    unsafe fn start_dspark_setup(&mut self, installed: &crate::vision::Installed) {
+        let Some(straydog) = engine::find(&self.settings) else {
+            let words = engine::not_found_words();
+            if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
+            return;
+        };
+        let kind = drafter::DrafterKind::Dspark;
+        let mut args = engine::setup_arguments(Some(&installed.bundle), &installed.model, &engine::config_path(&self.folder), Some(kind), self.vision_is_on());
+        if engine::setup_can_force(&straydog) {
+            args.push("--force".into());
+        }
+        self.drafter_fetch = Some((drafter::directory(installed, kind), kind));
         self.run_setup(straydog, args, t("Getting the faster-writing data...").to_string());
         self.update_drafter_segments();
         if self.panel == Panel::Chat {
@@ -12227,7 +12608,15 @@ impl App {
     unsafe fn start_drafter_off(&mut self, installed: &crate::vision::Installed) {
         match drafter::turn_off(&engine::config_path(&self.folder)) {
             Ok(_) => {
-                let folder = installed.drafter.clone().unwrap_or_else(|| drafter::directory(installed, drafter::DrafterKind::Mtp));
+                let folder = installed.drafter.clone().unwrap_or_else(|| {
+                    if let Some(dspark) = drafter::dspark_file(installed).and_then(|file| file.parent().map(Path::to_path_buf)) {
+                        dspark
+                    } else if drafter::model_has_builtin_mtp(installed.bundle.model.as_deref()) {
+                        installed.model.clone()
+                    } else {
+                        drafter::directory(installed, drafter::DrafterKind::Mtp)
+                    }
+                });
                 let words = tf("The faster-writing data is off. Its file stays in {0}, and choosing it again needs no download.", &[&shown_path(&folder)]);
                 if self.panel == Panel::Chat { self.say(&words) } else { self.say_in_panel(&words) }
             }
@@ -12238,7 +12627,7 @@ impl App {
         }
         self.update_drafter_segments();
         self.layout();
-        if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
+        if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) && !self.engine_waits && !self.connect_failed {
             self.engine = None;
             self.connect();
         }
@@ -12327,9 +12716,9 @@ impl App {
         self.show_attachments();
     }
 
-    /// Something waits to be sent to what is not connected yet.
+    /// Something waits to be sent to what is not connected yet, or waits on a remote server probe.
     fn waiting_to_connect(&self) -> bool {
-        !self.running && !self.connected && !self.queued.is_empty()
+        !self.running && (!self.connected || self.server_checking) && !self.queued.is_empty()
     }
 
     /// The square: the turn stops, or the wait for a connection does and what was written goes back in the composer.
@@ -12343,6 +12732,7 @@ impl App {
             KillTimer(self.window, TIMER_RECONNECT);
             self.generation.fetch_add(1, Ordering::SeqCst);
             self.connect_retrying = false;
+            self.server_checking = false;
             if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
                 // Dropped, it stops, and what it was loading leaves the memory.
                 self.engine = None;
@@ -13847,6 +14237,8 @@ impl App {
         self.connecting_engine = None;
         self.model.clear();
         self.served_model = None;
+        self.server_info = None;
+        self.server_checking = false;
         self.provider_models.clear();
         self.rate = None;
         self.window_tokens = 0;
@@ -13870,8 +14262,15 @@ impl App {
             Kind::Anthropic => {
                 std::thread::spawn(move || {
                     let result = anthropic_client(&provider);
+                    if let Ok((client, _, _)) = &result {
+                        if let Ok(models) = client.models() {
+                            if models.len() > 1 {
+                                poster.send(Note::Models(generation, models));
+                            }
+                        }
+                    }
                     poster.send(match result {
-                        Ok((client, model, window)) => Note::Connected { generation, model, window, straydog: false, vision: None, provider: Arc::new(client), served: None },
+                        Ok((client, model, window)) => Note::Connected { generation, model, window, straydog: false, vision: None, provider: Arc::new(client), served: None, info: None },
                         Err(error) => Note::ConnectFailed(generation, error),
                     });
                 });
@@ -13918,7 +14317,11 @@ impl App {
                 self.connecting_engine = Some(straydog.clone());
                 self.engine = None;
                 self.settle_keep_conversation();
-                let (settings, folder) = (self.settings.clone(), self.folder.clone());
+                let mut settings = self.settings.clone();
+                if !self.keep_conversation_allowed() {
+                    settings.no_prefix_cache = true;
+                }
+                let folder = self.folder.clone();
                 std::thread::spawn(move || {
                     let mut say = |text: String| poster.send(Note::Status(generation, text));
                     let mut client = match engine::start_alone(&straydog, &settings, &folder, &current, &mut say) {
@@ -13937,12 +14340,20 @@ impl App {
                     if let Ok(info) = &result {
                         client.suppresses_letters = info.suppresses_letters;
                         client.tool_writing = info.tool_writing;
+                        client.reasoning_off = info.reasoning_off;
                         client.image_digests = info.image_digests;
                         client.app_role = info.app_role();
                         client.vision = info.vision;
                     }
                     poster.send(match result {
-                        Ok(info) => Note::Connected { generation, served: info.straydog.then(|| info.model.clone()), model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
+                        Ok(info) => {
+                            let model = if provider.model.is_empty() { info.model.clone() } else { provider.model };
+                            let served = info.straydog.then(|| info.model.clone());
+                            let window = info.context;
+                            let straydog = info.straydog;
+                            let vision = info.vision;
+                            Note::Connected { generation, served, model, window, straydog, vision, provider: Arc::new(client), info: Some(info) }
+                        }
                         Err(error) => Note::ConnectFailed(generation, engine::in_plain_words(&error)),
                     });
                 });
@@ -13954,12 +14365,24 @@ impl App {
                         // A server that has no /health still answers its models.
                         if let Ok(Health::Loading(_)) = client.health() {
                             let mut say = |text: String| poster.send(Note::Status(generation, text));
-                            engine::wait_ready(&client, &current, &mut say)?;
+                            engine::wait_ready_reached(&client, &current, &mut say)?;
                         }
                         described(client)
                     })();
+                    if let Ok((_, info)) = &result {
+                        if info.models.len() > 1 {
+                            poster.send(Note::Models(generation, info.models.clone()));
+                        }
+                    }
                     poster.send(match result {
-                        Ok((client, info)) => Note::Connected { generation, served: info.straydog.then(|| info.model.clone()), model: if provider.model.is_empty() { info.model } else { provider.model }, window: info.context, straydog: info.straydog, vision: info.vision, provider: Arc::new(client) },
+                        Ok((client, info)) => {
+                            let model = if provider.model.is_empty() { info.model.clone() } else { provider.model };
+                            let served = info.straydog.then(|| info.model.clone());
+                            let window = info.context;
+                            let straydog = info.straydog;
+                            let vision = info.vision;
+                            Note::Connected { generation, served, model, window, straydog, vision, provider: Arc::new(client), info: Some(info) }
+                        }
                         Err(error) => Note::ConnectFailed(generation, error),
                     });
                 });
@@ -13979,7 +14402,7 @@ impl App {
                         Ok(provider.model)
                     };
                     poster.send(match model {
-                        Ok(model) => Note::Connected { generation, model, window: codex::context_fallback(), straydog: false, vision: None, provider: Arc::new(client), served: None },
+                        Ok(model) => Note::Connected { generation, model, window: codex::context_fallback(), straydog: false, vision: None, provider: Arc::new(client), served: None, info: None },
                         Err(error) => Note::ConnectFailed(generation, error),
                     });
                 });
@@ -14028,6 +14451,7 @@ impl App {
         }
         let images = std::mem::take(&mut self.attachments);
         self.show_attachments();
+        self.prompt_history.record(&text);
         self.send_or_wait(Outgoing { card: text.clone(), text, images }, interjects);
     }
 
@@ -14044,10 +14468,10 @@ impl App {
             self.layout();
             return;
         }
-        if self.running || !self.connected {
+        if self.running || !self.connected || self.server_checking {
             let running = self.running;
             self.queued.push(out);
-            if !running {
+            if !running && !self.server_checking {
                 if self.engine_waits || self.connect_failed {
                     self.connect();
                 }
@@ -14060,7 +14484,68 @@ impl App {
             self.layout();
             return;
         }
+        if self.should_probe_server() {
+            self.queued.push(out);
+            self.start_server_probe(true);
+            self.layout();
+            return;
+        }
         self.dispatch(out);
+    }
+
+    fn should_probe_server(&self) -> bool {
+        self.settings.active_provider().is_some_and(|provider| should_probe_server(provider.kind, self.straydog, &provider.base_url))
+    }
+
+    /// Queries a remote server's `/props` and `/v1/models` on a worker thread so a model switch or `n_ctx` change
+    /// updates the client capabilities, served model, and context window without requiring a manual reconnect.
+    unsafe fn start_server_probe(&mut self, for_send: bool) {
+        let Some(provider) = self.settings.active_provider().cloned() else { return };
+        if provider.kind != Kind::Server {
+            return;
+        }
+        if for_send {
+            self.server_checking = true;
+            self.update_buttons();
+        }
+        let generation = self.generation.load(Ordering::SeqCst);
+        let generations = self.generation.clone();
+        let current = move || generations.load(Ordering::SeqCst) == generation;
+        let poster = self.poster.clone();
+        let previous = self.server_info.clone();
+        std::thread::spawn(move || {
+            let probe = (|| -> Result<(Client, llm::ServerInfo), String> {
+                let client = Client::new(&provider.base_url, provider.key()?)?;
+                if let Ok(Health::Loading(_)) = client.health() {
+                    let mut say = |text: String| poster.send(Note::Status(generation, text));
+                    engine::wait_ready_reached(&client, &current, &mut say)?;
+                }
+                described_within(client, std::time::Duration::from_secs(3))
+            })();
+            match probe {
+                Ok((client, info)) if server_info_changed(previous.as_ref(), &info) => {
+                    let model = if provider.model.is_empty() { info.model.clone() } else { provider.model };
+                    let served = info.straydog.then(|| info.model.clone());
+                    let window = info.context;
+                    let straydog = info.straydog;
+                    let vision = info.vision;
+                    poster.send(Note::ServerRefreshed { generation, provider: Arc::new(client), model, window, straydog, vision, served, info });
+                }
+                _ => {
+                    if for_send {
+                        poster.send(Note::ServerUnchanged(generation));
+                    }
+                }
+            }
+        });
+    }
+
+    unsafe fn dispatch_queued_now(&mut self) {
+        if !self.running && self.connected && !self.server_checking && !self.queued.is_empty() {
+            let next = self.queued.remove(0);
+            self.dispatch(next);
+            self.layout();
+        }
     }
 
     unsafe fn dispatch(&mut self, out: Outgoing) {
@@ -14663,6 +15148,7 @@ impl App {
                 InvalidateRect(self.side, std::ptr::null(), 0);
                 self.thinking.clear();
                 self.answer.clear();
+                self.reasoning_mask = crate::mask::StreamMask::default();
                 self.thinking_written = false;
                 self.set_activity(t("Thinking…").into());
             }
@@ -14670,16 +15156,23 @@ impl App {
                 // (with the frames, as the answer goes in: a piece at a time, each an insertion and a drawing of the transcript of its own, it took the
                 // app's thread a share of a CPU whose cores are what a partially resident model's decode is held by)
                 if self.settings.show_thinking {
-                    self.thinking_reveal.push_str(&text);
-                    self.line_start = text.ends_with('\n');
-                    self.thinking_written = true;
-                    self.want_frames();
+                    let shown = self.reasoning_mask.push(&text);
+                    if !shown.is_empty() {
+                        self.thinking_reveal.push_str(&shown);
+                        self.line_start = shown.ends_with('\n');
+                        self.thinking_written = true;
+                        self.want_frames();
+                    }
                 }
                 self.thinking.push_str(&text);
                 self.set_activity(t("Thinking…").into());
             }
             Event::Content(text) => {
                 // (the thinking that waits came before it)
+                let held_thinking = self.reasoning_mask.finish();
+                if self.settings.show_thinking && !held_thinking.is_empty() {
+                    self.thinking_reveal.push_str(&held_thinking);
+                }
                 self.flush_thinking();
                 if self.answer.is_empty() {
                     // (the words coming say so: the ring alone says it is not done)
@@ -14838,7 +15331,11 @@ impl App {
                 self.approval_head = markdown::show_hidden(&[reason, from_program, purpose].iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<String>>().join("\n")).into_owned();
                 // (a line at its end with nothing on it would have it scroll for nothing)
                 // (a command is read from its first character: what hides in it is shown as its mark)
-                self.show_command(&markdown::show_hidden(&code).trim_end().replace('\n', "\r\n"));
+                if let Some(diff_lines) = approval_diff_lines(&approval.tool, &approval.details) {
+                    self.show_command_diff(&diff_lines);
+                } else {
+                    self.show_command(&markdown::show_hidden(&code).trim_end().replace('\n', "\r\n"));
+                }
                 // From its first word: what is being approved is read from the top, whatever its length.
                 SendMessageW(self.note, EM_SETSEL, 0, 0);
                 SendMessageW(self.note, EM_SCROLLCARET, 0, 0);
@@ -14851,7 +15348,8 @@ impl App {
                 self.pending = Some(approval);
                 InvalidateRect(self.side, std::ptr::null(), 0);
                 self.layout();
-                let in_a_field = [self.composer, self.find_field, self.side_search].contains(&GetFocus());
+                let in_a_field = [self.composer, self.feedback, self.find_field, self.side_search, self.card_field, self.timeline.search, self.term.rename_field, self.picker_search, self.mcp_vars].contains(&GetFocus())
+                    || self.fields.contains(&GetFocus());
                 if approval_takes_focus(in_a_field, GetWindowTextLengthW(self.composer) == 0, self.composer_typed_at.map(|at| at.elapsed())) {
                     if !self.modal_open {
                         SetFocus(self.window);
@@ -14988,6 +15486,15 @@ impl App {
             }
             Event::Turns(turns) => {
                 self.turns = turns;
+                if let Some(target) = self.pending_edit_resend.take() {
+                    let person_cards = self.user_cards.iter().filter(|c| c.kind == CardKind::Person).count();
+                    if let Some(id) = resolve_edit_resend_turn(&self.turns, target.person_card_index, person_cards, &target.snippet) {
+                        let _ = self.agent.commands.send(Command::Rewind { turn: id, files: target.restore_files, conversation: true });
+                    } else {
+                        self.say(t("That message can no longer be edited and resent."));
+                    }
+                    return;
+                }
                 if self.turns.is_empty() {
                     self.say(t("This session has nothing to go back to yet."));
                 } else {
@@ -15107,15 +15614,22 @@ impl App {
                 if !self.in_front() {
                     self.flash_for_attention(woken);
                 }
+                if self.queued.is_empty() && self.connected && !self.server_checking && self.should_probe_server() {
+                    self.start_server_probe(false);
+                }
                 self.flush_queue();
             }
         }
     }
 
     unsafe fn flush_queue(&mut self) {
-        if !self.running && self.connected && !self.queued.is_empty() {
-            let next = self.queued.remove(0);
-            self.dispatch(next);
+        if !self.running && self.connected && !self.server_checking && !self.queued.is_empty() {
+            if self.should_probe_server() {
+                self.start_server_probe(true);
+            } else {
+                let next = self.queued.remove(0);
+                self.dispatch(next);
+            }
         } else if !self.running && (self.engine_waits || self.connect_failed) && !self.queued.is_empty() {
             // Written while the engine was going down, and said to be sent when this work ended: writing is what starts it.
             self.connect();
@@ -15146,12 +15660,14 @@ impl App {
                 self.connection = text;
                 self.update_status();
             }
-            Note::Connected { generation, provider, model, window, straydog, vision, served } if generation == current => {
+            Note::Connected { generation, provider, model, window, straydog, vision, served, info } if generation == current => {
                 if straydog && self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
                     if let Some(started) = self.connecting_engine.as_deref() { engine_updates::mark_ready(&self.folder, started); }
                 }
                 self.note_connection("ok");
                 self.connected = true;
+                self.server_checking = false;
+                self.server_info = info;
                 self.connect_retrying = false;
                 self.last_connect_error.clear();
                 self.vision = vision;
@@ -15178,7 +15694,37 @@ impl App {
                 if warms_on_connect(straydog, self.queued.is_empty()) {
                     let _ = self.agent.commands.send(Command::WarmPrefix);
                 }
-                self.flush_queue();
+                self.dispatch_queued_now();
+            }
+            Note::ServerUnchanged(generation) if generation == current => {
+                self.server_checking = false;
+                self.update_buttons();
+                self.dispatch_queued_now();
+            }
+            Note::ServerRefreshed { generation, provider, model, window, straydog, vision, served, info } if generation == current => {
+                self.server_checking = false;
+                if info.models.len() > 1 {
+                    self.provider_models = info.models.clone();
+                }
+                self.server_info = Some(info);
+                self.vision = vision;
+                self.connection = if straydog { "ready · Straydog".into() } else { "ready".into() };
+                self.model = model.clone();
+                self.served_model = served.clone();
+                self.window_tokens = window;
+                self.straydog = straydog;
+                for parked in &self.parked {
+                    let _ = parked.agent.commands.send(Command::Provider(provider.clone(), model.clone(), window));
+                    let _ = parked.agent.commands.send(Command::ServedModel(served.clone()));
+                }
+                self.provider = Some((provider.clone(), model.clone(), window));
+                let _ = self.agent.commands.send(Command::Provider(provider, model, window));
+                let _ = self.agent.commands.send(Command::ServedModel(served));
+                self.update_status();
+                self.send_effort();
+                self.layout();
+                self.update_buttons();
+                self.dispatch_queued_now();
             }
             Note::Models(generation, models) if generation == current => self.provider_models = models,
             Note::ConnectFailed(generation, error) if generation == current => {
@@ -15244,7 +15790,7 @@ impl App {
                 self.engine = Some(started);
             }
             // Dropped, it stops: the person moved on while it started.
-            Note::EngineStarted(..) | Note::Status(..) | Note::Models(..) | Note::Connected { .. } | Note::ConnectFailed(..) => {}
+            Note::EngineStarted(..) | Note::Status(..) | Note::Models(..) | Note::Connected { .. } | Note::ServerUnchanged(..) | Note::ServerRefreshed { .. } | Note::ConnectFailed(..) => {}
             Note::Attached { path, result } => self.file_attached(path, result),
             Note::Thumb { path, room, decoded } => self.thumb_came(path, room, decoded),
             Note::Sessions(mut sessions) => {
@@ -15315,6 +15861,11 @@ impl App {
                         self.changes = changes;
                         self.fill_list();
                         if self.changes.is_empty() {
+                            self.diff_rows.clear();
+                            self.diff_starts.clear();
+                            self.diff_file = None;
+                            self.diff_can_revert = false;
+                            self.diff_chosen = None;
                             self.diff_words = t("No changes.").to_string();
                         } else {
                             let first = self.change_wanted.take().filter(|at| *at < self.changes.len()).unwrap_or(0);
@@ -15589,6 +16140,7 @@ impl App {
             },
             Note::KeyNotKept(words) => self.say(&words),
             Note::VisionSwitched(result) => {
+                self.vision_switching = false;
                 match result {
                     Err(error) => {
                         if self.panel == Panel::Chat { self.say(&error) } else { self.problem_in_panel(&error) }
@@ -15606,7 +16158,7 @@ impl App {
                     self.update_vision_chip();
                     self.layout();
                 }
-                if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
+                if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) && !self.engine_waits && !self.connect_failed {
                     self.connect();
                 }
             }
@@ -15816,9 +16368,10 @@ impl App {
             if let (Ok(()), true) = (&result, dflash_after) {
                 if let Some(folder) = drafter::dflash2_after_setup(&config) {
                     let kind = drafter::DrafterKind::Dflash2;
+                    let model_name = std::fs::read_to_string(&config).ok().and_then(|c| crate::vision::installed(&c)).and_then(|i| i.bundle.model);
                     let _ = lines.send(SetupLine::Text(t("Getting the faster-writing data...").to_string()));
                     poster.wake();
-                    let fetched = attempt(&drafter::fetch_arguments(kind, &folder)).and_then(|()| drafter::turn_on(&config, &folder, kind).map(|_| ()));
+                    let fetched = attempt(&drafter::fetch_arguments_for(kind, &folder, model_name.as_deref())).and_then(|()| drafter::turn_on(&config, &folder, kind).map(|_| ()));
                     missed = match fetched {
                         Ok(()) => None,
                         Err(_) if cancel.load(Ordering::Relaxed) => Some(t("The model is set up, without the faster-writing data: choosing it in Settings > Models on this PC gets it.").to_string()),
@@ -16253,6 +16806,7 @@ impl App {
         self.tip(self.provider_up, t("Move up"));
         self.tip(self.provider_down, t("Move down"));
         self.terminal_words();
+        self.apply_text_size();
         self.update_chips();
         self.update_toggles();
         self.update_drafter_segments();
@@ -16260,7 +16814,7 @@ impl App {
         // (with an empty box from the start, not lit until the first thing is typed and taken back)
         self.update_send_enabled();
         self.refresh_sessions();
-        if matches!(self.panel, Panel::General | Panel::Setup | Panel::Welcome) || self.modal_open {
+        if matches!(self.panel, Panel::General | Panel::Setup | Panel::Welcome | Panel::About) || self.modal_open {
             self.set_panel(self.panel);
         }
         self.layout();
@@ -16317,7 +16871,8 @@ impl App {
                 }
             }
             M_COPY if !self.last_answer.is_empty() => {
-                self.copy_to_clipboard(&self.last_answer.clone());
+                let answer = self.last_answer.clone();
+                self.copy_to_clipboard(&answer);
             }
             M_MODELS => self.set_panel(Panel::Models),
             M_PROVIDERS => self.set_panel(Panel::Providers),
@@ -16651,7 +17206,17 @@ unsafe extern "system" fn transcript_subclass(window: HWND, message: u32, wparam
     if message == WM_PAINT {
         GetUpdateRect(window, &mut about_to_paint, 0);
     }
-    let result = if message == WM_MOUSEWHEEL && wparam & 0x0008 == 0 {
+    let result = if message == WM_MOUSEWHEEL && wparam & 0x0008 != 0 {
+        // Sync Ctrl+Wheel zoom with `settings.text_size` so transcript, composer, docs, and Settings stay aligned.
+        let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16;
+        if let Some(next) = step_text_size(app.settings.text_percent(), delta > 0) {
+            app.settings.text_size = next;
+            app.save();
+            app.apply_text_size();
+            app.update_toggles();
+        }
+        0
+    } else if message == WM_MOUSEWHEEL && wparam & 0x0008 == 0 {
         // RichEdit turns a notch into lines, and its lines here are of every height: a card, a table's row, the room of a picture, a gap of
         // six points. So a notch went far or hardly at all, and differently at another width of the window. It goes the same distance now,
         // in pixels, with what a fine wheel sends kept until it adds up. (With Ctrl it is the control's zoom, left to it.)
@@ -16899,6 +17464,115 @@ struct CardArea {
     bottom: i32,
     top_open: bool,
     bottom_open: bool,
+}
+
+/// Steps `settings.text_size` one rung up or down through `TEXT_SIZES`, returning `None` if already at the edge.
+fn step_text_size(current: u32, zoom_in: bool) -> Option<u32> {
+    let idx = TEXT_SIZES.iter().position(|(percent, _)| *percent == current).unwrap_or(1);
+    let next = if zoom_in { idx + 1 } else { idx.checked_sub(1)? };
+    TEXT_SIZES.get(next).map(|(percent, _)| *percent).filter(|&percent| percent != current)
+}
+
+/// Computes a 2*radius x 2*radius top-down 32-bit premultiplied BGRA corner mask sheet:
+/// quadrants are (0,0)=top-left, (r,0)=top-right, (0,r)=bottom-left, (r,r)=bottom-right.
+fn corner_mask_pixels(radius: i32, page: u32) -> Vec<u32> {
+    let r = radius.max(1) as usize;
+    let w = r * 2;
+    let mut pixels = vec![0u32; w * w];
+    let pr = page & 0xFF;
+    let pg = (page >> 8) & 0xFF;
+    let pb = (page >> 16) & 0xFF;
+    for j in 0..r {
+        for i in 0..r {
+            let cover = corner_cover(radius, i as i32, j as i32);
+            if cover < 1.0 {
+                let alpha = ((1.0 - cover) * 255.0).round().clamp(0.0, 255.0) as u32;
+                let br = (pr * alpha + 127) / 255;
+                let bg = (pg * alpha + 127) / 255;
+                let bb = (pb * alpha + 127) / 255;
+                let bgra = (alpha << 24) | (br << 16) | (bg << 8) | bb;
+                pixels[j * w + i] = bgra;
+                pixels[j * w + (w - 1 - i)] = bgra;
+                pixels[(w - 1 - j) * w + i] = bgra;
+                pixels[(w - 1 - j) * w + (w - 1 - i)] = bgra;
+            }
+        }
+    }
+    pixels
+}
+
+struct CornerStampCache {
+    radius: i32,
+    page: u32,
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+}
+
+impl Drop for CornerStampCache {
+    fn drop(&mut self) {
+        // SAFETY: handles belong to this cache and are valid while non-null.
+        unsafe {
+            if !self.dc.is_null() {
+                SelectObject(self.dc, self.old);
+                DeleteDC(self.dc);
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CORNER_STAMPS: std::cell::RefCell<Option<CornerStampCache>> = const { std::cell::RefCell::new(None) };
+}
+
+unsafe fn paint_rounded_card_corners(device: HDC, card: &CardArea, radius: i32, page: u32) {
+    if radius <= 0 {
+        return;
+    }
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    CORNER_STAMPS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let rebuild = slot.as_ref().is_none_or(|c| c.radius != radius || c.page != page);
+        if rebuild {
+            *slot = None;
+            let side = radius * 2;
+            let dc = CreateCompatibleDC(device);
+            if !dc.is_null() {
+                let mut info: BITMAPINFO = std::mem::zeroed();
+                info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                info.bmiHeader.biWidth = side;
+                info.bmiHeader.biHeight = -side;
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                let mut bits = std::ptr::null_mut();
+                let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+                if !bitmap.is_null() && !bits.is_null() {
+                    let pixels = corner_mask_pixels(radius, page);
+                    std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u32, pixels.len());
+                    let old = SelectObject(dc, bitmap);
+                    *slot = Some(CornerStampCache { radius, page, dc, bitmap, old });
+                } else {
+                    if !bitmap.is_null() {
+                        DeleteObject(bitmap);
+                    }
+                    DeleteDC(dc);
+                }
+            }
+        }
+        if let Some(cache) = slot.as_ref() {
+            if !card.top_open {
+                GdiAlphaBlend(device, card.left, card.top, radius, radius, cache.dc, 0, 0, radius, radius, blend);
+                GdiAlphaBlend(device, card.right - radius + 1, card.top, radius, radius, cache.dc, radius, 0, radius, radius, blend);
+            }
+            if !card.bottom_open {
+                GdiAlphaBlend(device, card.left, card.bottom - radius + 1, radius, radius, cache.dc, 0, radius, radius, radius, blend);
+                GdiAlphaBlend(device, card.right - radius + 1, card.bottom - radius + 1, radius, radius, cache.dc, radius, radius, radius, radius, blend);
+            }
+        }
+    });
 }
 
 /// The card around a point just before its text begins. `None`: it is not in view, or what is there is not one card's rectangle.
@@ -17228,9 +17902,9 @@ fn opening_row(catalog: &[CatalogEntry], set_up: Option<&engine::Bundle>) -> usi
     set_up.and_then(|bundle| catalog.iter().position(|entry| entry.is(bundle))).unwrap_or(0)
 }
 
-fn default_context_steps(entry: Option<&CatalogEntry>, max_steps: i32) -> i32 {
-    let deepseek = entry.and_then(|entry| entry.bundle.as_ref()).and_then(|bundle| bundle.model.as_deref()).is_some_and(|model| model.starts_with("DeepSeek"));
-    if deepseek { max_steps.min(256) } else { max_steps }
+fn default_context_steps(_entry: Option<&CatalogEntry>, max_steps: i32) -> i32 {
+    // Cap default context to 256K (262,144 tokens) for models with 1M+ ceilings (DeepSeek, Inkling-2-Mini) so default selection stays practical; users can raise it or drag to 0 (Auto).
+    max_steps.min(256)
 }
 
 fn model_slider_step_at(x: i32, width: i32, max: i32, inset: i32) -> i32 {
@@ -17330,7 +18004,28 @@ unsafe extern "system" fn diff_procedure(window: HWND, message: u32, wparam: WPA
             app.diff_wheel(wparam);
             0
         }
+        WM_SETCURSOR if (lparam & 0xFFFF) as u32 == HTCLIENT => {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            ScreenToClient(window, &mut pt);
+            let over_pill = app.diff_revert_hits.borrow().iter().any(|(area, _)| pt.x >= area.left && pt.x <= area.right && pt.y >= area.top && pt.y <= area.bottom);
+            if over_pill {
+                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND));
+                return 1;
+            }
+            DefWindowProcW(window, message, wparam, lparam)
+        }
+        WM_RBUTTONUP => {
+            let at = row_at(app, y).min(app.diff_len().saturating_sub(1));
+            app.diff_context_menu(lparam, at);
+            0
+        }
         WM_LBUTTONDOWN => {
+            let revert_hit = app.diff_revert_hits.borrow().iter().find(|(area, _)| x >= area.left && x <= area.right && y >= area.top && y <= area.bottom).map(|(_, idx)| *idx);
+            if let Some(hunk_idx) = revert_hit {
+                app.revert_diff_hunk(hunk_idx);
+                return 0;
+            }
             SetCapture(window);
             if on_strip {
                 let total = app.diff_len() as i32 * row;
@@ -17576,6 +18271,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         WM_DPICHANGED => {
             app.dpi = (wparam & 0xffff) as u32;
+            let old_fonts = app.fonts;
             app.fonts = Fonts::new(app.dpi);
             if let Some(page) = &mut app.trajectory {
                 page.across = 0;
@@ -17585,6 +18281,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             for edit in app.fields.into_iter().chain([app.feedback, app.composer_cue, app.find_field, app.card_field, app.side_search, app.term.rename_field, app.timeline.search, app.picker_search, app.mcp_vars]) {
                 SendMessageW(edit, WM_SETFONT, app.fonts.field as WPARAM, 1);
             }
+            old_fonts.destroy();
             // (the command's own size follows the screen's: it is set again when it is next shown, and this one keeps what it has)
             let rect = &*(lparam as *const RECT);
             SetWindowPos(window, std::ptr::null_mut(), rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -18099,6 +18796,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                         }
                     }
                 }
+                ID_ABOUT_REPORT => app.write_report(),
                 ID_UPDATE_OFFER => app.update_offer_pressed(),
                 ID_NOTICE_LATER => app.notice_sent_away(),
                 ID_RELEASE_OFFER => {
@@ -18396,7 +19094,16 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             app.tray_add();
             0
         }
+        0x02B1 => {
+            // WM_WTSSESSION_CHANGE: lock encrypted conversations on Windows screen lock when the key is not remembered on this PC.
+            const WTS_SESSION_LOCK: usize = 0x7;
+            if wparam == WTS_SESSION_LOCK && should_auto_lock(app.crypt.keystore.is_some(), app.crypt.cipher.is_some(), app.crypt.remember, app.running) {
+                app.lock_conversations(true);
+            }
+            0
+        }
         WM_DESTROY => {
+            wts_session_notify(window, false);
             app.search_generation.fetch_add(1, Ordering::Relaxed);
             let data = app.tray_data();
             Shell_NotifyIconW(NIM_DELETE, &data);
@@ -18673,9 +19380,7 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
             app.set_panel(Panel::Chat);
         }
         SetFocus(app.composer);
-        if GetWindowTextLengthW(app.composer) == 0 {
-            set_text(app.composer, "/");
-        }
+        set_text(app.composer, "/");
         let end = GetWindowTextLengthW(app.composer) as usize;
         SendMessageW(app.composer, EM_SETSEL, end, end as LPARAM);
         return true;
@@ -18775,6 +19480,21 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
         }
         return true;
     }
+    if matches!(key, VK_UP | VK_DOWN) && !control && !shift && message.hwnd == app.composer && app.suggestions.is_empty() && !app.composing {
+        let draft = get_text(app.composer);
+        if app.prompt_history.can_step(&draft) {
+            let next = if key == VK_UP { app.prompt_history.older(&draft) } else { app.prompt_history.newer(&draft) };
+            if let Some(text) = next {
+                app.restoring_draft = true;
+                set_text(app.composer, &text);
+                app.restoring_draft = false;
+                let end = GetWindowTextLengthW(app.composer) as usize;
+                SendMessageW(app.composer, EM_SETSEL, end, end as LPARAM);
+                app.update_send_enabled();
+                return true;
+            }
+        }
+    }
     if key == VK_RETURN && message.hwnd == app.composer && !shift {
         app.send_typed(!control);
         return true;
@@ -18797,7 +19517,11 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
             return true;
         }
     }
-    if app.pending.is_some() && ![app.feedback, app.composer, app.find_field, app.side_search].contains(&GetFocus()) {
+    let alt = GetKeyState(VK_MENU as i32) < 0;
+    let focus = GetFocus();
+    let in_text_input = [app.feedback, app.composer, app.find_field, app.side_search, app.card_field, app.timeline.search, app.term.rename_field, app.picker_search, app.mcp_vars].contains(&focus)
+        || app.fields.contains(&focus);
+    if approval_key_allowed(app.pending.is_some(), app.panel == Panel::Chat, app.modal_open, control, alt, in_text_input) {
         match key {
             0x59 => app.answer_approval(Decision::Approve), // Y
             0x41 => {
@@ -18862,6 +19586,120 @@ fn command_line_twips() -> i32 {
 }
 
 /// What a card says of a call in two parts: the model's purpose (sentences, which belong with the reason), and what is run or written (which is code, or a path and the text of a file).
+/// Resolves a `/diff` change path iff it is a relative path without `..` whose canonical target stays inside `workspace`.
+fn diff_path_in_workspace(workspace: &Path, change_path: &str) -> Option<PathBuf> {
+    let rel = Path::new(change_path);
+    if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return None;
+    }
+    let ws_canon = std::fs::canonicalize(workspace).ok()?;
+    let target_canon = std::fs::canonicalize(workspace.join(rel)).ok()?;
+    target_canon.starts_with(&ws_canon).then_some(target_canon)
+}
+
+#[derive(Clone, Debug)]
+struct EditResendTarget {
+    person_card_index: Option<usize>,
+    snippet: String,
+    restore_files: bool,
+}
+
+/// Resolves which rewindable turn (`turn.message.is_some()`) corresponds to an edit-and-resend request.
+fn resolve_edit_resend_turn(
+    turns: &[dogmind_agent::checkpoint::Turn],
+    person_card_index: Option<usize>,
+    total_person_cards: usize,
+    snippet: &str,
+) -> Option<u64> {
+    let rewindable: Vec<&dogmind_agent::checkpoint::Turn> = turns.iter().filter(|turn| turn.message.is_some()).collect();
+    if rewindable.is_empty() {
+        return None;
+    }
+    let Some(idx) = person_card_index else {
+        return rewindable.last().map(|turn| turn.id);
+    };
+    let clean_snippet = snippet.trim();
+    let from_end = total_person_cards.saturating_sub(1).saturating_sub(idx);
+    if from_end < rewindable.len() {
+        let candidate = rewindable[rewindable.len() - 1 - from_end];
+        if clean_snippet.is_empty() || candidate.title.starts_with(clean_snippet) || clean_snippet.starts_with(candidate.title.trim()) {
+            return Some(candidate.id);
+        }
+    }
+    if !clean_snippet.is_empty() {
+        if let Some(matched) = rewindable.iter().rev().find(|turn| turn.title.starts_with(clean_snippet) || clean_snippet.starts_with(turn.title.trim())) {
+            return Some(matched.id);
+        }
+    }
+    if from_end < rewindable.len() {
+        Some(rewindable[rewindable.len() - 1 - from_end].id)
+    } else {
+        None
+    }
+}
+
+/// Produces colored line-diff rows for file-editing approval cards (`apply_patch`, `edit`, `create_file`).
+/// Returns `None` for non-file-edit tools so they render via `show_command` unchanged.
+fn approval_diff_lines(tool: &str, details: &str) -> Option<Vec<(diffview::RowKind, String)>> {
+    const MAX_DIFF_LINES: usize = 400;
+    let arguments = serde_json::from_str::<serde_json::Value>(details).ok()?;
+    fn field_str<'a>(v: &'a serde_json::Value, name: &str) -> &'a str {
+        v.get(name).and_then(serde_json::Value::as_str).unwrap_or("")
+    }
+    let mut rows: Vec<(RowKind, String)> = Vec::new();
+    let mut truncated = 0usize;
+    let mut push = |kind: RowKind, line: String| {
+        if rows.len() < MAX_DIFF_LINES {
+            rows.push((kind, line));
+        } else {
+            truncated += 1;
+        }
+    };
+    match tool {
+        "apply_patch" => {
+            let edits = arguments.get("edits").and_then(serde_json::Value::as_array)?;
+            if edits.is_empty() {
+                return None;
+            }
+            for (i, edit) in edits.iter().enumerate() {
+                if i > 0 {
+                    push(RowKind::Note, String::new());
+                }
+                let path = field_str(edit, "path");
+                if !path.is_empty() {
+                    push(RowKind::Hunk, path.to_string());
+                }
+                for (kind, line) in diffview::inline_patch_diff(field_str(edit, "old_string"), field_str(edit, "new_string")) {
+                    push(kind, line);
+                }
+            }
+        }
+        "edit" => {
+            let path = field_str(&arguments, "path");
+            if !path.is_empty() {
+                push(RowKind::Hunk, path.to_string());
+            }
+            for (kind, line) in diffview::inline_patch_diff(field_str(&arguments, "old_string"), field_str(&arguments, "new_string")) {
+                push(kind, line);
+            }
+        }
+        "create_file" => {
+            let path = field_str(&arguments, "path");
+            if !path.is_empty() {
+                push(RowKind::Hunk, path.to_string());
+            }
+            for line in field_str(&arguments, "content").split('\n') {
+                push(RowKind::Added, line.trim_end_matches('\r').to_string());
+            }
+        }
+        _ => return None,
+    }
+    if truncated > 0 {
+        rows.push((RowKind::Note, tf("... and {0} more lines", &[&truncated])));
+    }
+    (!rows.is_empty()).then_some(rows)
+}
+
 fn approval_parts(tool: &str, summary: &str, details: &str) -> (String, String) {
     let purpose = serde_json::from_str::<serde_json::Value>(details).ok().and_then(|arguments| arguments.get("purpose").and_then(serde_json::Value::as_str).map(|purpose| purpose.trim().to_string())).unwrap_or_default();
     let body = approval_body(tool, summary, details);
@@ -19491,6 +20329,8 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             composer_procedure: 0,
             straydog: false,
             served_model: None,
+            server_info: None,
+            server_checking: false,
             modal,
             pane,
             modal_close: make_button(modal, ID_MODAL_CLOSE, "x", ButtonKind::Icon, theme::background()),
@@ -19580,6 +20420,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             picker_open: false,
             picker_at: None,
             composer_lines: 1,
+            prompt_history: PromptHistory::default(),
             provider_up: make_button(window, ID_PROVIDER_UP, "chevron-up", ButtonKind::Icon, theme::background()),
             provider_down: make_button(window, ID_PROVIDER_DOWN, "chevron-down", ButtonKind::Icon, theme::background()),
             find_open: false,
@@ -19689,9 +20530,13 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             diff_rows: Vec::new(),
             diff_starts: Vec::new(),
             diff_scroll: 0,
+            diff_wheel_rest: 0,
             diff_across: 0,
             diff_chosen: None,
             diff_thumb_grab: None,
+            diff_revert_hits: std::cell::RefCell::new(Vec::new()),
+            diff_can_revert: false,
+            pending_edit_resend: None,
             diff_words: String::new(),
             diff_file: None,
             note: rich_edit_of("RICHEDIT50W", window, ES_READONLY as u32 | WS_VSCROLL, theme::surface(), ds::points::CODE),
@@ -19713,6 +20558,8 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             speed_chip: make_button(window, ID_SPEED_FIRST, "", ButtonKind::Chip, theme::background()),
             vision_chip: make_button(window, ID_VISION, "", ButtonKind::Chip, theme::background()),
             vision_delete: make_button(pane, ID_VISION_DELETE, "", ButtonKind::Secondary, theme::background()),
+            about_report: make_button(pane, ID_ABOUT_REPORT, "", ButtonKind::Link, theme::background()),
+            vision_switching: false,
             vision_offer_button: make_button(window, ID_VISION_OFFER, "", ButtonKind::Secondary, theme::surface()),
             vision_wanted: true,
             vision_fetch: false,
@@ -19797,6 +20644,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             thinking_reveal: String::new(),
             thinking_revealed_at: std::time::Instant::now(),
             stream_mask: crate::mask::StreamMask::default(),
+            reasoning_mask: crate::mask::StreamMask::default(),
             revealed_at: std::time::Instant::now(),
             revealing: false,
             unkept: false,
@@ -19981,6 +20829,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         }
 
         crate::frametrace::start();
+        wts_session_notify(window, true);
         // A window that answers is little work, and the engine loses none of its speed to it: it should not have to wait for a core behind threads that would take them all.
         windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL);
         let mut message: MSG = std::mem::zeroed();
@@ -20134,20 +20983,173 @@ fn anthropic_client(provider: &ProviderConfig) -> Result<(Anthropic, String, u64
     let url = if provider.base_url.is_empty() { anthropic::DEFAULT_URL } else { &provider.base_url };
     let client = Anthropic::new(url, key)?;
     let model = if provider.model.is_empty() { anthropic::DEFAULT_MODEL.to_string() } else { provider.model.clone() };
-    let window = client.context_of(&model)?;
-    Ok((client, model, window))
+    let (window, max_out) = client.model_limits(&model)?;
+    Ok((client.with_max_tokens(max_out), model, window))
+}
+
+/// Whether locking the Windows screen should automatically lock encrypted conversations in memory.
+fn should_auto_lock(has_keystore: bool, unlocked: bool, remembered: bool, running: bool) -> bool {
+    has_keystore && unlocked && !remembered && !running
+}
+
+/// Registers or unregisters `WM_WTSSESSION_CHANGE` notifications via `wtsapi32.dll` so screen-lock events can auto-lock conversations.
+unsafe fn wts_session_notify(window: HWND, register: bool) {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    let lib = LoadLibraryW(wide("wtsapi32.dll").as_ptr());
+    if lib.is_null() {
+        return;
+    }
+    if register {
+        if let Some(proc) = GetProcAddress(lib, b"WTSRegisterSessionNotification\0".as_ptr()) {
+            let f: unsafe extern "system" fn(HWND, u32) -> i32 = std::mem::transmute(proc);
+            const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+            let _ = f(window, NOTIFY_FOR_THIS_SESSION);
+        }
+    } else if let Some(proc) = GetProcAddress(lib, b"WTSUnRegisterSessionNotification\0".as_ptr()) {
+        let f: unsafe extern "system" fn(HWND) -> i32 = std::mem::transmute(proc);
+        let _ = f(window);
+    }
+    FreeLibrary(lib);
+}
+
+/// Formats token counts compactly without showing `0K` for non-zero counts under 1,000.
+fn short_tokens(count: u64) -> String {
+    if count >= 1000 { format!("{}K", count / 1000) } else { count.to_string() }
+}
+
+/// Formats a dropped file path for insertion into the composer, quoting paths that contain whitespace.
+fn format_dropped_path(path: &Path, workspace: &Path) -> String {
+    match path.strip_prefix(workspace) {
+        Ok(inside) => {
+            let s = inside.display().to_string();
+            if s.chars().any(char::is_whitespace) { format!("@\"{s}\" ") } else { format!("@{s} ") }
+        }
+        Err(_) => {
+            let s = path.display().to_string();
+            if s.chars().any(char::is_whitespace) { format!("\"{s}\" ") } else { format!("{s} ") }
+        }
+    }
+}
+
+/// Ring-bounded history of sent prompts for Up/Down cycling in the composer.
+#[derive(Default)]
+struct PromptHistory {
+    entries: Vec<String>,
+    cursor: Option<usize>,
+    draft: String,
+}
+
+impl PromptHistory {
+    const MAX: usize = 100;
+
+    fn record(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && self.entries.last().map(String::as_str) != Some(trimmed) {
+            if self.entries.len() >= Self::MAX {
+                self.entries.remove(0);
+            }
+            self.entries.push(trimmed.to_string());
+        }
+        self.cursor = None;
+        self.draft.clear();
+    }
+
+    /// History navigation only activates when the composer is empty or still holds the unmodified recalled entry,
+    /// so Up/Down never overwrites an in-progress wrapped line or edits made to a recalled prompt.
+    fn can_step(&self, current: &str) -> bool {
+        current.is_empty() || self.cursor.and_then(|i| self.entries.get(i)).is_some_and(|shown| shown == current)
+    }
+
+    fn older(&mut self, current: &str) -> Option<String> {
+        if self.entries.is_empty() || !self.can_step(current) {
+            return None;
+        }
+        let next = match self.cursor {
+            None => {
+                self.draft = current.to_string();
+                self.entries.len() - 1
+            }
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.cursor = Some(next);
+        self.entries.get(next).cloned()
+    }
+
+    fn newer(&mut self, current: &str) -> Option<String> {
+        if !self.can_step(current) {
+            return None;
+        }
+        let cur = self.cursor?;
+        if cur + 1 < self.entries.len() {
+            let next = cur + 1;
+            self.cursor = Some(next);
+            self.entries.get(next).cloned()
+        } else {
+            self.cursor = None;
+            Some(std::mem::take(&mut self.draft))
+        }
+    }
+}
+
+/// Bare Y/A/N/S approval shortcuts fire only while an approval card is shown in the chat panel without modifier keys
+/// and while focus is not in a text input (focus on the read-only transcript continues to allow bare shortcuts, while Ctrl+A does not).
+fn approval_key_allowed(has_pending: bool, in_chat: bool, modal_open: bool, control: bool, alt: bool, in_text_input: bool) -> bool {
+    has_pending && in_chat && !modal_open && !control && !alt && !in_text_input
+}
+
+/// Whether a server's URL points at localhost, a LAN/private subnet, Tailscale CGNAT, or a single-label host.
+fn is_local_or_private_url(base_url: &str) -> bool {
+    let rest = base_url.split_once("://").map_or(base_url, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if host_port.starts_with('[') {
+        host_port.trim_start_matches('[').split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower.is_empty() || lower == "localhost" || lower == "::1" || !lower.contains('.') || lower.ends_with(".local") || lower.ends_with(".lan") || lower.ends_with(".home") {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::Ipv4Addr>() {
+        let [a, b, _, _] = ip.octets();
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local() || (a == 100 && (64..=127).contains(&b));
+    }
+    false
+}
+
+/// Remote Straydog and local/LAN servers are probed before sending so a model switch updates context window and capabilities immediately.
+fn should_probe_server(kind: Kind, straydog: bool, base_url: &str) -> bool {
+    kind == Kind::Server && (straydog || is_local_or_private_url(base_url))
+}
+
+fn server_info_changed(previous: Option<&llm::ServerInfo>, current: &llm::ServerInfo) -> bool {
+    previous != Some(current)
 }
 
 /// A server's client, with what the server says of itself set on it, and that.
-fn described(mut client: Client) -> Result<(Client, llm::ServerInfo), String> {
+fn described(client: Client) -> Result<(Client, llm::ServerInfo), String> {
     let info = client.describe()?;
+    Ok((apply_server_info(client, &info), info))
+}
+
+/// Like [`described`], bounded by `within` for fast pre-send model/context change checks.
+fn described_within(client: Client, within: std::time::Duration) -> Result<(Client, llm::ServerInfo), String> {
+    let info = client.describe_within(within)?;
+    Ok((apply_server_info(client, &info), info))
+}
+
+fn apply_server_info(mut client: Client, info: &llm::ServerInfo) -> Client {
     client.replay_reasoning = info.straydog;
     client.suppresses_letters = info.suppresses_letters;
     client.tool_writing = info.tool_writing;
+    client.reasoning_off = info.reasoning_off;
     client.image_digests = info.image_digests;
     client.app_role = info.app_role();
     client.vision = info.vision;
-    Ok((client, info))
+    client
 }
 
 #[cfg(test)]
@@ -21653,6 +22655,143 @@ mod tests {
         assert_eq!(same, "日本語.md 👍🏽");
         assert_eq!(markdown::show_hidden(&format!("{bad}ls")).as_ref(), "<U+202E>ls", "an approval card's command reads in order");
     }
+
+    #[test]
+    fn approval_shortcuts_block_modifiers_and_text_inputs_but_keep_bare_keys_on_transcript() {
+        // Transcript focused: bare Y/A/N/S works, Ctrl+A / Alt+A does not.
+        assert!(approval_key_allowed(true, true, false, false, false, false));
+        assert!(!approval_key_allowed(true, true, false, true, false, false));
+        assert!(!approval_key_allowed(true, true, false, false, true, false));
+        // Any text input (composer, find_field, term.rename_field, etc.): blocked.
+        assert!(!approval_key_allowed(true, true, false, false, false, true));
+        // Modal or non-Chat panel or no pending card: blocked.
+        assert!(!approval_key_allowed(true, true, true, false, false, false));
+        assert!(!approval_key_allowed(true, false, false, false, false, false));
+        assert!(!approval_key_allowed(false, true, false, false, false, false));
+    }
+
+    #[test]
+    fn default_context_caps_all_1m_models_including_inkling_to_256k() {
+        let json = r#"{"bundles":[
+            {"model":"Inkling-2-Mini","provider":"P","quant":"UD-Q4_K_XL","runs":true,"context":65536,"context_max":1048576},
+            {"model":"DeepSeek-V4.1-Flash","provider":"P","quant":"IQ2_XS","runs":true,"context":65536,"context_max":1048576},
+            {"model":"Qwen4-35B-A3B","provider":"P","quant":"UD-Q4_K_XL","runs":true,"context":65536,"context_max":262144}
+        ]}"#;
+        let catalog = engine::parse_list(json, true).unwrap();
+        let inkling = catalog.entries.iter().find(|e| e.name.starts_with("Inkling")).unwrap();
+        assert_eq!(default_context_steps(Some(inkling), 1024), 256);
+        assert_eq!(default_context_steps(None, 1024), 256);
+        assert_eq!(default_context_steps(None, 128), 128);
+    }
+
+    #[test]
+    fn remote_server_model_switch_refreshes_context_and_client_capabilities() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert!(should_probe_server(Kind::Server, true, "https://llm.example.com/v1"));
+        assert!(should_probe_server(Kind::Server, false, "http://10.0.0.5:8080/v1"));
+        assert!(should_probe_server(Kind::Server, false, "http://127.0.0.1:8080/v1"));
+        assert!(should_probe_server(Kind::Server, false, "http://100.64.1.2:8080/v1"));
+        assert!(!should_probe_server(Kind::Server, false, "https://api.openai.com/v1"));
+        assert!(!should_probe_server(Kind::Anthropic, false, "https://api.anthropic.com"));
+
+        let phase = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_phase = phase.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                let body = if server_phase.load(Ordering::SeqCst) == 0 {
+                    if path.contains("/props") {
+                        r#"{"build_info":"straydog 0.1.27","default_generation_settings":{"n_ctx":32768},"modalities":{"vision":false},"system_after_first":false,"tool_writing":false,"reasoning_off":true}"#
+                    } else {
+                        r#"{"data":[{"id":"Qwen3.8-IQ2_XS","owned_by":"straydog"}]}"#
+                    }
+                } else if path.contains("/props") {
+                    r#"{"build_info":"straydog 0.1.27","default_generation_settings":{"n_ctx":65536},"modalities":{"vision":true},"system_after_first":true,"tool_writing":true,"image_digests":true,"reasoning_off":true}"#
+                } else {
+                    r#"{"data":[{"id":"Qwen4-35B-A3B","owned_by":"straydog"}]}"#
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{port}/v1");
+        let (c1, info1) = described_within(Client::new(&base, None).unwrap(), std::time::Duration::from_secs(3)).unwrap();
+        assert_eq!(info1.model, "Qwen3.8-IQ2_XS");
+        assert_eq!(info1.context, 32768);
+        assert_eq!(c1.vision, Some(false));
+        assert_eq!(c1.app_role, None);
+        assert!(!c1.tool_writing);
+
+        // Same model still served: no change detected.
+        let (_, info1_again) = described_within(Client::new(&base, None).unwrap(), std::time::Duration::from_secs(3)).unwrap();
+        assert!(!server_info_changed(Some(&info1), &info1_again));
+
+        // Server switches from Qwen3.8 (32K) to Qwen4 (64K, vision, tool_writing, system_after_first).
+        phase.store(1, Ordering::SeqCst);
+        let (c2, info2) = described_within(Client::new(&base, None).unwrap(), std::time::Duration::from_secs(3)).unwrap();
+        assert!(server_info_changed(Some(&info1), &info2));
+        assert_eq!(info2.model, "Qwen4-35B-A3B");
+        assert_eq!(info2.context, 65536);
+        assert_eq!(c2.vision, Some(true));
+        assert_eq!(c2.app_role, Some("system"));
+        assert!(c2.tool_writing);
+        assert!(c2.image_digests);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn short_tokens_dropped_paths_prompt_history_and_cut_path() {
+        assert_eq!(short_tokens(0), "0");
+        assert_eq!(short_tokens(650), "650");
+        assert_eq!(short_tokens(1000), "1K");
+        assert_eq!(short_tokens(262_144), "262K");
+
+        let ws = Path::new(r"C:\work\proj");
+        assert_eq!(format_dropped_path(Path::new(r"C:\work\proj\src\main.rs"), ws), "@src\\main.rs ");
+        assert_eq!(format_dropped_path(Path::new(r"C:\work\proj\my docs\a b.txt"), ws), "@\"my docs\\a b.txt\" ");
+        assert_eq!(format_dropped_path(Path::new(r"D:\other folder\x.txt"), ws), "\"D:\\other folder\\x.txt\" ");
+
+        let mut hist = PromptHistory::default();
+        assert_eq!(hist.older(""), None);
+        hist.record("first");
+        hist.record("first");
+        hist.record("second");
+        assert_eq!(hist.entries.len(), 2);
+        // Non-empty draft is never overwritten by Up/Down.
+        assert!(!hist.can_step("typing a long wrapped line"));
+        assert_eq!(hist.older("typing a long wrapped line"), None);
+        // Empty composer recalls history and steps back cleanly.
+        assert_eq!(hist.older("").as_deref(), Some("second"));
+        // Editing a recalled prompt stops history from overwriting the edit.
+        assert!(!hist.can_step("second edited"));
+        assert_eq!(hist.older("second edited"), None);
+        assert_eq!(hist.newer("second edited"), None);
+        // Unmodified recalled prompt keeps stepping normally.
+        assert_eq!(hist.older("second").as_deref(), Some("first"));
+        assert_eq!(hist.older("first").as_deref(), Some("first"));
+        assert_eq!(hist.newer("first").as_deref(), Some("second"));
+        assert_eq!(hist.newer("second").as_deref(), Some(""));
+        assert_eq!(hist.newer(""), None);
+
+        // Verify binary-search cut_path produces the exact longest fitting prefix.
+        let path = r"C:\Users\Ada\Projects\long\nested\directory\file.rs";
+        let cut = crate::render::cut_path(path, &mut |s| s.chars().count() <= 24);
+        assert!(cut.chars().count() <= 24 && cut.ends_with(r"\file.rs") && cut.contains("..."), "{cut}");
+
+        assert!(should_auto_lock(true, true, false, false));
+        assert!(!should_auto_lock(true, true, true, false), "remembered key stays unlocked");
+        assert!(!should_auto_lock(true, true, false, true), "active turn is not interrupted");
+        assert!(!should_auto_lock(false, false, false, false));
+    }
 }
 
 #[cfg(test)]
@@ -21707,5 +22846,99 @@ mod crypt_tests {
         taken.sort();
         assert_eq!(taken, ["conversation-key.json", "conversation-key.json.copy", "for-sandbox", "sessions", "settings.json", "workspace-sids.txt"]);
         assert!(settings::what_remove_leaves(data.path(), None).is_empty());
+    }
+
+    #[test]
+    fn ctrl_wheel_steps_text_size_across_settings_rungs() {
+        assert_eq!(step_text_size(90, false), None);
+        assert_eq!(step_text_size(90, true), Some(100));
+        assert_eq!(step_text_size(100, true), Some(115));
+        assert_eq!(step_text_size(115, true), Some(130));
+        assert_eq!(step_text_size(130, true), None);
+        assert_eq!(step_text_size(130, false), Some(115));
+    }
+
+    #[test]
+    fn corner_mask_pixels_are_symmetric_and_preserve_card_interior() {
+        let r = 8;
+        let page = 0x0010_2030; // COLORREF: R=0x30, G=0x20, B=0x10
+        let px = corner_mask_pixels(r, page);
+        let w = (r * 2) as usize;
+        assert_eq!(px.len(), w * w);
+        // Outer corner (0, 0) is fully opaque page colour (alpha=255, premultiplied BGRA = 0xFF302010).
+        let expected_corner = 0xFF30_2010u32;
+        assert_eq!(px[0], expected_corner);
+        assert_eq!(px[w - 1], expected_corner);
+        assert_eq!(px[(w - 1) * w], expected_corner);
+        assert_eq!(px[w * w - 1], expected_corner);
+        // Innermost pixel of top-left quadrant (r-1, r-1) is inside the rounded card -> alpha=0 (untouched).
+        assert_eq!(px[(r as usize - 1) * w + (r as usize - 1)], 0);
+    }
+
+    #[test]
+    fn approval_diff_lines_formats_apply_patch_edit_and_create_file() {
+        let patch = serde_json::json!({
+            "edits": [{ "path": "src/lib.rs", "old_string": "let a = 1;\nlet b = 2;", "new_string": "let a = 1;\nlet b = 3;" }]
+        }).to_string();
+        let rows = approval_diff_lines("apply_patch", &patch).unwrap();
+        assert_eq!(rows, vec![
+            (RowKind::Hunk, "src/lib.rs".into()),
+            (RowKind::Same, "let a = 1;".into()),
+            (RowKind::Removed, "let b = 2;".into()),
+            (RowKind::Added, "let b = 3;".into()),
+        ]);
+
+        let edit = serde_json::json!({
+            "path": "src/app.rs", "old_string": "old()", "new_string": "new()"
+        }).to_string();
+        let edit_rows = approval_diff_lines("edit", &edit).unwrap();
+        assert_eq!(edit_rows[0], (RowKind::Hunk, "src/app.rs".into()));
+        assert_eq!(edit_rows[1], (RowKind::Removed, "old()".into()));
+        assert_eq!(edit_rows[2], (RowKind::Added, "new()".into()));
+
+        let create = serde_json::json!({ "path": "a.txt", "content": "one\ntwo" }).to_string();
+        let create_rows = approval_diff_lines("create_file", &create).unwrap();
+        assert_eq!(create_rows, vec![
+            (RowKind::Hunk, "a.txt".into()),
+            (RowKind::Added, "one".into()),
+            (RowKind::Added, "two".into()),
+        ]);
+
+        assert!(approval_diff_lines("execute_command", r#"{"command":"dir"}"#).is_none());
+    }
+
+    #[test]
+    fn resolve_edit_resend_turn_matches_last_or_clicked_user_card() {
+        use dogmind_agent::checkpoint::Turn;
+        let mk = |id: u64, title: &str, msg: Option<usize>| Turn { id, at: String::new(), title: title.into(), message: msg, files: Vec::new(), commanded: Vec::new() };
+        let turns = vec![
+            mk(1, "compacted turn", None),
+            mk(2, "first live prompt", Some(2)),
+            mk(3, "second live prompt", Some(5)),
+        ];
+        // /edit targets the last rewindable turn.
+        assert_eq!(resolve_edit_resend_turn(&turns, None, 3, ""), Some(3));
+        // Clicking the 2nd visible user card (index 1 of 3) maps to turn 2.
+        assert_eq!(resolve_edit_resend_turn(&turns, Some(1), 3, "first live"), Some(2));
+        // Clicking the 3rd visible user card (index 2 of 3) maps to turn 3.
+        assert_eq!(resolve_edit_resend_turn(&turns, Some(2), 3, "second live"), Some(3));
+        // Clicking a compacted turn whose index is before rewindable turns returns None.
+        assert_eq!(resolve_edit_resend_turn(&turns, Some(0), 3, "compacted turn"), None);
+    }
+
+    #[test]
+    fn diff_path_in_workspace_rejects_outside_and_parent_traversal() {
+        let root = crate::in_container::tempdir().unwrap();
+        let ws = root.path().join("ws");
+        let outside = root.path().join("outside.txt");
+        std::fs::create_dir_all(&ws).unwrap();
+        let inside = ws.join("inside.txt");
+        std::fs::write(&inside, "a").unwrap();
+        std::fs::write(&outside, "b").unwrap();
+
+        assert!(diff_path_in_workspace(&ws, "inside.txt").is_some());
+        assert!(diff_path_in_workspace(&ws, "../outside.txt").is_none());
+        assert!(diff_path_in_workspace(&ws, &outside.display().to_string()).is_none());
+        assert!(diff_path_in_workspace(&ws, "missing.txt").is_none());
     }
 }

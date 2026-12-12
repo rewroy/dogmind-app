@@ -96,6 +96,7 @@ fn main() {
     }
     let info = client.describe().expect("the server answers");
     client.replay_reasoning = info.straydog;
+    client.reasoning_off = info.reasoning_off;
     client.suppresses_letters = info.suppresses_letters;
     client.tool_writing = info.tool_writing;
     client.image_digests = info.image_digests;
