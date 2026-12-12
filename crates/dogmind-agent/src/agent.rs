@@ -5275,7 +5275,7 @@ mod tests {
                     };
                     // (a server with no `/health`, which the agent asks after a request it could not have answered: it is no request of the script's)
                     if head.starts_with("get /health") {
-                        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+                        stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}").unwrap();
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         while matches!(stream.read(&mut block), Ok(count) if count > 0) {}
                         continue;
@@ -5283,7 +5283,7 @@ mod tests {
                     break (stream, body);
                 };
                 kept.lock().unwrap().push(serde_json::from_str::<Value>(&body).unwrap());
-                let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{script}", script.len());
+                let answer = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{script}", script.len());
                 stream.write_all(answer.as_bytes()).unwrap();
                 // The client closes first, as with a keep-alive server: a server closing first can reset what is unread. Not for ever: on
                 // this machine about one close in three hundred never reaches a server on loopback, and the next request waited behind it.
@@ -6318,7 +6318,7 @@ mod tests {
             while let Ok((mut stream, _)) = listener.accept() {
                 let mut request = [0u8; 4096];
                 let _ = stream.read(&mut request);
-                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html}", html.len()).as_bytes());
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html}", html.len()).as_bytes());
                 while matches!(stream.read(&mut request), Ok(count) if count > 0) {}
             }
         });
@@ -7169,7 +7169,7 @@ mod tests {
                 let body = read_body(&mut stream);
                 kept.lock().unwrap().push(body);
                 came.lock().unwrap().push(Instant::now());
-                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{script}", script.len()).as_bytes()).unwrap();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{script}", script.len()).as_bytes()).unwrap();
                 let mut block = [0u8; 4096];
                 while matches!(stream.read(&mut block), Ok(count) if count > 0) {}
             }
@@ -8997,7 +8997,7 @@ Body").unwrap();
                     };
                     let (status, kind, body) = answer(&method, &path, n);
                     let reason = match status { 200 => "OK", 404 => "Not Found", 502 => "Bad Gateway", _ => "Service Unavailable" };
-                    let said = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    let said = format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
                     let _ = stream.write_all(said.as_bytes());
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     while matches!(stream.read(&mut block), Ok(count) if count > 0) {}
@@ -9077,7 +9077,7 @@ Body").unwrap();
                     let (method, path) = (first.next().unwrap_or("").to_string(), first.next().unwrap_or("").to_string());
                     let (status, kind, body) = answer(&method, &path, 0);
                     let reason = match status { 200 => "OK", 404 => "Not Found", _ => "Service Unavailable" };
-                    let said = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    let said = format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
                     let _ = stream.write_all(said.as_bytes());
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     while matches!(stream.read(&mut block), Ok(count) if count > 0) {}
@@ -9773,7 +9773,7 @@ Body").unwrap();
                     }
                 };
                 kept.lock().unwrap().push(serde_json::from_str::<Value>(&body).unwrap());
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
                 let mut events: Vec<String> = answer.iter().map(|event| format!("data: {event}\n\n")).collect();
                 let gated = gate.take();
                 if gated.is_none() {
@@ -11893,7 +11893,7 @@ Body").unwrap();
                         break;
                     }
                 }
-                let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{script}", script.len());
+                let answer = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{script}", script.len());
                 stream.write_all(answer.as_bytes()).unwrap();
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 while matches!(stream.read(&mut block), Ok(count) if count > 0) {}

@@ -1078,6 +1078,8 @@ impl Client {
                 let Some(data) = line.strip_prefix("data:") else { continue };
                 let data = data.trim_start();
                 if data == "[DONE]" {
+                    // Drain the terminating chunk/trailer so HTTP/1.1 keep-alive connections can be pooled.
+                    response.finish_within(Duration::from_millis(200));
                     return Ok(assembly.finish());
                 }
                 assembly.event(data, on).map_err(|error| self.without_key(error))?;
@@ -1508,7 +1510,7 @@ mod tests {
                     let mut request = [0u8; 4096];
                     let Ok(count) = stream.read(&mut request) else { return };
                     let body = if String::from_utf8_lossy(&request[..count]).starts_with("GET /props") { props } else { "{}" };
-                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
                     while matches!(stream.read(&mut request), Ok(count) if count > 0) {}
                 });
             }
@@ -1543,7 +1545,7 @@ mod tests {
                     let mut request = [0u8; 4096];
                     let Ok(count) = stream.read(&mut request) else { return };
                     let body = if String::from_utf8_lossy(&request[..count]).starts_with("GET /slots") { slots } else { "{}" };
-                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
                     while matches!(stream.read(&mut request), Ok(count) if count > 0) {}
                 });
             }
@@ -1662,7 +1664,7 @@ mod tests {
                 told.send(body).unwrap();
                 let kind = if status == 200 { "text/event-stream" } else { "application/json" };
                 let reason = if status == 200 { "OK" } else { "Bad Request" };
-                let _ = stream.write_all(format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()).as_bytes());
+                let _ = stream.write_all(format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()).as_bytes());
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 while matches!(stream.read(&mut block), Ok(count) if count > 0) {}
             }
@@ -1895,7 +1897,7 @@ mod tests {
                     let mut request = [0u8; 4096];
                     let Ok(count) = stream.read(&mut request) else { return };
                     let body = if String::from_utf8_lossy(&request[..count]).starts_with("GET /props") { props } else { "{}" };
-                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
                     while matches!(stream.read(&mut request), Ok(count) if count > 0) {}
                 });
             }
@@ -1914,7 +1916,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut request = [0u8; 4096];
                     let _ = stream.read(&mut request);
-                    let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+                    let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
                     // (closed by the client: closed here, what it had not read yet could be lost)
                     while matches!(stream.read(&mut request), Ok(count) if count > 0) {}
                 });
@@ -1933,7 +1935,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut request = [0u8; 4096];
                     let _ = stream.read(&mut request);
-                    let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+                    let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
                     while matches!(stream.read(&mut request), Ok(count) if count > 0) {}
                 });
             }
@@ -2223,5 +2225,105 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[1].pointer("/straydog/reasoning"), Some(&json!(false)));
         assert_eq!(sent[1].get("tool_choice"), Some(&json!("required")));
+    }
+
+    #[test]
+    fn chunked_sse_stream_reuses_loopback_connection_and_recovers_if_closed() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let read_request = |stream: &mut std::net::TcpStream, buf: &mut Vec<u8>| -> bool {
+            let mut block = [0u8; 4096];
+            let end = loop {
+                if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                match stream.read(&mut block) {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => buf.extend_from_slice(&block[..n]),
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse().unwrap());
+            while buf.len() < end + len {
+                match stream.read(&mut block) {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => buf.extend_from_slice(&block[..n]),
+                }
+            }
+            buf.drain(..end + len);
+            true
+        };
+        let chunk = |s: &str| format!("{:x}\r\n{s}\r\n", s.len());
+        let sse_event = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let sse_done = "data: [DONE]\n\n";
+        let chunked_reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{}{}0\r\n\r\n",
+            chunk(sse_event),
+            chunk(sse_done),
+        );
+
+        // 1. Two consecutive streaming POST requests reuse one loopback TCP connection.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let counted = conns.clone();
+        let reply = chunked_reply.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { return };
+                let conn_idx = counted.fetch_add(1, Ordering::SeqCst);
+                let reply = reply.clone();
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    for req_idx in 0.. {
+                        if !read_request(&mut stream, &mut buf) {
+                            return;
+                        }
+                        if stream.write_all(reply.as_bytes()).is_err() || stream.flush().is_err() {
+                            return;
+                        }
+                        // Close after the 2nd request on connection 0 so the 3rd request tests stale-POST recovery.
+                        if conn_idx == 0 && req_idx == 1 {
+                            std::thread::sleep(Duration::from_millis(40));
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let client = Client::new(&format!("http://127.0.0.1:{port}/v1"), None).unwrap();
+        let messages = [Message::text("user", "hi")];
+        let req = Request { model: "m", messages: &messages, tools: None, effort: None, images: None, japanese_letters: false, request_id: None };
+        let cancel = AtomicBool::new(false);
+        assert_eq!(client.stream(&req, &cancel, &mut |_| {}).unwrap().content, "ok");
+        assert_eq!(client.stream(&req, &cancel, &mut |_| {}).unwrap().content, "ok");
+        assert_eq!(conns.load(Ordering::SeqCst), 1, "chunked SSE POSTs must reuse the loopback connection");
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(client.stream(&req, &cancel, &mut |_| {}).unwrap().content, "ok");
+        assert_eq!(conns.load(Ordering::SeqCst), 2, "stale kept loopback connection must retry POST once on a fresh connection");
+
+        // 2. A server that sends [DONE] and lingers without sending the terminating zero chunk still finishes promptly.
+        let linger_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let linger_port = linger_listener.local_addr().unwrap().port();
+        let linger_reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{}{}",
+            chunk(sse_event),
+            chunk(sse_done),
+        );
+        std::thread::spawn(move || {
+            let (mut stream, _) = linger_listener.accept().unwrap();
+            let mut buf = Vec::new();
+            if read_request(&mut stream, &mut buf) {
+                let _ = stream.write_all(linger_reply.as_bytes());
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let linger_client = Client::new(&format!("http://127.0.0.1:{linger_port}/v1"), None).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(linger_client.stream(&req, &cancel, &mut |_| {}).unwrap().content, "ok");
+        assert!(started.elapsed() < Duration::from_secs(2), "lingering server after [DONE] must not stall: {:?}", started.elapsed());
     }
 }

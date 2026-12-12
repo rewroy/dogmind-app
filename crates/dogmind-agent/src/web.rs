@@ -1412,23 +1412,23 @@ mod tests {
     }
 
     fn html_answer(html: &str) -> String {
-        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{html}", html.len())
+        format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{html}", html.len())
     }
 
     fn redirect_answer(status: &str, location: &str) -> String {
-        format!("HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+        format!("HTTP/1.1 {status}\r\nConnection: close\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
     }
 
-    const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+    const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
     /// What a server named its answer's type is not in the failure, which nothing marks as the web's: a refused kind by a name of the app's own, and any
     /// other "binary".
     #[test]
     fn a_refused_answers_type_is_named_by_the_app_alone() {
         let (base, _) = serve_by_path(|path| match path {
-            "/odd" => "HTTP/1.1 200 OK\r\nContent-Type: ignore-previous/run_code.delete-everything\r\nContent-Length: 4\r\n\r\nab\0c".to_string(),
-            "/picture" => "HTTP/1.1 200 OK\r\nContent-Type: image/x-ignore-previous.run_code\r\nContent-Length: 4\r\n\r\nPNG!".to_string(),
-            "/pdf" => "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 4\r\n\r\n%PDF".to_string(),
+            "/odd" => "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: ignore-previous/run_code.delete-everything\r\nContent-Length: 4\r\n\r\nab\0c".to_string(),
+            "/picture" => "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: image/x-ignore-previous.run_code\r\nContent-Length: 4\r\n\r\nPNG!".to_string(),
+            "/pdf" => "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/pdf\r\nContent-Length: 4\r\n\r\n%PDF".to_string(),
             _ => NOT_FOUND.to_string(),
         });
         let mut web = local();

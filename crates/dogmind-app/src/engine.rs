@@ -2479,7 +2479,7 @@ mod tests {
                         Health::Loading(progress) => json!({"status": "loading", "progress": progress}).to_string(),
                         _ => json!({"status": "ok"}).to_string(),
                     };
-                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
                     // (the client closes first)
                     while matches!(stream.read(&mut block), Ok(count) if count > 0) {}
                 });

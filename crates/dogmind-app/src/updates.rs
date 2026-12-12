@@ -1192,7 +1192,7 @@ mod tests {
     }
 
     fn with_length(status: &str, body: &str) -> String {
-        format!("HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}", body.len())
     }
 
     #[test]
@@ -1584,14 +1584,14 @@ mod tests {
             });
         match asked {
             None => {
-                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\n\r\n").as_bytes());
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\n\r\n").as_bytes());
                 body.write(stream, 0, total);
                 sent.fetch_add(total, Ordering::Relaxed);
             }
             Some((from, to)) if from < total => {
                 let to = to.map_or(total - 1, |to| to.min(total - 1));
                 let said = if fault == Fault::WrongRange { (from + 1, to + 1) } else { (from, to) };
-                let _ = stream.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n\r\n", said.0, said.1, to - from + 1).as_bytes());
+                let _ = stream.write_all(format!("HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes {}-{}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n\r\n", said.0, said.1, to - from + 1).as_bytes());
                 let until = if fault == Fault::Short { from + (to - from + 1) / 2 } else { to + 1 };
                 body.write(stream, from, until);
                 sent.fetch_add(until - from, Ordering::Relaxed);
@@ -1600,7 +1600,7 @@ mod tests {
                 }
             }
             Some(_) => {
-                let _ = stream.write_all(format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\n\r\n").as_bytes());
+                let _ = stream.write_all(format!("HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\n\r\n").as_bytes());
             }
         }
     }
@@ -1738,13 +1738,13 @@ mod tests {
 
     /// A whole answer: 200 and these bytes, with their length.
     fn file_answer(bytes: &[u8]) -> Answer {
-        let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", bytes.len()).into_bytes();
+        let mut answer = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", bytes.len()).into_bytes();
         answer.extend_from_slice(bytes);
         Answer::Whole(answer)
     }
 
     fn redirect_to(location: &str) -> Answer {
-        Answer::Whole(format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n").into_bytes())
+        Answer::Whole(format!("HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n").into_bytes())
     }
 
     /// What is in a folder, by name.
@@ -2592,7 +2592,7 @@ mod tests {
             scene.assert_fetched_whole(scene.obtain(&server, &setup));
         }
         // a server that has no such range to give
-        let server = scene.server(Answer::Whole(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n".to_vec()), Answer::Ranged(Body::Bytes(scene.parts_bytes.clone()), Fault::None));
+        let server = scene.server(Answer::Whole(b"HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()), Answer::Ranged(Body::Bytes(scene.parts_bytes.clone()), Fault::None));
         let setup = scene.setup(&server);
         assert_eq!(scene.assembled(&server, &setup), Err(ranges::Not::Because(ranges::NOT_FETCHED)));
     }

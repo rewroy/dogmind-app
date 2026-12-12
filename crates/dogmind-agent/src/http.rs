@@ -1,7 +1,8 @@
 //! HTTP/1.1 over a socket, with the system's TLS for `https`, read so that a cancel can end a request at any moment. A
 //! request that ends early closes its connection, and that is what stops a server generating: Straydog hears nothing else,
-//! and a client that only stops reading holds up its next request for 30 s and more. An `https` connection whose answer was
-//! read to its end is kept for the next request to that server ([`KEPT_FOR`]).
+//! and a client that only stops reading holds up its next request for 30 s and more. An `https` connection, or a plain one
+//! to a loopback IP address (`127.0.0.0/8` or `::1`), whose answer was read to its end is kept for the next request to that
+//! server ([`KEPT_FOR`]).
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
@@ -28,20 +29,11 @@ struct Kept {
 
 static KEPT: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
 
-// Plain connections are kept too, on a test's own thread: its servers have no certificate.
-#[cfg(test)]
-thread_local! {
-    static KEEP_PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether a connection for `url` is kept after its answer: an `https` one. A plain one is to this machine's Straydog, where a connection costs
-/// nothing, or through what reads plain HTTP on the way and resets it (`request_at`).
+/// Whether a connection for `url` is kept after its answer: an `https` one, or a plain one to a loopback IP address (`127.0.0.0/8` or `::1`),
+/// where a new local TCP connection's first send can be delayed ~200 ms by local network filters on Windows. Plain connections to non-loopback
+/// hosts are still not kept (intermediaries on the way may read plain HTTP and reset them: `request_at`).
 fn kept_for_url(url: &Url) -> bool {
-    #[cfg(test)]
-    if KEEP_PLAIN.with(std::cell::Cell::get) {
-        return true;
-    }
-    url.tls
+    url.tls || url.host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn server_of(url: &Url) -> String {
@@ -945,6 +937,27 @@ impl Response<'_> {
         }
     }
 
+    /// Reads through any remaining framing after a logical end-of-stream (such as a chunked SSE stream's terminating zero chunk)
+    /// within `within` so a keepable connection can be returned to the pool, without blocking long or failing the completed answer
+    /// if the server lingers.
+    pub fn finish_within(&mut self, within: Duration) {
+        if self.whole || !self.keepable || self.keep_for.is_none() || self.lost || self.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        const MAX_TRAIL: usize = 4096;
+        let prev = self.deadline;
+        let limit = Instant::now() + within;
+        self.deadline = Some(prev.map_or(limit, |old| old.min(limit)));
+        let mut drained = 0usize;
+        while let Ok(Some(bytes)) = self.next() {
+            drained += bytes.len();
+            if drained > MAX_TRAIL {
+                break;
+            }
+        }
+        self.deadline = prev;
+    }
+
     /// The whole answer, as text, no larger than [`MOST_TEXT`]: a server that sends on and on with no end is not kept in memory for it.
     pub fn text(&mut self) -> Result<String, Failure> {
         self.text_within(MOST_TEXT)
@@ -1099,28 +1112,123 @@ pub(crate) mod tests {
         (Url { tls: false, host: "127.0.0.1".into(), port, path: "/".into() }, taken)
     }
 
+    #[test]
+    fn kept_for_url_keeps_https_and_loopback_ips_only() {
+        for kept in [
+            "https://api.openai.com/v1/chat/completions",
+            "https://198.51.100.10:8080/v1",
+            "http://127.0.0.1:18570/v1/chat/completions",
+            "http://127.1.2.3:8080/v1",
+            "http://[::1]:18570/v1/chat/completions",
+        ] {
+            let url = Url::parse(kept).unwrap();
+            assert!(kept_for_url(&url), "expected kept: {kept}");
+        }
+        for not_kept in [
+            "http://198.51.100.10:8080/v1/chat/completions",
+            "http://example.com/v1",
+            "http://localhost:18570/v1",
+            "http://10.0.0.5:8080/v1",
+        ] {
+            let url = Url::parse(not_kept).unwrap();
+            assert!(!kept_for_url(&url), "expected not kept: {not_kept}");
+        }
+    }
+
     /// A connection whose answer was read to its end is kept for its server's next request, a chunked one's to its last chunk and what follows it, and a POST
     /// goes on it as a GET does. One whose answer was left unread, or whose server said to close it, is not; nor is one the server closed meanwhile, whose
     /// request goes once more on a new connection, as it never reached its server. A kept connection that went quiet and then closed is not asked again:
     /// its server may have taken the request.
     #[test]
     fn a_connection_read_to_its_end_is_kept_for_the_next_request_to_its_server() {
-        KEEP_PLAIN.with(|keep| keep.set(true));
         let cancel = AtomicBool::new(false);
         let get = |url: &Url| request("GET", url, &[], None, Duration::from_secs(5), &cancel).and_then(|mut response| response.text());
         let post = |url: &Url| request("POST", url, &[], Some("{}"), Duration::from_secs(5), &cancel).and_then(|mut response| response.text());
         let now = Duration::ZERO;
-        // (kept: three requests, a GET, a POST and a chunked answer, on one connection)
+        // (kept: four requests, a GET, a POST and a chunked answer, on one plain loopback connection)
         let (url, taken) = keep_alive_server(move |_, request| match request {
             2 => (&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-After: 1\r\n\r\n"[..], now, false),
             _ => (&b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"[..], now, false),
         });
         assert_eq!((get(&url).unwrap(), post(&url).unwrap(), get(&url).unwrap(), get(&url).unwrap()), ("ok".into(), "ok".into(), "ok".into(), "ok".into()));
         assert_eq!(taken.load(Ordering::SeqCst), 1, "all four on one connection");
-        // (closed by its server after its answer: the next request goes on a new connection, once, and is answered)
+        // (closed by its server after its answer: the next POST goes on a new connection, once, and is answered)
         let (url, taken) = keep_alive_server(move |_, _| (&b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"[..], now, true));
         assert_eq!((post(&url).unwrap(), post(&url).unwrap()), ("ok".into(), "ok".into()));
         assert_eq!(taken.load(Ordering::SeqCst), 2);
+        // (closed by its server silently while idle between requests: a POST on the stale kept connection retries once on a fresh one)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stale_taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stale_counted = stale_taken.clone();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (conn, stream) in listener.incoming().take(2).enumerate() {
+                let mut stream = stream.unwrap();
+                stale_counted.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                let _ = stream.flush();
+                if conn == 0 {
+                    // Wait briefly so the client finishes reading and pools the connection, then close it from the server side.
+                    std::thread::sleep(Duration::from_millis(40));
+                    let _ = stream.shutdown(Shutdown::Both);
+                    drop(stream);
+                    let _ = closed_tx.send(());
+                } else {
+                    while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+                }
+            }
+        });
+        let stale_url = Url { tls: false, host: "127.0.0.1".into(), port, path: "/".into() };
+        assert_eq!(post(&stale_url).unwrap(), "ok");
+        closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(post(&stale_url).unwrap(), "ok");
+        assert_eq!(stale_taken.load(Ordering::SeqCst), 2, "stale kept POST retried on a new connection");
+        // (IPv6 loopback ::1 is also kept when available)
+        if let Ok(listener6) = TcpListener::bind("[::1]:0") {
+            let port6 = listener6.local_addr().unwrap().port();
+            let taken6 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted6 = taken6.clone();
+            std::thread::spawn(move || {
+                for stream in listener6.incoming().take(2) {
+                    let Ok(mut stream) = stream else { return };
+                    counted6.fetch_add(1, Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        let mut asked = Vec::new();
+                        loop {
+                            let end = loop {
+                                if let Some(at) = asked.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break at + 4;
+                                }
+                                let mut block = [0u8; 4096];
+                                match stream.read(&mut block) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => asked.extend_from_slice(&block[..n]),
+                                }
+                            };
+                            let head = String::from_utf8_lossy(&asked[..end]).to_ascii_lowercase();
+                            let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse().unwrap());
+                            while asked.len() < end + len {
+                                let mut block = [0u8; 4096];
+                                match stream.read(&mut block) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => asked.extend_from_slice(&block[..n]),
+                                }
+                            }
+                            asked.drain(..end + len);
+                            if stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            let url6 = Url { tls: false, host: "::1".into(), port: port6, path: "/".into() };
+            assert_eq!((post(&url6).unwrap(), post(&url6).unwrap()), ("ok".into(), "ok".into()));
+            assert_eq!(taken6.load(Ordering::SeqCst), 1, "::1 loopback reused one connection");
+        }
         // (an answer left unread, and one whose server says to close: neither connection is kept)
         let (url, taken) = keep_alive_server(move |connection, _| match connection {
             0 => (&b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlong"[..], now, false),
@@ -1138,7 +1246,6 @@ pub(crate) mod tests {
         assert_eq!(post(&url).unwrap(), "ok");
         assert!(post(&url).is_err(), "a request its server may have taken is not made twice");
         assert_eq!(taken.load(Ordering::SeqCst), 1);
-        KEEP_PLAIN.with(|keep| keep.set(false));
     }
 
     /// What a server wrote is not in a failure: a page's server is anyone's, and a failure reaches the model with nothing to mark it as the web's, as a
