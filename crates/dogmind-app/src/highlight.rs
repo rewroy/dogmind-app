@@ -23,21 +23,24 @@ const C_LIKE: &[&str] = &[
     "abstract", "async", "await", "bool", "break", "case", "catch", "char", "class", "const", "constexpr", "continue", "default", "defer", "delete", "do", "double", "else", "enum", "export", "extends", "extern", "false", "final", "finally", "float", "fn", "for", "from", "func", "function", "go", "if", "impl", "implements", "import", "in", "include", "instanceof", "int", "interface", "let", "long", "map", "match", "mod", "move", "mut", "namespace", "new", "nil", "null", "of", "override", "package", "private", "protected", "pub", "public", "return", "self", "short", "signed", "sizeof", "static", "struct", "super", "switch", "template", "this", "throw", "trait", "true", "try", "type", "typedef", "typeof", "undefined", "union", "unsafe", "unsigned", "use", "using", "var", "virtual", "void", "where", "while", "yield",
 ];
 const PYTHON: &[&str] = &["False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "self", "try", "while", "with", "yield"];
+const RUBY: &[&str] = &["BEGIN", "END", "alias", "and", "begin", "break", "case", "class", "def", "defined?", "do", "else", "elsif", "end", "ensure", "false", "for", "if", "in", "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "return", "self", "super", "then", "true", "undef", "unless", "until", "when", "while", "yield"];
+const DATA_KEYWORDS: &[&str] = &["true", "false", "null", "nil", "yes", "no"];
 const SHELL: &[&str] = &["case", "do", "done", "elif", "else", "esac", "exit", "export", "fi", "for", "function", "if", "in", "local", "return", "then", "until", "while", "foreach", "param", "try", "catch", "throw"];
 const SQL: &[&str] = &["add", "alter", "and", "as", "asc", "by", "create", "delete", "desc", "distinct", "drop", "from", "group", "having", "index", "insert", "into", "is", "join", "key", "left", "limit", "not", "null", "on", "or", "order", "primary", "right", "select", "set", "table", "union", "update", "values", "where"];
 
 fn rules_of(language: &str) -> Option<Rules> {
     let c_like = || Rules { keywords: C_LIKE, line_comments: &["//"], block_comment: Some(("/*", "*/")), any_case: false };
-    let plain = |comments: &'static [&'static str]| Rules { keywords: &[], line_comments: comments, block_comment: None, any_case: false };
+    let data = |comments: &'static [&'static str]| Rules { keywords: DATA_KEYWORDS, line_comments: comments, block_comment: None, any_case: false };
     Some(match language {
         "rust" | "rs" | "c" | "h" | "cpp" | "c++" | "hpp" | "cc" | "cs" | "csharp" | "java" | "go" | "golang" | "kotlin" | "kt" | "swift" | "js" | "javascript" | "jsx" | "ts" | "typescript" | "tsx" | "scala" | "dart" | "php" => c_like(),
         "html" | "htm" | "xml" | "svg" => Rules { keywords: &[], line_comments: &[], block_comment: Some(("<!--", "-->")), any_case: false },
-        "css" | "scss" => Rules { keywords: &[], line_comments: &[], block_comment: Some(("/*", "*/")), any_case: false },
-        "python" | "py" | "python3" | "ruby" | "rb" => Rules { keywords: PYTHON, line_comments: &["#"], block_comment: None, any_case: false },
+        "css" | "scss" => Rules { keywords: &["important", "inherit", "initial", "unset", "none", "auto", "flex", "grid", "block", "inline", "solid"], line_comments: &[], block_comment: Some(("/*", "*/")), any_case: false },
+        "python" | "py" | "python3" => Rules { keywords: PYTHON, line_comments: &["#"], block_comment: None, any_case: false },
+        "ruby" | "rb" => Rules { keywords: RUBY, line_comments: &["#"], block_comment: None, any_case: false },
         "bash" | "sh" | "shell" | "zsh" | "powershell" | "ps1" | "pwsh" => Rules { keywords: SHELL, line_comments: &["#"], block_comment: None, any_case: true },
         "sql" => Rules { keywords: SQL, line_comments: &["--"], block_comment: Some(("/*", "*/")), any_case: true },
-        "json" | "jsonc" => plain(&["//"]),
-        "toml" | "yaml" | "yml" | "ini" | "conf" | "dockerfile" | "makefile" | "make" => plain(&["#"]),
+        "json" | "jsonc" => data(&["//"]),
+        "toml" | "yaml" | "yml" | "ini" | "conf" | "dockerfile" | "makefile" | "make" => data(&["#"]),
         _ => return None,
     })
 }
@@ -194,5 +197,16 @@ mod tests {
         let line = kinds("fn f<'a>(x: &'a str) -> &'a str", "rust");
         assert!(line.iter().all(|(_, kind)| *kind != Kind::Text), "{line:?}");
         assert_eq!(kinds("let c = 'x';", "rust").iter().filter(|(_, kind)| *kind == Kind::Text).count(), 1);
+    }
+
+    #[test]
+    fn ruby_json_yaml_and_css_use_their_own_keywords() {
+        let rb = kinds("module Foo; end # doc", "ruby");
+        assert_eq!(rb[0], ("module".to_string(), Kind::Keyword));
+        assert!(rb.contains(&("end".to_string(), Kind::Keyword)));
+        assert_eq!(kinds("lambda", "ruby"), vec![("lambda".to_string(), Kind::Plain)]);
+        assert_eq!(kinds("{\"ok\": true, \"n\": null}", "json").iter().filter(|(_, k)| *k == Kind::Keyword).count(), 2);
+        assert_eq!(kinds("enabled: false # yaml", "yaml").iter().filter(|(_, k)| *k == Kind::Keyword).count(), 1);
+        assert_eq!(kinds("display: flex !important;", "css").iter().filter(|(_, k)| *k == Kind::Keyword).count(), 2);
     }
 }

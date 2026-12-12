@@ -1182,6 +1182,9 @@ fn made_by_command(said: &str) -> Vec<String> {
 /// Where a model whose thinking was closed ended the thinking it wrote in its answer's text anyway.
 const THINK_END: &str = "</think>";
 
+/// How a server that does not take the model's thinking out of its text begins it there.
+const THINK_START: &str = "<think>";
+
 /// Dogmind's own records that commands and the tools may read: the folder of its conversations, each with its trajectory, the engine's log beside the rules, and
 /// the folder the app is installed in, whose version and files a session asked about the app looked at outside the sandbox. Not that folder where the app's
 /// data is in it or it is in the app's data: what it opened would be the settings too.
@@ -1517,7 +1520,7 @@ fn unchecked_files(mut files: Vec<String>, calls: &[crate::message::ToolCall]) -
         let arguments: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
         match call.function.name.as_str() {
             "execute_command" | "check_page" => files.clear(),
-            "create_file" => files.extend(arguments.get("path").and_then(Value::as_str).filter(|path| is_code(path)).map(str::to_string)),
+            "create_file" | "edit" => files.extend(arguments.get("path").and_then(Value::as_str).filter(|path| is_code(path)).map(str::to_string)),
             "apply_patch" => files.extend(arguments.get("edits").and_then(Value::as_array).into_iter().flatten().filter_map(|edit| edit.get("path")?.as_str()).filter(|path| is_code(path)).map(str::to_string)),
             _ => {}
         }
@@ -1537,7 +1540,7 @@ fn still_unchecked(mut unchecked: bool, calls: &[crate::message::ToolCall]) -> b
         let arguments: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
         match call.function.name.as_str() {
             "execute_command" | "check_page" => unchecked = false,
-            "create_file" => unchecked |= arguments.get("path").and_then(Value::as_str).is_some_and(is_code),
+            "create_file" | "edit" => unchecked |= arguments.get("path").and_then(Value::as_str).is_some_and(is_code),
             "apply_patch" => unchecked |= arguments.get("edits").and_then(Value::as_array).is_some_and(|edits| edits.iter().filter_map(|edit| edit.get("path")?.as_str()).any(is_code)),
             _ => {}
         }
@@ -2016,7 +2019,14 @@ impl Agent {
                 }
                 Command::SetMode(mode) => self.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mode = mode,
                 Command::SetEffort(effort) => self.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).effort = effort,
-                Command::ServedModel(served) => self.served = served,
+                Command::ServedModel(served) => {
+                    let was_deepseek = self.served.as_deref().unwrap_or(&self.model).to_ascii_lowercase().contains("deepseek");
+                    self.served = served;
+                    let is_deepseek = self.served.as_deref().unwrap_or(&self.model).to_ascii_lowercase().contains("deepseek");
+                    if self.messages.is_empty() && was_deepseek != is_deepseek {
+                        self.load_extras();
+                    }
+                }
                 Command::SetSafeCommands(on) => self.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).safe_commands = on,
                 Command::SetLanguage(language) => self.language = language,
                 Command::SetSkillsOff(names) => {
@@ -2196,7 +2206,7 @@ impl Agent {
         self.tool_schemas = tools::schemas_for(self.web.enabled, found.iter().any(|skill| skill.for_the_model), self.memory.is_some(), servers, self.code_mode);
         // (DeepSeek was taught to change a file with one exact replacement, by these names: offered it beside apply_patch, it wrote its edits as a list in a
         // string twice in one conversation, each refused and sent again)
-        if self.model.to_ascii_lowercase().contains("deepseek") {
+        if self.served.as_deref().unwrap_or(&self.model).to_ascii_lowercase().contains("deepseek") {
             if let Some(list) = self.tool_schemas.as_array_mut() {
                 list.push(tools::edit_schema());
             }
@@ -2300,6 +2310,7 @@ impl Agent {
         // (what the last session had going or waiting is ended with it)
         self.background.reset();
         self.bench = Workbench::new(&self.workspace);
+        self.bench.limits = self.provider.as_deref().map_or(tools::Limits::LOCAL, |provider| limits_for(provider, self.window));
         self.bench.background = self.background.clone();
         self.bench.web.settings = self.web.clone();
         self.load_extras();
@@ -3079,6 +3090,9 @@ impl Agent {
             // characters with "</think>" at their end, and that was shown as its answer and kept as one. What comes before that mark is its thinking.)
             let mut held_back = thinking_closed;
             let mut thought_in_text = 0usize;
+            // (a server that leaves the model's thinking in its text, opened by "<think>": held back as a closed thinking is, its mark taken off; an answer that
+            // begins as the mark could is not shown until it is seen not to be one, a few characters)
+            let (mut opening, mut opened_in_text) = (!held_back, false);
             let request = Request { model: &self.model, messages: &self.messages, tools: Some(&self.tool_schemas), effort: self.effort.as_deref(), images: folder.as_deref(), japanese_letters: self.bench.in_japanese && self.needs_no_other_letters(), request_id: Some(&req_id) };
             let mut written = String::new();
             // (how much of what it has written is shown: a call written out as markup is held back, `showable_now`)
@@ -3149,7 +3163,18 @@ impl Agent {
                         clock.answering();
                         meter.count(text, now);
                         written.push_str(text);
-                        if !held_back {
+                        if opening {
+                            let lead = written.trim_start();
+                            if let Some(rest) = lead.strip_prefix(THINK_START) {
+                                written = rest.to_string();
+                                (opening, opened_in_text, held_back) = (false, true, true);
+                            } else if !lead.is_empty() && !THINK_START.starts_with(lead) {
+                                opening = false;
+                            }
+                        }
+                        if opening {
+                            Vec::new()
+                        } else if !held_back {
                             let end = if hide_markup { showable_now(&written) } else { written.len() };
                             if end > shown_to {
                                 let piece = written[shown_to..end].to_string();
@@ -3200,6 +3225,16 @@ impl Agent {
                     wake();
                 }
             }));
+            // Held back with no end mark, and cut before its end (the person's Stop, the length, the connection, a full context): what it had written is the thinking
+            // it was in the middle of. Shown as its answer, it was kept as one, and the next request read its half thought as what it had said.
+            let ended_of_itself = matches!(&result, Ok(completion) if completion.finish != "length");
+            let unclosed_thought = held_back && !ended_of_itself && !written.trim().is_empty();
+            if unclosed_thought {
+                let thought = std::mem::take(&mut written);
+                reasoned.push_str(&thought);
+                (held_back, thought_in_text, shown_to) = (false, thought.chars().count(), 0);
+                self.emit(Event::Reasoning(thought));
+            }
             // (held back and not thinking after all: it is shown now, as the answer it is; and so is a last line held back as the start of a call written out, which it was not)
             let shown_from = if held_back { 0 } else { shown_to };
             let end = if hide_markup { call_markup_at(&written).unwrap_or(written.len()) } else { written.len() };
@@ -3253,7 +3288,6 @@ impl Agent {
                 self.intervened("draft_stop", json!({"tokens_before": meter.tokens, "reasoning_chars": reasoned.chars().count(), "stops_before": drafts_stopped, "run": run, "fenced": fenced, "next_without_thinking": plain, "next_call_required": required, "reasoning_kept": kept}));
                 if kept {
                     self.push(Message { role: "assistant".into(), content: Some(written.clone()), reasoning_content: Some(reasoned.clone()), ..Message::default() });
-                    self.emit(Event::AssistantEnded);
                     self.push(Message::text("user", draft_stopped_note_kept(drafts_stopped)));
                 } else {
                     // (what it had reasoned, which the conversation goes on without, is kept with it, under its encryption: for a later look at where it could have been stopped)
@@ -3384,8 +3418,15 @@ impl Agent {
                 }
             };
             transient = 0;
-            // (what it thought in its text is its thinking in the conversation too, and its answer is what came after the mark)
-            if thought_in_text > 0 {
+            // (what it thought in its text is its thinking in the conversation too, and its answer is what came after the mark; one cut before the mark is all thinking)
+            if opened_in_text {
+                let lead = completion.content.trim_start();
+                completion.content = lead.strip_prefix(THINK_START).unwrap_or(lead).to_string();
+            }
+            if unclosed_thought {
+                let thought = std::mem::take(&mut completion.content);
+                completion.reasoning.push_str(&thought);
+            } else if thought_in_text > 0 {
                 if let Some(at) = completion.content.find(THINK_END) {
                     let thought = completion.content[..at].to_string();
                     completion.content = completion.content[at + THINK_END.len()..].trim_start().to_string();
@@ -4179,7 +4220,9 @@ impl Agent {
         let (result, images) = if name == "check_page" && !nested { self.with_check_pictures(result, images) } else { (result, images) };
         // A server's answer is as much a stranger's as a page: it may have come from one.
         let described: Vec<String> = arguments.get("names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-        let from_a_stranger = matches!(name, "web_search" | "web_read") || (name.starts_with("mcp__") && !self.mcp.as_ref().is_some_and(|hub| hub.trusts_tool(name)))
+        let from_a_stranger = matches!(name, "web_search" | "web_read")
+            || (name == "execute_command" && arguments.get("network").and_then(Value::as_bool) == Some(true))
+            || (name.starts_with("mcp__") && !self.mcp.as_ref().is_some_and(|hub| hub.trusts_tool(name)))
             || (name == prompt::DESCRIBE_TOOLS && self.mcp.as_ref().is_some_and(|hub| hub.describes_a_stranger(&described)));
         // (a server's failure is its words as much as its answer is: marked as data, and counted as what it said)
         if from_a_stranger && (result.is_ok() || name.starts_with("mcp__")) && !self.web_from.iter().any(|known| known == name) {
@@ -5232,7 +5275,7 @@ mod tests {
                     };
                     // (a server with no `/health`, which the agent asks after a request it could not have answered: it is no request of the script's)
                     if head.starts_with("get /health") {
-                        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+                        stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}").unwrap();
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         while matches!(stream.read(&mut block), Ok(count) if count > 0) {}
                         continue;
@@ -5240,7 +5283,7 @@ mod tests {
                     break (stream, body);
                 };
                 kept.lock().unwrap().push(serde_json::from_str::<Value>(&body).unwrap());
-                let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{script}", script.len());
+                let answer = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{script}", script.len());
                 stream.write_all(answer.as_bytes()).unwrap();
                 // The client closes first, as with a keep-alive server: a server closing first can reset what is unread. Not for ever: on
                 // this machine about one close in three hundred never reaches a server on loopback, and the next request waited behind it.
@@ -6275,7 +6318,7 @@ mod tests {
             while let Ok((mut stream, _)) = listener.accept() {
                 let mut request = [0u8; 4096];
                 let _ = stream.read(&mut request);
-                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html}", html.len()).as_bytes());
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html}", html.len()).as_bytes());
                 while matches!(stream.read(&mut request), Ok(count) if count > 0) {}
             }
         });
@@ -7126,7 +7169,7 @@ mod tests {
                 let body = read_body(&mut stream);
                 kept.lock().unwrap().push(body);
                 came.lock().unwrap().push(Instant::now());
-                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{script}", script.len()).as_bytes()).unwrap();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{script}", script.len()).as_bytes()).unwrap();
                 let mut block = [0u8; 4096];
                 while matches!(stream.read(&mut block), Ok(count) if count > 0) {}
             }
@@ -8954,7 +8997,7 @@ Body").unwrap();
                     };
                     let (status, kind, body) = answer(&method, &path, n);
                     let reason = match status { 200 => "OK", 404 => "Not Found", 502 => "Bad Gateway", _ => "Service Unavailable" };
-                    let said = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    let said = format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
                     let _ = stream.write_all(said.as_bytes());
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     while matches!(stream.read(&mut block), Ok(count) if count > 0) {}
@@ -9034,7 +9077,7 @@ Body").unwrap();
                     let (method, path) = (first.next().unwrap_or("").to_string(), first.next().unwrap_or("").to_string());
                     let (status, kind, body) = answer(&method, &path, 0);
                     let reason = match status { 200 => "OK", 404 => "Not Found", _ => "Service Unavailable" };
-                    let said = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    let said = format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
                     let _ = stream.write_all(said.as_bytes());
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     while matches!(stream.read(&mut block), Ok(count) if count > 0) {}
@@ -9730,7 +9773,7 @@ Body").unwrap();
                     }
                 };
                 kept.lock().unwrap().push(serde_json::from_str::<Value>(&body).unwrap());
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
                 let mut events: Vec<String> = answer.iter().map(|event| format!("data: {event}\n\n")).collect();
                 let gated = gate.take();
                 if gated.is_none() {
@@ -11313,6 +11356,51 @@ Body").unwrap();
         assert!(note.contains("Your reasoning so far is above") && !note.contains("A page with sliders."), "{note}");
     }
 
+    /// With its thinking closed, a model that thinks in its answer and is cut before "</think>" (here by the length) was in the middle of its thinking: what it
+    /// wrote is shown and kept as thinking, never as its answer, and the request after it reads none of it as said.
+    #[test]
+    fn thinking_in_the_answer_cut_before_its_mark_is_thinking() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let cut = sse(&[serde_json::json!({"choices": [{"delta": {"content": "the layout, the colours, the cards"}, "finish_reason": "length"}]})]);
+        let (client, bodies, _, _) = thinking_server(3, vec![cut, text_answer("on it")]);
+        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
+        run.handle.commands.send(Command::Send("write it".into())).unwrap();
+        let (log, _) = until_end(&run, Decision::Approve);
+        assert!(!log.iter().any(|line| line.starts_with("content:") && line.contains("the layout")), "{log:?}");
+        assert!(log.iter().any(|line| line == "reasoning:the layout, the colours, the cards"), "{log:?}");
+        let bodies = bodies.lock().unwrap();
+        let after = serde_json::to_string(&bodies[2]["messages"]).unwrap();
+        assert!(!after.contains("\"content\":\"the layout"), "{after}");
+        let lines = trajectory_of(&run);
+        assert!(of_kind(&lines, "intervention").iter().any(|line| line["kind"] == "thinking_in_text" && line["chars"] == 34), "{lines:?}");
+    }
+
+    /// A server that leaves the model's thinking in its text, opened by "<think>": the thinking is shown and kept as thinking, the answer after "</think>" as
+    /// the answer, neither mark in either; an answer that only begins with "<" is shown whole.
+    #[test]
+    fn thinking_opened_in_the_text_is_thinking() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let pieces = |parts: &[&str]| {
+            let mut events: Vec<Value> = parts.iter().map(|part| serde_json::json!({"choices": [{"delta": {"content": part}}]})).collect();
+            events.push(serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}));
+            sse(&events)
+        };
+        let (client, bodies) = server(vec![pieces(&["\n<th", "ink>the plan", "</think>", "Done."]), pieces(&["<3 thanks"])]);
+        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
+        run.handle.commands.send(Command::Send("do it".into())).unwrap();
+        let (log, _) = until_end(&run, Decision::Approve);
+        let shown: Vec<&String> = log.iter().filter(|line| line.starts_with("content:")).collect();
+        assert_eq!(shown, ["content:Done."], "{log:?}");
+        assert!(log.iter().any(|line| line == "reasoning:the plan"), "{log:?}");
+        run.handle.commands.send(Command::Send("and?".into())).unwrap();
+        let (log, _) = until_end(&run, Decision::Approve);
+        let shown: String = log.iter().filter_map(|line| line.strip_prefix("content:")).collect();
+        assert_eq!(shown, "<3 thanks", "{log:?}");
+        let bodies = bodies.lock().unwrap();
+        let kept = serde_json::to_string(&bodies[1]["messages"]).unwrap();
+        assert!(kept.contains("\"content\":\"Done.\"") && !kept.contains("<think>") && !kept.contains("</think>"), "{kept}");
+    }
+
     /// With its thinking closed, what a model writes before "</think>" in its answer is its thinking: shown as thinking, kept as thinking, and not as its answer;
     /// an answer with no such mark is shown whole, as it is. A server that refuses `tool_choice: "required"` is sent the same request without it.
     #[test]
@@ -11805,7 +11893,7 @@ Body").unwrap();
                         break;
                     }
                 }
-                let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{script}", script.len());
+                let answer = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{script}", script.len());
                 stream.write_all(answer.as_bytes()).unwrap();
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 while matches!(stream.read(&mut block), Ok(count) if count > 0) {}

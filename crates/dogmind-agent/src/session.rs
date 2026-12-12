@@ -1021,6 +1021,12 @@ fn write_branch(copy: &mut Session, path: &Path, messages: &[Message], title: Op
     if let Some(tools) = added_of(path) {
         copy.set_added(&tools)?;
     }
+    if let Some(goal) = goal_of(path) {
+        copy.set_goal(Some(&goal))?;
+    }
+    for (file, hash) in seen_of(path) {
+        copy.note_seen(&file, &hash)?;
+    }
     if web_seen(path) {
         copy.mark_web_seen()?;
     }

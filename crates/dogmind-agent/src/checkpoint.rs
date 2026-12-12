@@ -404,7 +404,8 @@ impl Checkpoints {
     /// Before an edit: what the files hold now, unless this turn already has them. The first copy is the one that counts.
     pub fn before_edit(&mut self, paths: &[PathBuf]) -> Result<(), String> {
         for path in paths {
-            let known = self.index.turns.last().is_some_and(|turn| turn.files.iter().any(|saved| saved.path == *path));
+            let wanted = path_key(path);
+            let known = self.index.turns.last().is_some_and(|turn| turn.files.iter().any(|saved| path_key(&saved.path) == wanted));
             if known || self.index.turns.is_empty() {
                 continue;
             }
@@ -429,7 +430,7 @@ impl Checkpoints {
         let mut plan = Vec::new();
         for turn in self.index.turns.iter().filter(|turn| turn.id >= id) {
             for saved in &turn.files {
-                if seen.insert(saved.path.clone()) {
+                if seen.insert(path_key(&saved.path)) {
                     plan.push(saved.clone());
                 }
             }
@@ -499,9 +500,12 @@ impl Checkpoints {
         let Some(at) = self.index.turns.iter().position(|turn| turn.id == id) else { return Vec::new() };
         let turns = &self.index.turns;
         // (a file after the turn: as the next turn that saved it found it, or as it is now)
-        let after = |path: &Path| match turns[at + 1..].iter().find_map(|turn| turn.files.iter().find(|next| next.path == path)) {
-            Some(next) => next.copy.as_ref().map(|copy| self.folder.join(copy)),
-            None => std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|_| path.to_path_buf()),
+        let after = |path: &Path| {
+            let wanted = path_key(path);
+            match turns[at + 1..].iter().find_map(|turn| turn.files.iter().find(|next| path_key(&next.path) == wanted)) {
+                Some(next) => next.copy.as_ref().map(|copy| self.folder.join(copy)),
+                None => std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).map(|_| path.to_path_buf()),
+            }
         };
         let saved = turns[at].files.iter().filter_map(|saved| self.change_of(saved, after(&saved.path), workspace, most_read));
         let touched = turns[at].commanded.iter().filter_map(|touched| self.touched_change(touched, after(&touched.path), workspace, most_read));
@@ -589,7 +593,7 @@ impl Checkpoints {
                 }
             }
         }
-        let kept: HashSet<PathBuf> = keep.iter().map(|saved| saved.path.clone()).collect();
+        let kept: HashSet<_> = keep.iter().map(|saved| path_key(&saved.path)).collect();
         let keep_seen = keep.clone();
         let next = self.index.turns.last().map_or(1, |turn| turn.id + 1);
         self.index.turns.push(Turn { id: next, title: format!("Before the rewind to: {title}"), at: at.to_string(), message: None, files: keep, commanded: Vec::new() });
@@ -598,9 +602,10 @@ impl Checkpoints {
             return restored;
         }
         between();
-        for saved in plan.iter().filter(|saved| kept.contains(&saved.path)) {
+        for saved in plan.iter().filter(|saved| kept.contains(&path_key(&saved.path))) {
             // Nothing is written over what came after the copy was kept, and nothing is taken away that was not there to take: it is left, and said.
-            let seen = keep_seen.iter().find(|seen| seen.path == saved.path).expect("every file that is written was kept");
+            let wanted = path_key(&saved.path);
+            let seen = keep_seen.iter().find(|seen| path_key(&seen.path) == wanted).expect("every file that is written was kept");
             if saved.leads_elsewhere() {
                 restored.failed.push(Checkpoints::leads_elsewhere_words(saved));
                 continue;
@@ -1270,5 +1275,29 @@ mod sealed_tests {
         let restored = marks.restore(&work, id, "later");
         assert!(restored.removed.iter().all(|path| path != &work.join("sub").join("made.txt")) && work.join("sub").join("made.txt").exists());
         assert_eq!(std::fs::read_to_string(work.join("edited.txt")).unwrap(), "after\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rewind_deduplicates_paths_case_insensitively_on_windows() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let lower = work.join("app.rs");
+        let mixed = work.join("App.rs");
+        std::fs::write(&lower, "v1\n").unwrap();
+        let mut marks = Checkpoints::open(&dir.path().join("session.jsonl"));
+        marks.begin("turn 1", "t1", Some(0)).unwrap();
+        marks.before_edit(std::slice::from_ref(&lower)).unwrap();
+        std::fs::write(&lower, "v2\n").unwrap();
+        marks.begin("turn 2", "t2", Some(1)).unwrap();
+        marks.before_edit(std::slice::from_ref(&mixed)).unwrap();
+        std::fs::write(&lower, "v3\n").unwrap();
+        let first_id = marks.turns()[0].id;
+        let plan = marks.plan(first_id);
+        assert_eq!(plan.len(), 1, "case-only path variants must map to one entry");
+        let restored = marks.restore(&work, first_id, "t3");
+        assert!(restored.failed.is_empty(), "{:?}", restored.failed);
+        assert_eq!(std::fs::read_to_string(&lower).unwrap(), "v1\n");
     }
 }

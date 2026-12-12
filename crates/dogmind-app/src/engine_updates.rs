@@ -18,9 +18,15 @@ use crate::settings::Settings;
 use crate::updates::{self, Setup};
 
 const RELEASES: &str = "https://api.github.com/repos/rewroy/Straydog/releases?per_page=30";
+const RUNTIME_PACK_URL_BASE: &str = "https://github.com/rewroy/Straydog/releases/download/v0.1.0/";
 const EXE: &str = "straydog-windows-x86_64-cuda.exe";
 const SUMS: &str = "SHA256SUMS";
 const ROOT: &str = "engine-updates";
+/// Shared verified CUDA runtime DLL cache keyed by the pack's SHA-256 (`engine-updates/runtime/<pack_sha256>/`),
+/// hard-linked into each staged engine version folder.
+const RUNTIME: &str = "runtime";
+/// Per-version marker recording the cached runtime pack SHA-256 used by that engine version, so pruning keeps active packs.
+const RUNTIME_MARKER: &str = "runtime-pack.txt";
 const SELECTED: &str = "selected.txt";
 const PENDING: &str = "awaiting-ready.txt";
 const FAILED: &str = "failed.txt";
@@ -59,11 +65,40 @@ pub fn log_failure(data: &Path, reason: &str) {
 }
 
 fn plain_version(version: &str) -> bool {
-    version.starts_with("0.1.")
-        && version.len() <= 40
-        && version
+    if version.is_empty()
+        || version.len() > 40
+        || version.contains("..")
+        || !version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || !version.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        || !version
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+    {
+        return false;
+    }
+    let (numbers, pre) = match version.split_once('-') {
+        Some((numbers, pre)) => (numbers, Some(pre)),
+        None => (version, None),
+    };
+    let mut parts = 0usize;
+    for part in numbers.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        parts += 1;
+    }
+    if !(2..=3).contains(&parts) {
+        return false;
+    }
+    if let Some(pre) = pre {
+        if pre
+            .split('.')
+            .any(|part| part.is_empty() || part.starts_with('-') || part.ends_with('-'))
+        {
+            return false;
+        }
+    }
+    updates::is_valid_version(version)
 }
 
 fn asset(release: &Value, name: &str, limit: u64, tag: &str) -> Option<Setup> {
@@ -90,6 +125,39 @@ fn asset(release: &Value, name: &str, limit: u64, tag: &str) -> Option<Setup> {
         sha256: sha256.to_ascii_lowercase(),
         parts: None,
     })
+}
+
+fn valid_cublas_pack_name(name: &str) -> bool {
+    let Some(version) = name
+        .strip_prefix("cublas-windows-x86_64-")
+        .and_then(|rest| rest.strip_suffix(".zip"))
+    else {
+        return false;
+    };
+    !version.is_empty()
+        && version.len() <= 32
+        && !version.contains("..")
+        && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && version.as_bytes().last().is_some_and(u8::is_ascii_digit)
+        && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// Finds the unique `cublas-windows-x86_64-<version>.zip` entry in a release's `SHA256SUMS`.
+fn cublas_pack_in_sums(sums: &str) -> Option<(String, String)> {
+    let mut found = None;
+    for line in sums.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(digest), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if valid_cublas_pack_name(name) && is_sha256_hex(digest) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((name.to_string(), digest.to_ascii_lowercase()));
+        }
+    }
+    found
 }
 
 fn candidate(release: &Value) -> Option<Candidate> {
@@ -239,9 +307,17 @@ fn check_model(exe: &Path, settings: &Settings, data: &Path) -> std::result::Res
     if !engine::is_set_up(data) {
         return Ok(());
     }
+    let check_settings = Settings {
+        keep_conversation: false,
+        speed_first: settings.speed_first && engine::server_takes(exe, "--expert-floor"),
+        no_prefix_cache: settings.no_prefix_cache && engine::server_takes(exe, "--no-prefix-cache"),
+        gpu: settings.gpu.clone().filter(|_| engine::server_takes(exe, "--gpu")),
+        split_mode: settings.split_mode.clone().filter(|_| engine::server_takes(exe, "--split-mode")),
+        ..settings.clone()
+    };
     let mut command = Command::new(exe);
     command
-        .args(engine::engine_arguments(settings, data))
+        .args(engine::engine_arguments(&check_settings, data))
         .arg("--check-model")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -257,38 +333,47 @@ fn check_model(exe: &Path, settings: &Settings, data: &Path) -> std::result::Res
             &[&error],
         )
     })?;
+    // Drain stdout and stderr concurrently so output larger than the ~4 KiB Windows pipe buffer never deadlocks try_wait().
+    fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let out_reader = drain(child.stdout.take());
+    let err_reader = drain(child.stderr.take());
     let start = Instant::now();
-    loop {
-        if child
-            .try_wait()
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            break;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            break status;
         }
         if start.elapsed() >= model_check_limit() {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
             return Err(t("The new Straydog model check timed out.").into());
         }
         std::thread::sleep(Duration::from_millis(25));
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        let said = String::from_utf8_lossy(&output.stdout);
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if status.success() {
+        let said = String::from_utf8_lossy(&stdout);
         if said.lines().count() == 1 && said.starts_with("Straydog model ready: ") {
             return Ok(());
         }
         return Err(t("The new Straydog returned an unreadable model check result.").into());
     }
-    if output.status.code() == Some(2) {
+    if status.code() == Some(2) {
         return Err(
             t("The new Straydog does not support model checks, so it was not selected.").into(),
         );
     }
-    let reason = String::from_utf8_lossy(&output.stderr)
+    let reason = String::from_utf8_lossy(&stderr)
         .lines()
         .next()
         .unwrap_or(t("Model check failed."))
@@ -459,13 +544,14 @@ fn atomic_selection(folder: &Path, text: &str) -> std::io::Result<()> {
 }
 
 pub fn prefer_bundled_if_newer(data: &Path) {
-    let Some(active) = selected(data) else { return };
     let Some(bundled) = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|folder| folder.join("straydog.exe")))
+        .filter(|path| path.is_file())
     else {
         return;
     };
+    let Some(active) = selected(data) else { return };
     let (Some(here), Some(built_in)) = (version(&active), version(&bundled)) else {
         return;
     };
@@ -473,6 +559,75 @@ pub fn prefer_bundled_if_newer(data: &Path) {
         let _ = fs::remove_file(root(data).join(SELECTED));
         let _ = fs::remove_file(root(data).join(PENDING));
     }
+}
+
+/// Removes obsolete `engine-updates/v*` directories that are neither selected, waiting, nor currently running,
+/// preventing ~600 MB per Straydog update from leaking indefinitely on disk.
+pub fn prune_old_versions(data: &Path, keep_extra: Option<&str>) {
+    let folder = root(data);
+    let mut keep = std::collections::HashSet::new();
+    for v in selection(data) {
+        keep.insert(format!("v{v}"));
+    }
+    if let Some(v) = waiting(data) {
+        keep.insert(format!("v{v}"));
+    }
+    if let Some(v) = keep_extra {
+        keep.insert(format!("v{v}"));
+    }
+    for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('v') && !name.ends_with(".partial") && !keep.contains(&name) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+    // Also prune obsolete `engine-updates/runtime/<pack_sha256>/` directories not referenced by any kept engine version.
+    let mut keep_packs = std::collections::HashSet::new();
+    for version_dir in &keep {
+        if let Ok(hash) = fs::read_to_string(folder.join(version_dir).join(RUNTIME_MARKER)) {
+            let hash = hash.trim();
+            if is_sha256_hex(hash) {
+                keep_packs.insert(hash.to_ascii_lowercase());
+            }
+        }
+    }
+    let rt = runtime_root(data);
+    if !keep_packs.is_empty() && rt.is_dir() && !is_symlink_path(&rt) {
+        for entry in fs::read_dir(&rt).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if is_symlink_path(&path) || !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".partial") && is_sha256_hex(&name) && !keep_packs.contains(&name.to_ascii_lowercase()) {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
+
+/// Checks whether the volume containing `path` has at least `needed` free bytes available.
+#[cfg(windows)]
+fn has_free_disk_space(path: &Path, needed: u64) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let target = if path.exists() { path } else { path.parent().unwrap_or(path) };
+    let wide: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut avail = 0u64;
+    // SAFETY: valid NUL-terminated wide path and writable u64 pointer.
+    if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+        return true;
+    }
+    avail >= needed
+}
+
+#[cfg(not(windows))]
+fn has_free_disk_space(_path: &Path, _needed: u64) -> bool {
+    true
 }
 
 /// Check in the background after app startup. An unreachable GitHub is a normal offline start.
@@ -490,10 +645,14 @@ pub enum Look {
     Staged(Result),
 }
 
-/// The look and the fetch, with why wherever nothing is done. `asked`: the person pressed "Check for updates", which the switch for the app's own
-/// looks and a metered connection do not hold back, as they do not hold back the app's own update then. `told` hears the release's version and
-/// the bytes that have arrived of the whole (the exe, then the zip with cuBLAS).
+/// The look and the fetch, with why wherever nothing is done. Evaluates metered status on the caller's thread if not pre-evaluated.
 pub fn look_and_stage(settings: &Settings, data: &Path, stop: &AtomicBool, asked: bool, told: &mut dyn FnMut(&str, u64, u64)) -> Look {
+    let metered = !asked && crate::machine::connection_is_metered();
+    look_and_stage_with_metered(settings, data, stop, asked, metered, told)
+}
+
+/// Same as `look_and_stage`, taking a pre-evaluated `metered` flag (computed on the COM-initialized UI thread).
+pub fn look_and_stage_with_metered(settings: &Settings, data: &Path, stop: &AtomicBool, asked: bool, metered: bool, told: &mut dyn FnMut(&str, u64, u64)) -> Look {
     let not = |why: String, trouble: bool| Look::NotLooked { why, trouble };
     if !asked && !settings.check_straydog_updates {
         return not(t("Straydog is not updated automatically.").into(), false);
@@ -527,7 +686,7 @@ pub fn look_and_stage(settings: &Settings, data: &Path, stop: &AtomicBool, asked
     if failed_before(data, &release) {
         return not(tf("Straydog {0} failed to start on this PC before, so it was not fetched again.", &[&release.version]), true);
     }
-    if !asked && crate::machine::connection_is_metered() {
+    if !asked && metered {
         return not(t("The update was not downloaded: this connection is metered. Check for updates downloads it anyway.").into(), false);
     }
     if stop.load(Ordering::Relaxed) {
@@ -540,23 +699,41 @@ pub fn look_and_stage(settings: &Settings, data: &Path, stop: &AtomicBool, asked
             return Look::UpToDate(version(&fetched).unwrap_or_default());
         }
     }
-    // (the exe, then the zip with cuBLAS: their sizes are the whole; SHA256SUMS is a few hundred bytes)
-    let whole = release.exe.size + release.zip.as_ref().map_or(0, |zip| zip.size);
+    let has_local_runtime = running.is_some() || has_any_runtime_cache(data);
+    let mut whole = estimated_download_bytes(&release, has_local_runtime);
+    let required_bytes = whole.saturating_add(64 << 20);
+    if !has_free_disk_space(data, required_bytes) {
+        return not(t("Not enough free disk space to download the Straydog update.").into(), true);
+    }
     let mut done = 0u64;
     let mut fetch = |asset: &Setup, target: &Path, stop: &AtomicBool| {
-        let counted = asset.url != release.sums.url;
+        let counted = !is_sums_asset(&release, asset);
         let before = done;
-        let result = updates::fetch_straydog_asset_told(asset, target, stop, &mut |arrived, _| {
+        let mut asset_total = asset.size;
+        if counted && before.saturating_add(asset_total) > whole {
+            whole = before.saturating_add(asset_total);
+        }
+        let result = updates::fetch_straydog_asset_told(asset, target, stop, &mut |arrived, total| {
             if counted {
+                if total > asset_total {
+                    asset_total = total;
+                    if before.saturating_add(asset_total) > whole {
+                        whole = before.saturating_add(asset_total);
+                    }
+                }
                 told(&release.version, before + arrived, whole);
             }
         });
         if counted {
-            done = before + asset.size;
+            done = before + asset_total.max(fs::metadata(target).map_or(0, |m| m.len()));
         }
         result
     };
-    Look::Staged(stage_with(&release, running.as_deref(), settings, data, stop, &mut fetch))
+    let outcome = stage_with(&release, running.as_deref(), settings, data, stop, &mut fetch);
+    if matches!(outcome, Result::Ready(_)) {
+        prune_old_versions(data, running_version.as_deref());
+    }
+    Look::Staged(outcome)
 }
 
 /// One staging at a time, in this app: the look after the start and a first fetch the person asked for work in the same folder, and each
@@ -595,19 +772,29 @@ pub fn fetch_first(settings: &Settings, data: &Path, stop: &AtomicBool, told: &m
     if failed_before(data, &release) {
         return Err(tf("Straydog {0} failed to start on this PC before, so it was not fetched again.", &[&release.version]));
     }
-    // (the exe, then the zip with cuBLAS: their sizes are the whole; SHA256SUMS is a few hundred bytes)
-    let whole = release.exe.size + release.zip.as_ref().map_or(0, |zip| zip.size);
+    let has_local_runtime = has_any_runtime_cache(data);
+    let mut whole = estimated_download_bytes(&release, has_local_runtime);
     let mut done = 0u64;
     let mut fetch = |asset: &Setup, target: &Path, stop: &AtomicBool| {
-        let counted = asset.url != release.sums.url;
+        let counted = !is_sums_asset(&release, asset);
         let before = done;
-        let result = updates::fetch_straydog_asset_told(asset, target, stop, &mut |arrived, _| {
+        let mut asset_total = asset.size;
+        if counted && before.saturating_add(asset_total) > whole {
+            whole = before.saturating_add(asset_total);
+        }
+        let result = updates::fetch_straydog_asset_told(asset, target, stop, &mut |arrived, total| {
             if counted {
+                if total > asset_total {
+                    asset_total = total;
+                    if before.saturating_add(asset_total) > whole {
+                        whole = before.saturating_add(asset_total);
+                    }
+                }
                 told(before + arrived, whole);
             }
         });
         if counted {
-            done = before + asset.size;
+            done = before + asset_total.max(fs::metadata(target).map_or(0, |m| m.len()));
         }
         result
     };
@@ -644,6 +831,7 @@ pub fn take_waiting(data: &Path) -> Option<String> {
         select(data, version).ok()?;
     }
     let _ = fs::remove_file(root(data).join(WAITING));
+    prune_old_versions(data, None);
     version
 }
 
@@ -706,14 +894,51 @@ where
             return Err(t("The engine digest disagrees with SHA256SUMS.").into());
         }
         let exe = partial.join("straydog.exe");
-        fetch(&release.exe, &exe, stop).map_err(|error| format!("Straydog EXE: {error:?}"))?;
+        let runtime_pack = cublas_pack_in_sums(&sums);
+        // When installing from scratch on an older release that has no standalone cuBLAS pack in SHA256SUMS,
+        // download the full release ZIP once and extract both straydog.exe and cuBLAS DLLs from it
+        // (avoiding a 66 MB duplicate download of the standalone exe).
+        let zip_first = running.is_none()
+            && runtime_pack.is_none()
+            && release.zip.is_some();
+        let mut prefetched_zip: Option<PathBuf> = None;
+        if zip_first {
+            let zip_name = format!("straydog-v{}-windows-x86_64-cuda.zip", release.version);
+            let zip = release.zip.as_ref().expect("checked above");
+            if sum_for(&sums, &zip_name).as_deref() != Some(zip.sha256.as_str()) {
+                return Err(t("The ZIP digest disagrees with SHA256SUMS.").into());
+            }
+            let zip_path = partial.join(&zip_name);
+            fetch(zip, &zip_path, stop).map_err(|error| format!("Straydog ZIP: {error:?}"))?;
+            if stop.load(Ordering::Relaxed) {
+                return Err(t("The engine update was cancelled.").into());
+            }
+            let prefix = format!("{}/", zip_name.trim_end_matches(".zip"));
+            let extracted = extract_exe_from_zip(&zip_path, &prefix, &exe)?;
+            prefetched_zip = Some(zip_path);
+            if !extracted {
+                fetch(&release.exe, &exe, stop).map_err(|error| format!("Straydog EXE: {error:?}"))?;
+            }
+        } else {
+            fetch(&release.exe, &exe, stop).map_err(|error| format!("Straydog EXE: {error:?}"))?;
+        }
         if stop.load(Ordering::Relaxed) {
             return Err(t("The engine update was cancelled.").into());
         }
         if sha256(&exe).as_deref() != Some(expected.as_str()) {
             return Err(t("The engine file failed its SHA-256 check.").into());
         }
-        copy_libraries(running, &exe, &partial, release, &sums, stop, fetch)?;
+        copy_libraries_with(
+            data,
+            running,
+            &exe,
+            &partial,
+            release,
+            &sums,
+            prefetched_zip.as_deref(),
+            stop,
+            fetch,
+        )?;
         if stop.load(Ordering::Relaxed) {
             return Err(t("The engine update was cancelled.").into());
         }
@@ -775,9 +1000,343 @@ fn needed_libraries(exe: &Path) -> Option<[String; 2]> {
     Some([cublas.clone(), format!("cublasLt64_{major}.dll")])
 }
 
-/// The cuBLAS libraries the new engine `exe` imports, beside it in `partial`: copied from the running engine's folder where it imports the same,
-/// else from the release's zip, checked against SHA256SUMS. With no engine running (`running` None: a first start's fetch, nothing bundled),
-/// from the zip.
+fn is_sums_asset(release: &Candidate, asset: &Setup) -> bool {
+    asset.url == release.sums.url
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn estimated_download_bytes(release: &Candidate, has_local_runtime: bool) -> u64 {
+    if has_local_runtime {
+        return release.exe.size;
+    }
+    if let Some(zip) = &release.zip {
+        return zip.size;
+    }
+    release.exe.size
+}
+
+fn runtime_root(data: &Path) -> PathBuf {
+    root(data).join(RUNTIME)
+}
+
+fn runtime_cache_dir(data: &Path, pack_sha256: &str) -> PathBuf {
+    runtime_root(data).join(pack_sha256.to_ascii_lowercase())
+}
+
+/// Whether any pack-SHA-256 runtime cache directory exists under `engine-updates/runtime/`.
+fn has_any_runtime_cache(data: &Path) -> bool {
+    let dir = runtime_root(data);
+    if !dir.is_dir() || is_symlink_path(&dir) {
+        return false;
+    }
+    fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            is_sha256_hex(&name) && entry.path().join(SUMS).is_file() && !is_symlink_path(&entry.path())
+        })
+}
+
+/// Hard-links `src` to `dst` on the same volume (0 extra disk space, instant) and falls back to `fs::copy`.
+fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst).map(|_| ())
+}
+
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Verifies that a cached runtime directory is not a symlink and every required DLL (and license, if listed) matches its recorded SHA-256.
+fn verified_cache_files(dir: &Path, names: &[String; 2]) -> bool {
+    if !dir.is_dir() || is_symlink_path(dir) || dir.parent().is_some_and(is_symlink_path) {
+        return false;
+    }
+    let Ok(manifest) = fs::read_to_string(dir.join(SUMS)) else {
+        return false;
+    };
+    let dlls_ok = names.iter().all(|name| {
+        let file = dir.join(name);
+        !is_symlink_path(&file)
+            && sum_for(&manifest, name).is_some_and(|expected| sha256(&file).as_deref() == Some(expected.as_str()))
+    });
+    if !dlls_ok {
+        return false;
+    }
+    if let Some(expected_license) = sum_for(&manifest, "NVIDIA-CUDA-LICENSE.txt") {
+        let license = dir.join("NVIDIA-CUDA-LICENSE.txt");
+        if is_symlink_path(&license) || sha256(&license).as_deref() != Some(expected_license.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Links verified CUDA DLLs (and license) from `engine-updates/runtime/<pack_sha256>/` into `partial`
+/// and writes `runtime-pack.txt` so pruning keeps active runtime packs.
+fn try_use_runtime_cache(
+    data: &Path,
+    pack_sha256: &str,
+    names: &[String; 2],
+    partial: &Path,
+) -> std::result::Result<bool, String> {
+    if !is_sha256_hex(pack_sha256) {
+        return Ok(false);
+    }
+    let dir = runtime_cache_dir(data, pack_sha256);
+    if !verified_cache_files(&dir, names) {
+        return Ok(false);
+    }
+    for name in names {
+        link_or_copy(&dir.join(name), &partial.join(name)).map_err(|error| error.to_string())?;
+    }
+    let license = dir.join("NVIDIA-CUDA-LICENSE.txt");
+    if license.is_file() && !is_symlink_path(&license) {
+        link_or_copy(&license, &partial.join("NVIDIA-CUDA-LICENSE.txt"))
+            .map_err(|error| error.to_string())?;
+    }
+    let _ = fs::write(partial.join(RUNTIME_MARKER), format!("{}\n", pack_sha256.to_ascii_lowercase()));
+    Ok(true)
+}
+
+/// Populates `engine-updates/runtime/<pack_sha256>/` atomically with DLLs from `source_dir` and a verified `SHA256SUMS` manifest.
+fn save_to_runtime_cache(
+    data: &Path,
+    pack_sha256: &str,
+    names: &[String; 2],
+    source_dir: &Path,
+) -> std::result::Result<(), String> {
+    if !is_sha256_hex(pack_sha256) {
+        return Ok(());
+    }
+    let key = pack_sha256.to_ascii_lowercase();
+    let rt = runtime_root(data);
+    fs::create_dir_all(&rt).map_err(|error| error.to_string())?;
+    if is_symlink_path(&rt) {
+        return Err(t("The engine update folder cannot be a link.").into());
+    }
+    let cache_dir = runtime_cache_dir(data, &key);
+    if verified_cache_files(&cache_dir, names) {
+        let _ = fs::write(source_dir.join(RUNTIME_MARKER), format!("{key}\n"));
+        return Ok(());
+    }
+    let staging = rt.join(format!("{key}.partial"));
+    if staging.exists() {
+        if is_symlink_path(&staging) {
+            return Err(t("The engine update folder cannot be a link.").into());
+        }
+        let _ = fs::remove_dir_all(&staging);
+    }
+    fs::create_dir(&staging).map_err(|error| error.to_string())?;
+    let populate = || -> std::result::Result<(), String> {
+        let mut manifest = String::new();
+        for name in names {
+            let src = source_dir.join(name);
+            let dst = staging.join(name);
+            link_or_copy(&src, &dst).map_err(|error| error.to_string())?;
+            let digest = sha256(&dst).ok_or_else(|| t("The engine file failed its SHA-256 check.").to_string())?;
+            manifest.push_str(&format!("{digest}  {name}\n"));
+        }
+        let license = source_dir.join("NVIDIA-CUDA-LICENSE.txt");
+        if license.is_file() && !is_symlink_path(&license) {
+            let dst = staging.join("NVIDIA-CUDA-LICENSE.txt");
+            link_or_copy(&license, &dst).map_err(|error| error.to_string())?;
+            if let Some(digest) = sha256(&dst) {
+                manifest.push_str(&format!("{digest}  NVIDIA-CUDA-LICENSE.txt\n"));
+            }
+        }
+        flushed_partial(&staging.join(SUMS), &manifest).map_err(|error| error.to_string())?;
+        if cache_dir.exists() {
+            if is_symlink_path(&cache_dir) {
+                return Err(t("The engine update folder cannot be a link.").into());
+            }
+            let _ = fs::remove_dir_all(&cache_dir);
+        }
+        fs::rename(&staging, &cache_dir).map_err(|error| error.to_string())?;
+        Ok(())
+    };
+    if let Err(error) = populate() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    let _ = fs::write(source_dir.join(RUNTIME_MARKER), format!("{key}\n"));
+    Ok(())
+}
+
+fn open_zip_entry<'a>(
+    archive: &'a mut zip::ZipArchive<fs::File>,
+    prefix: &str,
+    name: &str,
+) -> std::result::Result<zip::read::ZipFile<'a, fs::File>, zip::result::ZipError> {
+    let prefixed = format!("{prefix}{name}");
+    if archive.index_for_name(&prefixed).is_some() {
+        archive.by_name(&prefixed)
+    } else {
+        archive.by_name(name)
+    }
+}
+
+fn extract_exe_from_zip(zip_path: &Path, prefix: &str, dest: &Path) -> std::result::Result<bool, String> {
+    let file = fs::File::open(zip_path).map_err(|error| error.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
+    let mut source = match open_zip_entry(&mut archive, prefix, "straydog.exe") {
+        Ok(entry) => entry,
+        Err(_) => return Ok(false),
+    };
+    if source.size() == 0 || source.size() > MOST_EXE {
+        return Ok(false);
+    }
+    let mut target = fs::File::create(dest).map_err(|error| error.to_string())?;
+    let copied = std::io::copy(&mut source, &mut target).map_err(|error| error.to_string())?;
+    if copied != source.size() {
+        return Err(t("The engine file failed its SHA-256 check.").into());
+    }
+    target.sync_all().map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+fn extract_libraries_from_zip(
+    zip_path: &Path,
+    prefix: &str,
+    names: &[String; 2],
+    target_dir: &Path,
+) -> std::result::Result<(), String> {
+    let file = fs::File::open(zip_path).map_err(|error| error.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
+    for name in names {
+        let mut source = open_zip_entry(&mut archive, prefix, name)
+            .map_err(|error| tf("The release ZIP is missing {0}: {1}", &[name, &error]))?;
+        if source.size() == 0 || source.size() > 512 << 20 {
+            return Err(tf("The release ZIP has an invalid size for {0}.", &[name]));
+        }
+        let mut target = fs::File::create(target_dir.join(name)).map_err(|error| error.to_string())?;
+        let copied = std::io::copy(&mut source, &mut target).map_err(|error| error.to_string())?;
+        if copied != source.size() {
+            return Err(tf("The release ZIP did not fully extract {0}.", &[name]));
+        }
+        target.sync_all().map_err(|error| error.to_string())?;
+    }
+    let mut license = open_zip_entry(&mut archive, prefix, "NVIDIA-CUDA-LICENSE.txt")
+        .map_err(|error| {
+            tf(
+                "The release ZIP is missing the NVIDIA license: {0}",
+                &[&error],
+            )
+        })?;
+    if license.size() == 0 || license.size() > 1 << 20 {
+        return Err(t("The release ZIP has an invalid NVIDIA license size.").into());
+    }
+    let mut target = fs::File::create(target_dir.join("NVIDIA-CUDA-LICENSE.txt"))
+        .map_err(|error| error.to_string())?;
+    std::io::copy(&mut license, &mut target).map_err(|error| error.to_string())?;
+    target.sync_all().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// The cuBLAS libraries the new engine `exe` imports, placed beside it in `partial`:
+/// - When the release's `SHA256SUMS` names a standalone cuBLAS pack (`cublas-windows-x86_64-<ver>.zip`),
+///   key the shared cache strictly by that pack's SHA-256 (`engine-updates/runtime/<pack_sha256>/`):
+///   if already cached and verified, hard-link into `partial` with 0 bytes downloaded; otherwise fetch it
+///   from the fixed `v0.1.0` release URL, verify its SHA-256, extract, and populate the cache.
+/// - For older releases without a `cublas-windows-x86_64-*.zip` entry in `SHA256SUMS`, reuse the running
+///   engine's same-major DLLs via hard link, or extract from the verified full release ZIP.
+#[allow(clippy::too_many_arguments)]
+fn copy_libraries_with<F>(
+    data: &Path,
+    running: Option<&Path>,
+    exe: &Path,
+    partial: &Path,
+    release: &Candidate,
+    sums: &str,
+    prefetched_zip: Option<&Path>,
+    stop: &AtomicBool,
+    fetch: &mut F,
+) -> std::result::Result<(), String>
+where
+    F: FnMut(&Setup, &Path, &AtomicBool) -> std::result::Result<(), updates::Failed>,
+{
+    let names =
+        needed_libraries(exe).ok_or(t("Cannot identify the new engine's cuBLAS dependency."))?;
+    // 1. Release's SHA256SUMS names a standalone cuBLAS pack (`cublas-windows-x86_64-<ver>.zip`) hosted at v0.1.0.
+    //    Key cache by the pack's SHA-256 so minor cuBLAS upgrades (e.g. 13.6 -> 13.10) automatically download the new pack.
+    if let Some((pack_name, pack_sha256)) = cublas_pack_in_sums(sums) {
+        if try_use_runtime_cache(data, &pack_sha256, &names, partial)? {
+            if let Some(zip_path) = prefetched_zip {
+                let _ = fs::remove_file(zip_path);
+            }
+            return Ok(());
+        }
+        let pack_asset = Setup {
+            url: format!("{RUNTIME_PACK_URL_BASE}{pack_name}"),
+            size: 0,
+            sha256: pack_sha256.clone(),
+            parts: None,
+        };
+        let pack_path = partial.join(&pack_name);
+        fetch(&pack_asset, &pack_path, stop).map_err(|error| format!("Straydog ZIP: {error:?}"))?;
+        if sha256(&pack_path).as_deref() != Some(pack_sha256.as_str()) {
+            return Err(t("The ZIP digest disagrees with SHA256SUMS.").into());
+        }
+        let prefix = format!("{}/", pack_name.trim_end_matches(".zip"));
+        extract_libraries_from_zip(&pack_path, &prefix, &names, partial)?;
+        fs::remove_file(&pack_path).map_err(|error| error.to_string())?;
+        let _ = save_to_runtime_cache(data, &pack_sha256, &names, partial);
+        return Ok(());
+    }
+    // 2. Older release without a standalone cuBLAS pack: reuse running engine's same-major DLLs via hard link.
+    if let Some(running) = running {
+        let old = running
+            .parent()
+            .ok_or(t("The current engine folder is missing."))?;
+        let old_names = needed_libraries(running)
+            .ok_or(t("Cannot identify the current engine's cuBLAS dependency."))?;
+        if names == old_names {
+            if !names.iter().all(|name| old.join(name).is_file()) {
+                return Err(t("The current engine's cuBLAS DLL is missing.").into());
+            }
+            for name in &names {
+                link_or_copy(&old.join(name), &partial.join(name)).map_err(|error| error.to_string())?;
+            }
+            let license = old.join("NVIDIA-CUDA-LICENSE.txt");
+            if license.is_file() {
+                link_or_copy(&license, &partial.join("NVIDIA-CUDA-LICENSE.txt"))
+                    .map_err(|error| error.to_string())?;
+            }
+            return Ok(());
+        }
+    }
+    // 3. Fallback to the full release ZIP (reusing the already-downloaded ZIP if `zip_first` fetched it).
+    let zip_name = format!("straydog-v{}-windows-x86_64-cuda.zip", release.version);
+    let zip_path = if let Some(existing) = prefetched_zip {
+        existing.to_path_buf()
+    } else {
+        let zip = release.zip.as_ref().ok_or(t(
+            "The new cuBLAS requires a release ZIP, but none was published.",
+        ))?;
+        if sum_for(sums, &zip_name).as_deref() != Some(zip.sha256.as_str()) {
+            return Err(t("The ZIP digest disagrees with SHA256SUMS.").into());
+        }
+        let zip_path = partial.join(&zip_name);
+        fetch(zip, &zip_path, stop).map_err(|error| format!("Straydog ZIP: {error:?}"))?;
+        zip_path
+    };
+    let prefix = format!("{}/", zip_name.trim_end_matches(".zip"));
+    extract_libraries_from_zip(&zip_path, &prefix, &names, partial)?;
+    fs::remove_file(&zip_path).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
 fn copy_libraries<F>(
     running: Option<&Path>,
     exe: &Path,
@@ -790,77 +1349,8 @@ fn copy_libraries<F>(
 where
     F: FnMut(&Setup, &Path, &AtomicBool) -> std::result::Result<(), updates::Failed>,
 {
-    let names =
-        needed_libraries(exe).ok_or(t("Cannot identify the new engine's cuBLAS dependency."))?;
-    if let Some(running) = running {
-        let old = running
-            .parent()
-            .ok_or(t("The current engine folder is missing."))?;
-        let old_names = needed_libraries(running)
-            .ok_or(t("Cannot identify the current engine's cuBLAS dependency."))?;
-        if names == old_names {
-            if !names.iter().all(|name| old.join(name).is_file()) {
-                return Err(t("The current engine's cuBLAS DLL is missing.").into());
-            }
-            for name in &names {
-                fs::copy(old.join(name), partial.join(name)).map_err(|error| error.to_string())?;
-            }
-            let license = old.join("NVIDIA-CUDA-LICENSE.txt");
-            if license.is_file() {
-                fs::copy(license, partial.join("NVIDIA-CUDA-LICENSE.txt"))
-                    .map_err(|error| error.to_string())?;
-            }
-            return Ok(());
-        }
-    }
-    let zip_name = format!("straydog-v{}-windows-x86_64-cuda.zip", release.version);
-    let zip = release.zip.as_ref().ok_or(t(
-        "The new cuBLAS requires a release ZIP, but none was published.",
-    ))?;
-    if sum_for(sums, &zip_name).as_deref() != Some(zip.sha256.as_str()) {
-        return Err(t("The ZIP digest disagrees with SHA256SUMS.").into());
-    }
-    let zip_path = partial.join(&zip_name);
-    fetch(zip, &zip_path, stop).map_err(|error| format!("Straydog ZIP: {error:?}"))?;
-    let file = fs::File::open(&zip_path).map_err(|error| error.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
-    let prefix = format!(
-        "{zip_name_trimmed}/",
-        zip_name_trimmed = zip_name.trim_end_matches(".zip")
-    );
-    for name in &names {
-        let mut source = archive
-            .by_name(&format!("{prefix}{name}"))
-            .map_err(|error| tf("The release ZIP is missing {0}: {1}", &[name, &error]))?;
-        if source.size() == 0 || source.size() > 512 << 20 {
-            return Err(tf("The release ZIP has an invalid size for {0}.", &[name]));
-        }
-        let mut target = fs::File::create(partial.join(name)).map_err(|error| error.to_string())?;
-        let copied = std::io::copy(&mut source, &mut target).map_err(|error| error.to_string())?;
-        if copied != source.size() {
-            return Err(tf("The release ZIP did not fully extract {0}.", &[name]));
-        }
-        target.sync_all().map_err(|error| error.to_string())?;
-    }
-    let mut license = archive
-        .by_name(&format!("{prefix}NVIDIA-CUDA-LICENSE.txt"))
-        .map_err(|error| {
-            tf(
-                "The release ZIP is missing the NVIDIA license: {0}",
-                &[&error],
-            )
-        })?;
-    if license.size() == 0 || license.size() > 1 << 20 {
-        return Err(t("The release ZIP has an invalid NVIDIA license size.").into());
-    }
-    let mut target = fs::File::create(partial.join("NVIDIA-CUDA-LICENSE.txt"))
-        .map_err(|error| error.to_string())?;
-    std::io::copy(&mut license, &mut target).map_err(|error| error.to_string())?;
-    target.sync_all().map_err(|error| error.to_string())?;
-    drop(license);
-    drop(archive);
-    fs::remove_file(zip_path).map_err(|error| error.to_string())?;
-    Ok(())
+    let data = partial.parent().unwrap_or(partial);
+    copy_libraries_with(data, running, exe, partial, release, sums, None, stop, fetch)
 }
 
 #[cfg(windows)]
@@ -1030,19 +1520,100 @@ mod tests {
     }
 
     #[test]
-    fn picks_highest_published_compatible_release_with_required_assets() {
+    fn picks_highest_published_release_across_minor_and_major_versions() {
         let hash = "a".repeat(64);
         let files = [(EXE, hash.as_str()), (SUMS, hash.as_str())];
         let body = serde_json::json!([
-            release("v0.1.12", true, &files),
+            release("v0.2.1", true, &files),
             release("v0.1.11", false, &files),
-            release("v0.1.13", false, &files[..1]),
+            release("v0.2.2", false, &files[..1]),
             release("v0.2.0", false, &files),
-            release("v0.1.9", false, &files)
+            release("v0.1.9", false, &files),
+            release("vlatest", false, &files),
+            release("v0.2..0", false, &files)
         ])
         .to_string();
-        assert_eq!(newest(&body, "0.1.10").unwrap().version, "0.1.11");
-        assert!(newest(&body, "0.1.11").is_none());
+        assert_eq!(newest(&body, "0.1.10").unwrap().version, "0.2.0");
+        assert_eq!(newest(&body, "0.1.27").unwrap().version, "0.2.0");
+        assert!(newest(&body, "0.2.0").is_none());
+        assert!(newest(&body, "0.2.1").is_none());
+    }
+
+    #[test]
+    fn compares_versions_numerically_across_minor_major_and_prereleases() {
+        let hash = "a".repeat(64);
+        let files = [(EXE, hash.as_str()), (SUMS, hash.as_str())];
+
+        // Numeric patch/minor ordering: 0.2.10 > 0.2.9 > 0.2.2 > 0.1.27.
+        let minor_series = serde_json::json!([
+            release("v0.1.27", false, &files),
+            release("v0.2.2", false, &files),
+            release("v0.2.10", false, &files),
+            release("v0.2.9", false, &files)
+        ])
+        .to_string();
+        assert_eq!(newest(&minor_series, "0.1.27").unwrap().version, "0.2.10");
+        assert_eq!(newest(&minor_series, "0.2.9").unwrap().version, "0.2.10");
+        assert!(newest(&minor_series, "0.2.10").is_none());
+
+        // Pre-release ordering: 0.1.27 < 0.2.0-rc.1 < 0.2.0-rc.2 < 0.2.0-rc.10 < 0.2.0 < 1.0.0.
+        let prereleases = serde_json::json!([
+            release("v0.2.0-rc.2", false, &files),
+            release("v0.2.0-rc.10", false, &files),
+            release("v0.2.0-rc.1", false, &files)
+        ])
+        .to_string();
+        assert_eq!(newest(&prereleases, "0.1.27").unwrap().version, "0.2.0-rc.10");
+        assert_eq!(newest(&prereleases, "0.2.0-rc.2").unwrap().version, "0.2.0-rc.10");
+        assert!(newest(&prereleases, "0.2.0").is_none());
+
+        let with_final = serde_json::json!([
+            release("v0.2.0-rc.10", false, &files),
+            release("v0.2.0", false, &files)
+        ])
+        .to_string();
+        assert_eq!(newest(&with_final, "0.2.0-rc.10").unwrap().version, "0.2.0");
+
+        let with_major = serde_json::json!([
+            release("v0.2.10", false, &files),
+            release("v1.0.0", false, &files)
+        ])
+        .to_string();
+        assert_eq!(newest(&with_major, "0.2.10").unwrap().version, "1.0.0");
+
+        // plain_version accepts semver strings safe for path segments and rejects malformed/traversal names.
+        for valid in ["0.1.27", "0.2.0", "0.2.10", "0.2.0-rc.1", "0.2.0-beta-2", "1.0.0", "0.2"] {
+            assert!(plain_version(valid), "expected valid version: {valid}");
+        }
+        for invalid in [
+            "",
+            "v0.2.0",
+            "0.2..0",
+            "../0.2.0",
+            "0.2.0-",
+            "0.2.0-rc..1",
+            "0.2.0-.rc1",
+            "0.2.0+build1",
+            "1",
+            "0.1.2.3",
+            "latest",
+            "99999999999999999999999.0.0",
+        ] {
+            assert!(!plain_version(invalid), "expected invalid version: {invalid}");
+        }
+
+        // selection() and waiting() accept 0.2.x versions too.
+        let data = crate::in_container::tempdir().unwrap();
+        let v_dir = root(data.path()).join("v0.2.0");
+        fs::create_dir_all(&v_dir).unwrap();
+        fs::write(v_dir.join("straydog.exe"), b"MZ").unwrap();
+        atomic_selection(&root(data.path()), "0.2.0").unwrap();
+        assert_eq!(selected(data.path()).as_deref(), Some(v_dir.join("straydog.exe").as_path()));
+        let v_next = root(data.path()).join("v0.2.1");
+        fs::create_dir_all(&v_next).unwrap();
+        fs::write(v_next.join("straydog.exe"), b"MZ").unwrap();
+        fs::write(root(data.path()).join(WAITING), "0.2.1").unwrap();
+        assert_eq!(waiting(data.path()).as_deref(), Some("0.2.1"));
     }
 
     #[test]
@@ -1499,7 +2070,7 @@ mod tests {
         assert!(selected(data.path()).is_none());
         let outcome = stage_with(&release, None, &Settings::default(), data.path(), &stop, &mut fetched);
         assert_eq!(outcome, Result::Ready("0.1.18".into()));
-        assert_eq!(asked, [SUMS, EXE, zip_name], "with nothing running, the libraries come from the zip");
+        assert_eq!(asked, [SUMS, zip_name, EXE], "when the zip has no straydog.exe, it falls back to fetching the standalone exe");
         let engine = selected(data.path()).expect("the first one fetched is selected");
         assert_eq!(engine, root(data.path()).join("v0.1.18").join("straydog.exe"));
         let folder = engine.parent().unwrap();
@@ -1651,6 +2222,187 @@ mod tests {
         assert!(rollback_if_pending(data.path(), &attempted));
         assert!(selected(data.path()).is_none());
         assert!(running.is_file());
+    }
+
+    #[test]
+    fn cublas_pack_in_sums_accepts_valid_unique_entry_and_rejects_bad_or_duplicate_entries() {
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        let sums = format!("{h1}  {EXE}\n{h2}  cublas-windows-x86_64-13.10.0.20.zip\n");
+        assert_eq!(
+            cublas_pack_in_sums(&sums),
+            Some(("cublas-windows-x86_64-13.10.0.20.zip".into(), h2.clone()))
+        );
+        // No pack line -> None (older release falls back to full zip).
+        assert_eq!(cublas_pack_in_sums(&format!("{h1}  {EXE}\n")), None);
+        // Duplicate pack lines -> None (ambiguous).
+        let dup = format!("{h1}  cublas-windows-x86_64-13.10.0.20.zip\n{h2}  cublas-windows-x86_64-13.11.0.0.zip\n");
+        assert_eq!(cublas_pack_in_sums(&dup), None);
+        // Path traversal / invalid characters -> rejected.
+        assert!(!valid_cublas_pack_name("cublas-windows-x86_64-13..10.zip"));
+        assert!(!valid_cublas_pack_name("cublas-windows-x86_64-13/10.zip"));
+        assert!(!valid_cublas_pack_name("cublas-windows-x86_64-.zip"));
+    }
+
+    #[test]
+    fn cublas_pack_cache_reuses_same_sha256_refreshes_on_minor_bump_and_prunes_obsolete() {
+        use std::io::Write;
+        let data = crate::in_container::tempdir().unwrap();
+        let make_pack = |file: &Path, cublas: &[u8], cublas_lt: &[u8]| -> String {
+            let mut archive = zip::ZipWriter::new(fs::File::create(file).unwrap());
+            for (name, body) in [
+                ("cublas64_13.dll", cublas),
+                ("cublasLt64_13.dll", cublas_lt),
+                ("NVIDIA-CUDA-LICENSE.txt", b"license".as_slice()),
+            ] {
+                archive.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                archive.write_all(body).unwrap();
+            }
+            archive.finish().unwrap();
+            sha256(file).unwrap()
+        };
+
+        let pack1_name = "cublas-windows-x86_64-13.10.0.20.zip";
+        let pack1_file = data.path().join(pack1_name);
+        let h1 = make_pack(&pack1_file, b"MZ13.10", b"MZLT13.10");
+
+        let pack2_name = "cublas-windows-x86_64-13.11.0.0.zip";
+        let pack2_file = data.path().join(pack2_name);
+        let h2 = make_pack(&pack2_file, b"MZ13.11", b"MZLT13.11");
+
+        let release = Candidate {
+            version: "0.1.27".into(),
+            exe: Setup { url: EXE.into(), size: 1, sha256: String::new(), parts: None },
+            sums: Setup { url: SUMS.into(), size: 1, sha256: String::new(), parts: None },
+            zip: None,
+        };
+        let stop = AtomicBool::new(false);
+
+        // 1. First install with pack H1: fetches from v0.1.0 URL and populates runtime/<H1>/.
+        let p1 = root(data.path()).join("v0.1.27.partial");
+        fs::create_dir_all(&p1).unwrap();
+        let exe1 = p1.join("straydog.exe");
+        fs::write(&exe1, b"cublas64_13.dll").unwrap();
+        let sums1 = format!("{h1}  {pack1_name}\n");
+        let mut fetched_urls = Vec::new();
+        copy_libraries_with(data.path(), None, &exe1, &p1, &release, &sums1, None, &stop, &mut |asset, target, _| {
+            fetched_urls.push(asset.url.clone());
+            fs::copy(&pack1_file, target).unwrap();
+            Ok(())
+        }).unwrap();
+        assert_eq!(fetched_urls, [format!("{RUNTIME_PACK_URL_BASE}{pack1_name}")]);
+        assert_eq!(fs::read(p1.join("cublas64_13.dll")).unwrap(), b"MZ13.10");
+        assert!(runtime_cache_dir(data.path(), &h1).join(SUMS).is_file());
+        fs::rename(&p1, root(data.path()).join("v0.1.27")).unwrap();
+
+        // 2. Next engine version with SAME pack hash H1: cache hit, 0 downloads!
+        let p2 = root(data.path()).join("v0.1.28.partial");
+        fs::create_dir_all(&p2).unwrap();
+        let exe2 = p2.join("straydog.exe");
+        fs::write(&exe2, b"cublas64_13.dll").unwrap();
+        let mut fetched2 = Vec::new();
+        copy_libraries_with(data.path(), Some(&root(data.path()).join("v0.1.27/straydog.exe")), &exe2, &p2, &release, &sums1, None, &stop, &mut |asset, _, _| {
+            fetched2.push(asset.url.clone());
+            Ok(())
+        }).unwrap();
+        assert!(fetched2.is_empty(), "same pack SHA-256 must hit cache without downloading: {fetched2:?}");
+        assert_eq!(fs::read(p2.join("cublas64_13.dll")).unwrap(), b"MZ13.10");
+        fs::rename(&p2, root(data.path()).join("v0.1.28")).unwrap();
+
+        // 3. Tampered cached DLL is rejected by SHA-256 check and re-fetched cleanly.
+        fs::write(runtime_cache_dir(data.path(), &h1).join("cublas64_13.dll"), b"CORRUPT").unwrap();
+        let p_tamper = root(data.path()).join("v0.1.28b.partial");
+        fs::create_dir_all(&p_tamper).unwrap();
+        let exe_t = p_tamper.join("straydog.exe");
+        fs::write(&exe_t, b"cublas64_13.dll").unwrap();
+        let mut fetched_t = Vec::new();
+        copy_libraries_with(data.path(), None, &exe_t, &p_tamper, &release, &sums1, None, &stop, &mut |asset, target, _| {
+            fetched_t.push(asset.url.clone());
+            fs::copy(&pack1_file, target).unwrap();
+            Ok(())
+        }).unwrap();
+        assert_eq!(fetched_t.len(), 1, "tampered cache must trigger re-download");
+        assert_eq!(fs::read(p_tamper.join("cublas64_13.dll")).unwrap(), b"MZ13.10");
+        let _ = fs::remove_dir_all(&p_tamper);
+
+        // 4. Minor cuBLAS bump 13.10 -> 13.11 (SAME major 13, DIFFERENT pack hash H2): must download H2!
+        let p3 = root(data.path()).join("v0.1.29.partial");
+        fs::create_dir_all(&p3).unwrap();
+        let exe3 = p3.join("straydog.exe");
+        fs::write(&exe3, b"cublas64_13.dll").unwrap();
+        let sums2 = format!("{h2}  {pack2_name}\n");
+        let mut fetched3 = Vec::new();
+        copy_libraries_with(data.path(), Some(&root(data.path()).join("v0.1.28/straydog.exe")), &exe3, &p3, &release, &sums2, None, &stop, &mut |asset, target, _| {
+            fetched3.push(asset.url.clone());
+            fs::copy(&pack2_file, target).unwrap();
+            Ok(())
+        }).unwrap();
+        assert_eq!(fetched3, [format!("{RUNTIME_PACK_URL_BASE}{pack2_name}")]);
+        assert_eq!(fs::read(p3.join("cublas64_13.dll")).unwrap(), b"MZ13.11");
+        fs::rename(&p3, root(data.path()).join("v0.1.29")).unwrap();
+
+        // 5. Pruning obsolete engine versions also prunes obsolete runtime/<H1>/ once only v0.1.29 (H2) is kept.
+        atomic_selection(&root(data.path()), "0.1.29").unwrap();
+        prune_old_versions(data.path(), None);
+        assert!(!root(data.path()).join("v0.1.27").exists());
+        assert!(!root(data.path()).join("v0.1.28").exists());
+        assert!(!runtime_cache_dir(data.path(), &h1).exists(), "obsolete runtime pack should be pruned");
+        assert!(runtime_cache_dir(data.path(), &h2).is_dir(), "active runtime pack must remain");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_first_fetch_extracts_exe_from_full_zip_without_double_download() {
+        use std::io::Write;
+        if crate::in_container::cannot_run(crate::in_container::FOLDERS) {
+            return;
+        }
+        let data = crate::in_container::tempdir().unwrap();
+        let source = data.path().join("engine.rs");
+        fs::write(&source, r#"
+            fn main() {
+                let args: Vec<String> = std::env::args().collect();
+                if args.iter().any(|arg| arg == "--version") { println!("straydog 0.1.26"); return }
+                if args.iter().any(|arg| arg == "--dlls") { println!("cublas64_13.dll cublasLt64_13.dll"); }
+            }
+        "#).unwrap();
+        let candidate_exe = data.path().join("engine.exe");
+        assert!(Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())).arg(&source).arg("-o").arg(&candidate_exe).status().unwrap().success());
+        let zip_name = "straydog-v0.1.26-windows-x86_64-cuda.zip";
+        let zip_file = data.path().join(zip_name);
+        let exe_bytes = fs::read(&candidate_exe).unwrap();
+        let mut archive = zip::ZipWriter::new(fs::File::create(&zip_file).unwrap());
+        for (name, body) in [
+            ("straydog.exe", exe_bytes.as_slice()),
+            ("cublas64_13.dll", b"MZ13".as_slice()),
+            ("cublasLt64_13.dll", b"MZLT13".as_slice()),
+            ("NVIDIA-CUDA-LICENSE.txt", b"license".as_slice()),
+        ] {
+            archive.start_file(format!("straydog-v0.1.26-windows-x86_64-cuda/{name}"), zip::write::SimpleFileOptions::default()).unwrap();
+            archive.write_all(body).unwrap();
+        }
+        archive.finish().unwrap();
+        let (exe_hash, zip_hash) = (sha256(&candidate_exe).unwrap(), sha256(&zip_file).unwrap());
+        let sums = format!("{exe_hash}  {EXE}\n{zip_hash}  {zip_name}\n");
+        let release = Candidate {
+            version: "0.1.26".into(),
+            exe: Setup { url: EXE.into(), size: exe_bytes.len() as u64, sha256: exe_hash, parts: None },
+            sums: Setup { url: SUMS.into(), size: sums.len() as u64, sha256: format!("{:x}", Sha256::digest(sums.as_bytes())), parts: None },
+            zip: Some(Setup { url: zip_name.into(), size: fs::metadata(&zip_file).unwrap().len(), sha256: zip_hash, parts: None }),
+        };
+        let stop = AtomicBool::new(false);
+        let mut asked = Vec::new();
+        let mut fetched = |asset: &Setup, path: &Path, _: &AtomicBool| {
+            asked.push(asset.url.clone());
+            match asset.url.as_str() {
+                SUMS => fs::write(path, &sums).unwrap(),
+                _ => { fs::copy(&zip_file, path).unwrap(); }
+            }
+            Ok(())
+        };
+        let outcome = stage_with(&release, None, &Settings::default(), data.path(), &stop, &mut fetched);
+        assert_eq!(outcome, Result::Ready("0.1.26".into()));
+        assert_eq!(asked, [SUMS, zip_name], "full zip containing straydog.exe must not also fetch standalone exe");
     }
 
     /// Run only against an explicitly prepared, isolated DOGMIND_DATA and model.

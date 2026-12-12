@@ -237,6 +237,11 @@ impl PartialOrd for Version {
     }
 }
 
+/// Whether `text` parses as a release version (`major.minor[.patch][-pre]`).
+pub fn is_valid_version(text: &str) -> bool {
+    parse_version(text).is_some()
+}
+
 /// Whether `found` is a later version than `running`, by the numbers (1.10.0 is later than 1.9.0). A pre-release comes before the release it leads up to, so `0.2.0-beta.1` is
 /// not later than `0.2.0` (and `0.2.0` is later than `0.2.0-beta.1`), but is later than `0.1.9`. A name that is no version is not later.
 pub fn is_newer(found: &str, running: &str) -> bool {
@@ -797,18 +802,34 @@ fn follow<'a>(first: &Url, headers: &[(String, String)], accepted: u16, test_ser
 }
 
 /// The setup into `partial`, hashed as it comes. It is sent on at most five times, and only to github.com and GitHub's storage; its size is the one published, in its head if it says and
-/// in what arrives; and what arrives has the hash that was published. Anything else is an error, and the caller deletes the file.
+/// in what arrives (or `Content-Length` capped at 2 GiB when `setup.size == 0`, as for a runtime pack pinned by `SHA256SUMS`); and what arrives has the hash that was published.
 fn stream(first: &Url, setup: &Setup, partial: &Path, test_server: Option<&Url>, on: &mut dyn FnMut(u64, u64), stop: &AtomicBool) -> Result<(), Failed> {
+    const MOST_UNBOUNDED: u64 = 2 << 30;
     // (what goes out says what program asks and that it wants the file: no sign-in, nothing of whoever is at the keyboard)
     let headers = [("User-Agent".to_string(), format!("Dogmind/{}", env!("CARGO_PKG_VERSION"))), ("Accept".to_string(), "application/octet-stream".to_string())];
     let (mut response, _) = follow(first, &headers, 200, test_server, stop)?;
-    if response.header("content-length").is_some_and(|length| length.trim().parse::<u64>().ok() != Some(setup.size)) {
-        return Err(Failed::DidNotMatch);
-    }
+    let header_len = response.header("content-length").and_then(|length| length.trim().parse::<u64>().ok());
+    let (expected_len, limit) = if setup.size > 0 {
+        if response.header("content-length").is_some() && header_len != Some(setup.size) {
+            return Err(Failed::DidNotMatch);
+        }
+        (Some(setup.size), setup.size)
+    } else {
+        if response.header("content-length").is_some() && header_len.is_none() {
+            return Err(Failed::DidNotMatch);
+        }
+        if let Some(len) = header_len {
+            if len == 0 || len > MOST_UNBOUNDED {
+                return Err(Failed::DidNotMatch);
+            }
+        }
+        (header_len, header_len.unwrap_or(MOST_UNBOUNDED))
+    };
+    let reported_total = expected_len.unwrap_or(0);
     let file = std::fs::File::create(partial).map_err(disk)?;
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
     let (mut hasher, mut done) = (Sha256::new(), 0u64);
-    on(0, setup.size);
+    on(0, reported_total);
     loop {
         if stop.load(Ordering::Relaxed) {
             return Err(Failed::Cancelled);
@@ -816,12 +837,12 @@ fn stream(first: &Url, setup: &Setup, partial: &Path, test_server: Option<&Url>,
         match response.next() {
             Ok(Some(bytes)) => {
                 done += bytes.len() as u64;
-                if done > setup.size {
+                if done > limit {
                     return Err(Failed::DidNotMatch);
                 }
                 hasher.update(&bytes);
                 out.write_all(&bytes).map_err(disk)?;
-                on(done, setup.size);
+                on(done, reported_total);
             }
             Ok(None) => break,
             Err(failure) => return Err(failed_of(failure)),
@@ -830,7 +851,7 @@ fn stream(first: &Url, setup: &Setup, partial: &Path, test_server: Option<&Url>,
     let file = out.into_inner().map_err(|error| disk(error.into_error()))?;
     file.sync_all().map_err(disk)?;
     drop(file);
-    if done != setup.size || hex(&hasher.finalize()) != setup.sha256 {
+    if done == 0 || expected_len.is_some_and(|len| done != len) || hex(&hasher.finalize()) != setup.sha256 {
         return Err(Failed::DidNotMatch);
     }
     Ok(())
@@ -1171,7 +1192,7 @@ mod tests {
     }
 
     fn with_length(status: &str, body: &str) -> String {
-        format!("HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}", body.len())
     }
 
     #[test]
@@ -1563,14 +1584,14 @@ mod tests {
             });
         match asked {
             None => {
-                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\n\r\n").as_bytes());
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\n\r\n").as_bytes());
                 body.write(stream, 0, total);
                 sent.fetch_add(total, Ordering::Relaxed);
             }
             Some((from, to)) if from < total => {
                 let to = to.map_or(total - 1, |to| to.min(total - 1));
                 let said = if fault == Fault::WrongRange { (from + 1, to + 1) } else { (from, to) };
-                let _ = stream.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n\r\n", said.0, said.1, to - from + 1).as_bytes());
+                let _ = stream.write_all(format!("HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes {}-{}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n\r\n", said.0, said.1, to - from + 1).as_bytes());
                 let until = if fault == Fault::Short { from + (to - from + 1) / 2 } else { to + 1 };
                 body.write(stream, from, until);
                 sent.fetch_add(until - from, Ordering::Relaxed);
@@ -1579,7 +1600,7 @@ mod tests {
                 }
             }
             Some(_) => {
-                let _ = stream.write_all(format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\n\r\n").as_bytes());
+                let _ = stream.write_all(format!("HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\n\r\n").as_bytes());
             }
         }
     }
@@ -1717,13 +1738,13 @@ mod tests {
 
     /// A whole answer: 200 and these bytes, with their length.
     fn file_answer(bytes: &[u8]) -> Answer {
-        let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", bytes.len()).into_bytes();
+        let mut answer = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", bytes.len()).into_bytes();
         answer.extend_from_slice(bytes);
         Answer::Whole(answer)
     }
 
     fn redirect_to(location: &str) -> Answer {
-        Answer::Whole(format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n").into_bytes())
+        Answer::Whole(format!("HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n").into_bytes())
     }
 
     /// What is in a folder, by name.
@@ -2571,7 +2592,7 @@ mod tests {
             scene.assert_fetched_whole(scene.obtain(&server, &setup));
         }
         // a server that has no such range to give
-        let server = scene.server(Answer::Whole(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n".to_vec()), Answer::Ranged(Body::Bytes(scene.parts_bytes.clone()), Fault::None));
+        let server = scene.server(Answer::Whole(b"HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec()), Answer::Ranged(Body::Bytes(scene.parts_bytes.clone()), Fault::None));
         let setup = scene.setup(&server);
         assert_eq!(scene.assembled(&server, &setup), Err(ranges::Not::Because(ranges::NOT_FETCHED)));
     }
@@ -2639,5 +2660,25 @@ mod tests {
         let ready = obtain_within("0.2.0", &setup, Some(&install), &out, Some(&server.as_url()), &mut |_, _| {}, &AtomicBool::new(false)).unwrap();
         println!("range path: {} bytes of bodies served, {} of {} for the setup, {} requests, {:?}; made {}", server.sent(), server.sent() - parts_bytes.len() as u64, size, server.requests().len(), began.elapsed(), ready.path.display());
         println!("range path: made setup is {} bytes, sha256 {}", ready.size, ready.sha256);
+    }
+
+    #[test]
+    fn stream_with_zero_size_verifies_sha256_and_content_length() {
+        let payload = b"cublas-pack-bytes-verified-by-sha256".to_vec();
+        let digest = sha_of(&payload);
+        let server = Server::start(|_| vec![
+            ("/pack.zip".to_string(), file_answer(&payload)),
+        ]);
+        let dir = crate::in_container::tempdir().unwrap();
+        let dest = dir.path().join("pack.zip");
+        let url = Url::parse(&server.url("/pack.zip")).unwrap();
+        let mut last_progress = (0u64, 0u64);
+        let ok_setup = Setup { url: server.url("/pack.zip"), size: 0, sha256: digest, parts: None };
+        stream(&url, &ok_setup, &dest, Some(&server.as_url()), &mut |done, total| last_progress = (done, total), &AtomicBool::new(false)).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert_eq!(last_progress, (payload.len() as u64, payload.len() as u64));
+
+        let bad_setup = Setup { url: server.url("/pack.zip"), size: 0, sha256: "0".repeat(64), parts: None };
+        assert!(matches!(stream(&url, &bad_setup, &dest, Some(&server.as_url()), &mut |_, _| {}, &AtomicBool::new(false)), Err(Failed::DidNotMatch)));
     }
 }

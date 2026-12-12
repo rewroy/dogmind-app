@@ -35,7 +35,7 @@ Windows 11 で、管理者権限なしで動きます。[Releases](https://githu
 
 | 種類 | 内容 | キー |
 | --- | --- | --- |
-| この PC の Straydog | 選んだときにアプリが取得する Straydog の最新リリース(約 0.6 GB)と、モデル | 不要 |
+| この PC の Straydog | 選んだときにアプリが取得する Straydog の最新リリース(初回はエンジン約 75 MB と cuBLAS パック約 407 MB、2 回目以降の更新はエンジン本体のみ)と、モデル | 不要 |
 | OpenAI 互換 | 別のマシンの Straydog や、同じ形の API を持つサービス | 貼り付け、または `env:NAME` |
 | Codex | 公式の Codex CLI を通した ChatGPT のプラン(先に `codex login`) | CLI のもの |
 | Claude | Messages API | 貼り付け、または `env:ANTHROPIC_API_KEY` |
@@ -46,7 +46,7 @@ Windows 11 で、管理者権限なしで動きます。[Releases](https://githu
 
 - コマンドはサンドボックス(AppContainer)の中で動きます。書き込めるのは作業フォルダーだけで、ネットワークは確認したときだけです。
 - 編集とコマンドは、実行の前に確認を求めます。
-- 会話は「設定 > プライバシー」で暗号化できます(既定はオフ)。
+- 会話は「設定 > プライバシー」で暗号化できます(既定はオフ)。`/lock` でいつでもロックでき、「この PC で覚える」がオフのときは Windows の画面ロックでも自動でロックします。
 
 ## プライバシー
 

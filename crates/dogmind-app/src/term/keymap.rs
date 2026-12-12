@@ -49,6 +49,16 @@ fn csi(mods: Mods, number: Option<u8>, last: char) -> Keyed {
     Keyed::Send(text.into_bytes())
 }
 
+/// What the key `vk` sends with these modifiers held, honoring ConPTY's `win32-input-mode` (`ESC[?9001h`) for `Ctrl+Space`
+/// so Windows ConPTY receives `VK_SPACE` + `LEFT_CTRL_PRESSED` directly instead of reverse-mapping raw NUL (0x00) to `Shift+2` (`"` on JIS layouts).
+pub fn key_for_mode(vk: u16, mods: Mods, application_cursor: bool, win32_input: bool) -> Keyed {
+    if win32_input && vk == VK_SPACE && mods.ctrl && !mods.alt {
+        let cs = 0x0008u32 | if mods.shift { 0x0010 } else { 0 };
+        return Keyed::Send(format!("\x1b[32;57;32;1;{cs};1_\x1b[32;57;32;0;{cs};1_").into_bytes());
+    }
+    key(vk, mods, application_cursor)
+}
+
 /// What the key `vk` sends with these modifiers held. `application_cursor` is the shell's asking for the arrows and Home and End as `SS3` (DECCKM): what a full-screen program does.
 pub fn key(vk: u16, mods: Mods, application_cursor: bool) -> Keyed {
     // The cursor keys: a letter after `CSI`, or `SS3` in the mode of a program that asked, and with a modifier held `CSI 1 ; m` either way.
@@ -214,6 +224,10 @@ mod tests {
         assert_eq!(sent(VK_OEM_6, CTRL, false), "\\x1d");
         assert_eq!(sent(VK_OEM_MINUS, CTRL, false), "\\x1f");
         assert_eq!(sent(VK_OEM_2, CTRL, false), "\\x1f");
+        // Under ConPTY win32-input-mode (ESC[?9001h), Ctrl+Space sends the Win32 key sequence instead of raw NUL.
+        assert_eq!(key_for_mode(VK_SPACE, CTRL, false, true), Keyed::Send(b"\x1b[32;57;32;1;8;1_\x1b[32;57;32;0;8;1_".to_vec()));
+        assert_eq!(key_for_mode(VK_SPACE, Mods { shift: true, ctrl: true, alt: false }, false, true), Keyed::Send(b"\x1b[32;57;32;1;24;1_\x1b[32;57;32;0;24;1_".to_vec()));
+        assert_eq!(key_for_mode(VK_SPACE, CTRL, false, false), Keyed::Send(vec![0x00]));
     }
 
     #[test]

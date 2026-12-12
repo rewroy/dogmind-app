@@ -138,7 +138,9 @@ pub fn remove_key(store: &dyn KeyStore, setting: &str) -> Option<String> {
 /// Whether this can be the name of a variable of the environment; a key pasted there cannot.
 pub fn is_variable_name(name: &str) -> bool {
     let mut letters = name.chars();
-    letters.next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_') && letters.all(|c| c.is_ascii_alphanumeric() || c == '_') && !holds_a_key_itself(name)
+    let valid_ident = letters.next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && letters.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    valid_ident && !starts_like_secret_key(name)
 }
 
 impl ProviderConfig {
@@ -217,15 +219,31 @@ pub fn address_holds_a_key(address: &str) -> bool {
 /// What to do with a key where the name of a variable is asked for.
 pub const VARIABLE_NAME_ONLY: &str = "That is not the name of an environment variable. A key itself goes in the API key field above.";
 
+fn starts_like_secret_key(value: &str) -> bool {
+    const OPENINGS: [&str; 10] = ["sk-", "sk_", "rk_", "xai-", "gsk_", "ghp_", "gho_", "github_pat_", "AIza", "pk-"];
+    OPENINGS.iter().any(|opening| value.starts_with(opening))
+        || (value.len() == 20 && (value.starts_with("AKIA") || value.starts_with("ASIA")) && value.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+}
+
+fn is_plain_env_var_name(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars.next().is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+        && value.contains('_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && !starts_like_secret_key(value)
+}
+
 /// Whether what is in a setting that names where a key is looks like the key: the settings are a plain file, and its words would be shown in errors.
 pub fn holds_a_key_itself(value: &str) -> bool {
     let value = value.trim();
     if value.is_empty() || value.starts_with("env:") || value.contains(['\\', '/', ' ', ':']) {
         return false;
     }
-    const OPENINGS: [&str; 7] = ["sk-", "sk_", "xai-", "gsk_", "ghp_", "AIza", "pk-"];
-    // (a file's name is short, or has its extension)
-    OPENINGS.iter().any(|opening| value.starts_with(opening)) || (value.chars().count() >= 24 && !value.contains('.'))
+    if starts_like_secret_key(value) {
+        return true;
+    }
+    // Non-ASCII connection names (e.g. Japanese) and ALL_CAPS_ENV_VAR identifiers are not API keys.
+    value.is_ascii() && value.chars().count() >= 24 && !value.contains('.') && !is_plain_env_var_name(value)
 }
 
 /// How many workspaces the list keeps: what commands were given in one that falls off it is taken back (`dogmind_agent::workspace_grants`).
@@ -247,6 +265,16 @@ pub struct Settings {
     pub compact_tools: bool,
     /// The engine inside the app: its VRAM budget in GiB, its context in tokens and its port.
     pub vram: Option<f64>,
+    /// Optional multi-GPU selection (`--gpu`, e.g. `"0,1"`), per-GPU VRAM (`--vram`, e.g. `"30,10"`), and split mode (`--split-mode`, `"experts"` or `"layer"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_per_gpu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_mode: Option<String>,
+    /// Disable Straydog on-disk prefix cache (`--no-prefix-cache`). Automatically enforced when conversations are encrypted without a remembered key.
+    #[serde(default)]
+    pub no_prefix_cache: bool,
     pub context: Option<u32>,
     /// Speed first, for a PC short of memory: the engine leaves a partially resident model's low-weight routes on the CPU out
     /// (`--expert-floor`). Off by default; it changes answers a little.
@@ -361,6 +389,10 @@ impl Default for Settings {
             show_thinking: false,
             compact_tools: true,
             vram: None,
+            gpu: None,
+            vram_per_gpu: None,
+            split_mode: None,
+            no_prefix_cache: false,
             context: None,
             speed_first: false,
             keep_conversation: false,
@@ -638,10 +670,10 @@ pub fn same_or_inside(path: &Path, folder: &Path) -> bool {
 }
 
 /// The folders this app makes in its data folder, by name.
-const MADE_FOLDERS: [&str; 9] = ["sessions", "memory", "preview", "crashes", "attachments", "models", "updates", "engine-updates", "for-sandbox"];
+const MADE_FOLDERS: [&str; 10] = ["sessions", "memory", "preview", "crashes", "attachments", "models", "updates", "engine-updates", "for-sandbox", "browser"];
 /// The beginnings of the names of the files it makes there: each as it is, written beside itself first (`.part`, `.partial`), or
 /// moved aside when it could not be read (`.broken`, `.unreadable-TIME.json`), or the engine's copies of its own (`engine.toml.old`).
-const MADE_FILES: [&str; 13] = ["settings.json", "engine.toml", "engine.log", "permissions.json", "permissions.partial", "permissions.unreadable-", "workspace-grants.json", "read-folders.json", "mcp.json", "mcp.partial", "report.txt", "conversation-key.json", "workspace-sids.txt"];
+const MADE_FILES: [&str; 15] = ["settings.json", "engine.toml", "engine.log", "engine-error.txt", "instructions.md", "permissions.json", "permissions.partial", "permissions.unreadable-", "workspace-grants.json", "read-folders.json", "mcp.json", "mcp.partial", "report.txt", "conversation-key.json", "workspace-sids.txt"];
 
 /// Whether the app makes this, at the top of its data folder: a name of its own, a folder as a folder and a file as a file.
 fn made_here(path: &Path) -> bool {
@@ -1238,5 +1270,23 @@ mod tests {
         back.save(&path).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(!written.contains("terminal_shell") && !written.contains("\"terminal\""), "{written}");
+    }
+
+    #[test]
+    fn long_env_var_names_and_japanese_provider_names_are_accepted() {
+        assert!(is_variable_name("DOGMIND_ANTHROPIC_API_KEY"));
+        assert!(is_variable_name("AZURE_OPENAI_PRODUCTION_KEY"));
+        assert!(!holds_a_key_itself("DOGMIND_ANTHROPIC_API_KEY"));
+        assert!(!holds_a_key_itself("自宅サーバーの大型モデル接続用プロファイル名前テストです"));
+        let p = ProviderConfig {
+            name: "自宅サーバーの大型モデル接続用プロファイル名前テストです".into(),
+            kind: Kind::Anthropic,
+            base_url: String::new(),
+            model: String::new(),
+            api_key: "env:DOGMIND_ANTHROPIC_API_KEY".into(),
+        };
+        assert_eq!(p.problem(), None);
+        assert!(MADE_FOLDERS.contains(&"browser"));
+        assert!(MADE_FILES.contains(&"engine-error.txt") && MADE_FILES.contains(&"instructions.md"));
     }
 }

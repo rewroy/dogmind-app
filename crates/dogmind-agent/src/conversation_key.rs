@@ -91,12 +91,16 @@ pub struct Cipher {
     fingerprint: String,
 }
 
+fn wipe(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: volatile zeroing prevents the compiler from eliding key-material clearing.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+}
+
 impl Drop for Cipher {
     fn drop(&mut self) {
-        for byte in &mut self.dek {
-            // SAFETY: a plain byte of this value; volatile, so that the clearing is not optimized away.
-            unsafe { std::ptr::write_volatile(byte, 0) };
-        }
+        wipe(&mut self.dek);
     }
 }
 
@@ -628,19 +632,26 @@ impl Keystore {
             return Err(KeyError::Exists);
         }
         let cipher = Cipher::generate()?;
-        let recovery_raw = random_bytes::<RECOVERY_BYTES>()?;
+        let mut recovery_raw = random_bytes::<RECOVERY_BYTES>()?;
         let recovery = format_recovery(&recovery_raw);
+        wipe(&mut recovery_raw);
         let (pass_salt, rec_salt) = (random_bytes::<SALT_BYTES>()?, random_bytes::<SALT_BYTES>()?);
         let cost = Keystore::cost();
         let dek_wrapped_dpapi = if remember { Some(b64e(&dpapi(&cipher.dek, true).map_err(|_| KeyError::Failed(NOT_REMEMBERED.into()))?)) } else { None };
+        let mut pass_kek = derive(passphrase, &pass_salt, &cost)?;
+        let dek_wrapped_passphrase = wrap(&cipher.dek, &pass_kek, "passphrase");
+        wipe(&mut pass_kek);
+        let mut rec_kek = derive(&normalize_recovery(&recovery), &rec_salt, &cost)?;
+        let dek_wrapped_recovery = wrap(&cipher.dek, &rec_kek, "recovery");
+        wipe(&mut rec_kek);
         let stored = Stored {
             version: VERSION,
             kdf: "scrypt".into(),
             scrypt: cost.clone(),
             passphrase_salt: b64e(&pass_salt),
             recovery_salt: b64e(&rec_salt),
-            dek_wrapped_passphrase: wrap(&cipher.dek, &derive(passphrase, &pass_salt, &cost)?, "passphrase")?,
-            dek_wrapped_recovery: wrap(&cipher.dek, &derive(&normalize_recovery(&recovery), &rec_salt, &cost)?, "recovery")?,
+            dek_wrapped_passphrase: dek_wrapped_passphrase?,
+            dek_wrapped_recovery: dek_wrapped_recovery?,
             dek_wrapped_dpapi,
             dek_fingerprint: cipher.fingerprint.clone(),
             pending: pending.map(|pending| pending.word().to_string()),
@@ -655,9 +666,12 @@ impl Keystore {
 
     fn open_slot(&self, secret: &str, salt: &str, wrapped: &str, slot: &str) -> Result<Arc<Cipher>, KeyError> {
         let salt = b64d(salt).ok_or_else(|| KeyError::Corrupt("a salt".into()))?;
-        let kek = derive(secret, &salt, self.cost_of(slot))?;
-        let dek = unwrap_with(wrapped, &kek, slot).ok_or(KeyError::Wrong)?;
+        let mut kek = derive(secret, &salt, self.cost_of(slot))?;
+        let unwrapped = unwrap_with(wrapped, &kek, slot);
+        wipe(&mut kek);
+        let mut dek = unwrapped.ok_or(KeyError::Wrong)?;
         let cipher = Cipher::from_dek(dek);
+        wipe(&mut dek);
         // (a key that opens but is not the one this file is for: the file was changed)
         if cipher.fingerprint != self.stored.dek_fingerprint {
             forget(&cipher.fingerprint);
@@ -679,8 +693,16 @@ impl Keystore {
     pub fn unlock_remembered(&self) -> Result<Arc<Cipher>, KeyError> {
         let wrapped = self.stored.dek_wrapped_dpapi.as_deref().ok_or(KeyError::NotRemembered)?;
         let blob = b64d(wrapped).ok_or(KeyError::NotRemembered)?;
-        let dek: [u8; DEK_BYTES] = dpapi(&blob, false).map_err(|_| KeyError::NotRemembered)?.try_into().map_err(|_| KeyError::NotRemembered)?;
+        let mut raw = dpapi(&blob, false).map_err(|_| KeyError::NotRemembered)?;
+        let mut dek = [0u8; DEK_BYTES];
+        if raw.len() != DEK_BYTES {
+            wipe(&mut raw);
+            return Err(KeyError::NotRemembered);
+        }
+        dek.copy_from_slice(&raw);
+        wipe(&mut raw);
         let cipher = Cipher::from_dek(dek);
+        wipe(&mut dek);
         if cipher.fingerprint != self.stored.dek_fingerprint {
             forget(&cipher.fingerprint);
             return Err(KeyError::NotRemembered);
@@ -724,7 +746,10 @@ impl Keystore {
         let (salt, cost) = (random_bytes::<SALT_BYTES>()?, Keystore::cost());
         let mut stored = self.stored.clone();
         stored.passphrase_salt = b64e(&salt);
-        stored.dek_wrapped_passphrase = wrap(&cipher.dek, &derive(new, &salt, &cost)?, "passphrase")?;
+        let mut kek = derive(new, &salt, &cost)?;
+        let wrapped = wrap(&cipher.dek, &kek, "passphrase");
+        wipe(&mut kek);
+        stored.dek_wrapped_passphrase = wrapped?;
         // (at the cost of now: a key file of the lower one keeps it for its other slot)
         stored.passphrase_scrypt = (cost != stored.scrypt).then_some(cost);
         self.rewrap(stored)
@@ -742,11 +767,15 @@ impl Keystore {
 
     /// A new recovery code, shown once, for the same key: the old one stops working.
     pub fn new_recovery_code(&mut self, cipher: &Cipher) -> Result<String, KeyError> {
-        let (raw, salt, cost) = (random_bytes::<RECOVERY_BYTES>()?, random_bytes::<SALT_BYTES>()?, Keystore::cost());
+        let (mut raw, salt, cost) = (random_bytes::<RECOVERY_BYTES>()?, random_bytes::<SALT_BYTES>()?, Keystore::cost());
         let code = format_recovery(&raw);
+        wipe(&mut raw);
         let mut stored = self.stored.clone();
         stored.recovery_salt = b64e(&salt);
-        stored.dek_wrapped_recovery = wrap(&cipher.dek, &derive(&normalize_recovery(&code), &salt, &cost)?, "recovery")?;
+        let mut kek = derive(&normalize_recovery(&code), &salt, &cost)?;
+        let wrapped = wrap(&cipher.dek, &kek, "recovery");
+        wipe(&mut kek);
+        stored.dek_wrapped_recovery = wrapped?;
         stored.recovery_scrypt = (cost != stored.scrypt).then_some(cost);
         self.rewrap(stored)?;
         Ok(code)
