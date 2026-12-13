@@ -7094,8 +7094,10 @@ impl App {
             let mark_height = title_height(mark_width);
             let dog_bottom = dog * 91 / 100;
             // Under the name, the workspace the session will work in and the button that switches it: the chip under the composer says the
-            // same, but a session not begun yet is where the folder is chosen, and the eye is on the dog there.
-            let folder_row = s(ds::space::L) + s(START_NAME_ROW) + s(ds::size::CONTROL) + s(ds::space::XS);
+            // same, but a session not begun yet is where the folder is chosen, and the eye is on the dog there. It stands as far under the
+            // name as the first screen's button does: the name's descender reaches down to where the gap is measured from.
+            let under_mark = s(ds::space::XXL);
+            let folder_row = under_mark + s(START_NAME_ROW) + s(ds::size::CONTROL) + s(ds::space::XS);
             let greeting_height = bubble_height + dog_gap + dog_bottom + mark_height + folder_row + s(ds::space::XL);
             let mut greeting_folder = false;
             let card_top = foot;
@@ -7125,7 +7127,7 @@ impl App {
                     // picker over what lies below (`place_picker`).
                     let across = s(420).min(column);
                     let x = left + (column - across) / 2;
-                    let top = dog_top + dog_bottom + mark_height + s(ds::space::L);
+                    let top = dog_top + dog_bottom + mark_height + under_mark;
                     let (named, inset, choice) = (s(START_NAME_ROW), s(ds::space::XS), s(ds::size::CONTROL));
                     let card = rect(x, top, across, named + choice + inset);
                     shapes.push(Shape::Round { area: card, radius: s(ds::radius::CARD), fill: Some(theme::surface()), border: Some(theme::line()) });
