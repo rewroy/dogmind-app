@@ -144,12 +144,12 @@ pub(crate) fn redeclare_run_code(schemas: &mut Value) {
 const LONG_SPAN_LINES: usize = 8;
 
 /// Said once a session after a long span written whole: the tool's description alone did not change how a real model (DeepSeek-V4.1) wrote one.
-const RANGES_TOLD: &str = "note: next time, a span of many lines that read_file showed can be named by start_line and end_line as it numbered them, with only its first and last lines in old_string: the rest need not be written.";
+const RANGES_TOLD: &str = "note: next time, a span of many lines that read_file showed can be named by start_line and end_line as it numbered them, with only its first and last lines in old_string (both must have words, not just `}` or blank): the rest need not be written.";
 
 pub fn schemas() -> Value {
     let function = |name: &str, description: &str, properties: Value, required: &[&str]| json!({"type": "function", "function": {"name": name, "description": description, "parameters": {"type": "object", "properties": properties, "required": required}}});
     json!([
-        function("apply_patch", "Replace exact text in existing files. Set path inside each edit to the file containing its old_string. All edits land together or none do. Read the target if you need its exact text. old_string must match once (or `count` times), without line numbers. To replace many lines read_file showed, give start_line and end_line as it numbered them, and old_string only the first and last of them.", json!({
+        function("apply_patch", "Replace exact text in existing files. Set path inside each edit to the file containing its old_string. All edits land together or none do. Read the target if you need its exact text. old_string must match once (or `count` times), without line numbers. To replace many lines read_file showed, give start_line and end_line as it numbered them, and old_string only the first and last of them (both lines must have words, not just `}` or blank).", json!({
             "edits": {"type": "array", "items": {"type": "object", "properties": {"path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}, "count": {"type": "integer", "minimum": 1}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}}, "required": ["path", "old_string", "new_string"]}}
         }), &["edits"]),
         function("create_file", CREATE_FILE_IN_PARTS, json!({
@@ -1414,8 +1414,9 @@ impl Workbench {
     /// An edit that names its span by the lines read_file numbered (`start_line`, `end_line`), as one that gives the span's text: the model writes only
     /// its first and last lines in old_string, where a long span was written whole before (in the owner's records 47 edits of four lines or more,
     /// 59% of all old_string written). Only where the file is as the read that showed those numbers found it, so that a number means what the model
-    /// saw (after an edit of its own it reads again); its first and last lines must be the span's own, and have words in them, as a line of `}` or
-    /// none is everywhere and a span one off would match too; and the span must be in the file once. Any other edit is as it was.
+    /// saw (after an edit of its own it reads again); its first and last lines must be the span's own, and have words in them unless old_string matches
+    /// every line of the span (as a lone line of `}` or none is everywhere and a span one off would match too); and the span must be in the file once.
+    /// Any other edit is as it was.
     fn edit_by_lines(&self, number: usize, edit: &Value, workspace: &Path, expected: &[&str]) -> Result<Value, String> {
         let (start, end) = (edit.get("start_line"), edit.get("end_line"));
         if start.is_none() && end.is_none() {
@@ -1463,17 +1464,28 @@ impl Workbench {
         let line = |number: usize| &body[spans[number - 1].0..spans[number - 1].1];
         let old = text_arg(edit, "old_string").map_err(|error| format!("edit {which}: {error}"))?;
         let said: Vec<&str> = old.lines().map(|said| said.trim_end_matches('\r')).collect();
-        let (first, last) = (said.first().copied().unwrap_or(""), said.last().copied().unwrap_or(""));
         let same = |said: &str, number: usize| said.trim_end() == line(number).trim_end();
-        if !same(first, start) || !same(last, end) {
-            return Err(format!(
-                "edit {which}: old_string must hold line {start} first and line {end} last, as they are now; {given} has `{}` at {start} and `{}` at {end}. Read those lines again: nothing was changed",
-                line(start).trim_end(), line(end).trim_end()
-            ));
-        }
-        for number in [start, end] {
-            if !line(number).chars().any(char::is_alphanumeric) {
-                return Err(format!("edit {which}: line {number} of {given} has no words in it (`{}`), and such a line is in many places: start and end the span on lines with words, or give old_string whole: nothing was changed", line(number).trim_end()));
+        let matches_whole = |lines: &[&str]| {
+            lines.len() == end - start + 1 && lines.iter().enumerate().all(|(offset, text)| same(text, start + offset))
+        };
+        let split_lines: Vec<&str> = if old.is_empty() {
+            Vec::new()
+        } else {
+            old.split('\n').map(|said| said.trim_end_matches('\r')).collect()
+        };
+        let whole_span_matched = matches_whole(&said) || matches_whole(&split_lines);
+        if !whole_span_matched {
+            let (first, last) = (said.first().copied().unwrap_or(""), said.last().copied().unwrap_or(""));
+            if !same(first, start) || !same(last, end) {
+                return Err(format!(
+                    "edit {which}: old_string must hold line {start} first and line {end} last, as they are now; {given} has `{}` at {start} and `{}` at {end}. Read those lines again: nothing was changed",
+                    line(start).trim_end(), line(end).trim_end()
+                ));
+            }
+            for number in [start, end] {
+                if !line(number).chars().any(char::is_alphanumeric) {
+                    return Err(format!("edit {which}: line {number} of {given} has no words in it (`{}`), and such a line is in many places: start and end the span on lines with words, or give old_string whole: nothing was changed", line(number).trim_end()));
+                }
             }
         }
         let span = &body[spans[start - 1].0..spans[end - 1].1];
@@ -5362,6 +5374,38 @@ mod tests {
         let again = (1..=8).map(|at| format!("b {at}")).collect::<Vec<_>>().join("\n");
         let said = bench.run("apply_patch", &json!({"edits": [{"path": "b.rs", "old_string": again, "new_string": "b"}]}), dir.path(), &cancel).unwrap();
         assert!(!said.contains(RANGES_TOLD), "once a session: {said}");
+    }
+
+    /// A line-ranged edit ending on a punctuation-only or blank line still rejects two-line endpoints or a mismatched middle line,
+    /// but succeeds when old_string matches every line in the range and the span is unique.
+    #[test]
+    fn a_span_with_wordless_end_passes_only_when_old_string_matches_every_line() {
+        let (dir, mut bench, cancel) = bench();
+        let initial = "fn alpha() {\r\n    let x = 1;\r\n}\r\n\r\nfn beta() {\r\n    let y = 2;\r\n}\r\n";
+        std::fs::write(dir.path().join("c.rs"), initial).unwrap();
+        bench.run("read_file", &json!({"path": "c.rs"}), dir.path(), &cancel).unwrap();
+        let patch = |start: u64, end: u64, old: &str, new: &str| {
+            json!({"edits": [{"path": "c.rs", "start_line": start, "end_line": end, "old_string": old, "new_string": new}]})
+        };
+        // Endpoints only on a `}` line: still refused.
+        let err = bench.run("apply_patch", &patch(1, 3, "fn alpha() {\n}", "fn alpha() {}"), dir.path(), &cancel).unwrap_err();
+        assert!(err.contains("line 3 of c.rs has no words in it"), "{err}");
+        // Right line count but wrong middle line: still refused.
+        let err = bench.run("apply_patch", &patch(1, 3, "fn alpha() {\n    let x = 999;\n}", "fn alpha() {}"), dir.path(), &cancel).unwrap_err();
+        assert!(err.contains("line 3 of c.rs has no words in it"), "{err}");
+        // Every line of the span matches, including the `}` end line (with trailing newline tolerated): allowed.
+        bench.run("apply_patch", &patch(1, 3, "fn alpha() {\n    let x = 1;\n}\n", "fn alpha() {\n    let x = 10;\n}"), dir.path(), &cancel).unwrap();
+        let after = std::fs::read_to_string(dir.path().join("c.rs")).unwrap();
+        assert!(after.starts_with("fn alpha() {\r\n    let x = 10;\r\n}\r\n"), "{after:?}");
+        // Blank end line also passes when every line in the span matches.
+        bench.run("read_file", &json!({"path": "c.rs"}), dir.path(), &cancel).unwrap();
+        bench.run("apply_patch", &patch(2, 4, "    let x = 10;\n}\n", "    let x = 20;\n}"), dir.path(), &cancel).unwrap();
+        let after_blank = std::fs::read_to_string(dir.path().join("c.rs")).unwrap();
+        assert!(after_blank.starts_with("fn alpha() {\r\n    let x = 20;\r\n}\r\nfn beta()"), "{after_blank:?}");
+        // Tool schema and reminder both tell the model that ranged endpoints need words.
+        let apply_desc = schemas().as_array().unwrap().iter().find(|t| t["function"]["name"] == "apply_patch").unwrap()["function"]["description"].as_str().unwrap().to_string();
+        assert!(apply_desc.contains("must have words"), "{apply_desc}");
+        assert!(RANGES_TOLD.contains("must have words"), "{RANGES_TOLD}");
     }
 
     #[test]
