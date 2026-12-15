@@ -6,6 +6,7 @@
 
 use crate::lang::{t, tf};
 use crate::vision::Installed;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 const KEY: &str = "model_draft";
@@ -18,7 +19,7 @@ pub enum DrafterKind {
     Dflash2,
     /// Qwen3.8's MTP drafter: about 5 GB to download, and up to three tokens drafted at a time.
     Mtp,
-    /// DSpark, the drafter of DeepSeek-V4.1-Flash-1017 and Inkling-2-Mini: setup fetches it into the bundle's `dspark` folder unless told `--no-dspark`, and the
+    /// DSpark, the drafter of DeepSeek-V4.1-Flash-1214 (and future DeepSeek-V4.1-Flash releases) and Inkling-2-Mini: setup fetches it into the bundle's `dspark` folder unless told `--no-dspark`, and the
     /// engine drafts with it wherever its file is, unless the settings say `draft_max = 0`. No `model_draft` names it.
     Dspark,
 }
@@ -39,17 +40,25 @@ impl DrafterKind {
 
     /// The name the engine looks for in the folder `model_draft` names.
     pub fn file_name(self) -> &'static str {
-        self.file_name_for(None)
-    }
-
-    /// Model-specific drafter filename (Qwen4-35B-A3B uses its own DFlash2 GGUF).
-    pub fn file_name_for(self, model: Option<&str>) -> &'static str {
         match self {
-            DrafterKind::Dflash2 if model == Some("Qwen4-35B-A3B") => "Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
             DrafterKind::Dflash2 => "Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf",
             DrafterKind::Mtp => "Qwen3.8-Flash-Next-MTP-Q2_0.gguf",
-            DrafterKind::Dspark if model == Some("Inkling-2-Mini") => "dspark-Inkling-2-Mini-Q8_0.gguf",
-            DrafterKind::Dspark => "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf",
+            DrafterKind::Dspark => "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf",
+        }
+    }
+
+    /// Model-specific drafter filename (Qwen4-35B-A3B uses its own DFlash2 GGUF; DeepSeek-V4.1-Flash releases use `dspark-<model>-Q8_0.gguf`).
+    pub fn file_name_for(self, model: Option<&str>) -> Cow<'static, str> {
+        match self {
+            DrafterKind::Dflash2 if model == Some("Qwen4-35B-A3B") => Cow::Borrowed("Qwen4-35B-A3B-DFlash2-Q8_0.gguf"),
+            DrafterKind::Dflash2 => Cow::Borrowed("Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf"),
+            DrafterKind::Mtp => Cow::Borrowed("Qwen3.8-Flash-Next-MTP-Q2_0.gguf"),
+            DrafterKind::Dspark if model == Some("Inkling-2-Mini") => Cow::Borrowed("dspark-Inkling-2-Mini-Q8_0.gguf"),
+            DrafterKind::Dspark if model == Some("DeepSeek-V4.1-Flash-1214") => Cow::Borrowed("dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"),
+            DrafterKind::Dspark => match model.filter(|name| is_deepseek_v41_flash(name)) {
+                Some(name) => Cow::Owned(format!("dspark-{name}-Q8_0.gguf")),
+                None => Cow::Borrowed("dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"),
+            },
         }
     }
 
@@ -110,7 +119,7 @@ pub fn has_drafter_for(directory: &Path, kind: DrafterKind, model: Option<&str>)
     match kind {
         DrafterKind::Dflash2 => {
             if let Some(model) = model {
-                return directory.join(kind.file_name_for(Some(model))).is_file();
+                return directory.join(kind.file_name_for(Some(model)).as_ref()).is_file();
             }
             directory.join(kind.file_name()).is_file()
                 || std::fs::read_dir(directory).into_iter().flatten().flatten().any(|entry| {
@@ -123,13 +132,21 @@ pub fn has_drafter_for(directory: &Path, kind: DrafterKind, model: Option<&str>)
                 })
         }
         DrafterKind::Mtp => std::fs::read_dir(directory).into_iter().flatten().flatten().any(|entry| entry.path().extension().is_some_and(|extension| extension == "gguf")),
-        DrafterKind::Dspark => directory.join(kind.file_name_for(model)).is_file(),
+        DrafterKind::Dspark => directory.join(kind.file_name_for(model).as_ref()).is_file(),
     }
 }
 
-/// Whether `model` is one whose bundle has a DSpark drafter beside it: DeepSeek-V4.1-Flash-1017 and Inkling-2-Mini.
+/// Whether `model` names a DeepSeek-V4.1-Flash release (such as `DeepSeek-V4.1-Flash-1214`),
+/// with a plain filename-safe release suffix so it can be used directly in a DSpark filename.
+fn is_deepseek_v41_flash(model: &str) -> bool {
+    model
+        .strip_prefix("DeepSeek-V4.1-Flash-")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+}
+
+/// Whether `model` is one whose bundle has a DSpark drafter beside it: DeepSeek-V4.1-Flash releases and Inkling-2-Mini.
 pub fn model_has_dspark(model: Option<&str>) -> bool {
-    matches!(model, Some("DeepSeek-V4.1-Flash-1017" | "Inkling-2-Mini"))
+    model.is_some_and(|name| name == "Inkling-2-Mini" || is_deepseek_v41_flash(name))
 }
 
 /// DSpark's file of the model set up, where the engine looks for it: the `dspark` folder in the bundle's folder or in the one above (`model` names the
@@ -142,7 +159,7 @@ pub fn dspark_file(installed: &Installed) -> Option<PathBuf> {
     let root = if installed.model.is_file() { installed.model.parent()?.to_path_buf() } else { installed.model.clone() };
     let name = DrafterKind::Dspark.file_name_for(model);
     std::iter::once(root.clone()).chain(root.parent().map(Path::to_path_buf))
-        .map(|place| place.join(DrafterKind::Dspark.folder()).join(name))
+        .map(|place| place.join(DrafterKind::Dspark.folder()).join(name.as_ref()))
         .find(|path| path.is_file())
 }
 
@@ -607,7 +624,7 @@ mod tests {
         assert_eq!(dflash2_after_setup(&config), None, "no settings");
         std::fs::write(&config, "model = 'D:\\models\\Qwen3.8-Flash-Next\\Unsloth-UD-IQ1_S'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_S\"\n").unwrap();
         assert_eq!(dflash2_after_setup(&config), Some(PathBuf::from(r"D:\models\Qwen3.8-Flash-Next\dflash2")));
-        std::fs::write(&config, "model = 'D:\\models\\DeepSeek-V4.1-Flash-1017\\Unsloth-UD-IQ1_M'\nmodel_name = \"DeepSeek-V4.1-Flash-1017\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_M\"\n").unwrap();
+        std::fs::write(&config, "model = 'D:\\models\\DeepSeek-V4.1-Flash-1214\\Unsloth-UD-IQ1_M'\nmodel_name = \"DeepSeek-V4.1-Flash-1214\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_M\"\n").unwrap();
         assert_eq!(dflash2_after_setup(&config), None);
         // (settings of 0.1.3 and before name Qwen3.8 by its quantization alone)
         std::fs::write(&config, "model = 'D:\\m\\Qwen\\IQ2_XS'\nquant = \"IQ2_XS\"\n").unwrap();
@@ -637,7 +654,10 @@ mod tests {
     #[test]
     fn dspark_is_turned_off_by_draft_max_zero_and_on_by_taking_it_away() {
         let dir = crate::in_container::tempdir().unwrap();
-        for (model, quant, file) in [("DeepSeek-V4.1-Flash-1017", "UD-IQ1_M", "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf"), ("Inkling-2-Mini", "UD-Q8_K_XL", "dspark-Inkling-2-Mini-Q8_0.gguf")] {
+        for (model, quant, file) in [
+            ("DeepSeek-V4.1-Flash-1214", "UD-IQ1_M", "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"),
+            ("Inkling-2-Mini", "UD-Q8_K_XL", "dspark-Inkling-2-Mini-Q8_0.gguf"),
+        ] {
             let bundle = dir.path().join(model).join(quant);
             std::fs::create_dir_all(&bundle).unwrap();
             let config = dir.path().join(format!("{model}.toml"));
@@ -660,14 +680,18 @@ mod tests {
             assert_eq!(read().drafter_kind(), Some(DrafterKind::Dspark), "{model}: on again");
             assert_eq!(turn_on_dspark(&config), Ok(false), "already on");
         }
-        // (in the folder above the bundle, which all its quantizations share, as the engine looks there too)
-        let shared = dir.path().join("DeepSeek-V4.1-Flash-1017").join("dspark");
+        // (in the folder above the bundle, which all its quantizations share, as the engine looks there too;
+        // another release's DSpark file is not mistaken for its own, and path-traversal model names are rejected)
+        let shared = dir.path().join("DeepSeek-V4.1-Flash-1214").join("dspark");
         std::fs::create_dir_all(&shared).unwrap();
-        let other = dir.path().join("DeepSeek-V4.1-Flash-1017").join("UD-IQ2_XXS");
+        let other = dir.path().join("DeepSeek-V4.1-Flash-1214").join("UD-IQ2_XXS");
         std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(shared.join("dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf"), b"x").unwrap();
-        let installed = crate::vision::installed(&format!("model = '{}'\nmodel_name = \"DeepSeek-V4.1-Flash-1017\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ2_XXS\"\n", other.display())).unwrap();
+        std::fs::write(shared.join("dspark-DeepSeek-V4.1-Flash-other-Q8_0.gguf"), b"x").unwrap();
+        let installed = crate::vision::installed(&format!("model = '{}'\nmodel_name = \"DeepSeek-V4.1-Flash-1214\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ2_XXS\"\n", other.display())).unwrap();
+        assert_eq!((dspark_file(&installed), installed.drafter_kind()), (None, None));
+        std::fs::write(shared.join("dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"), b"x").unwrap();
         assert_eq!(installed.drafter_kind(), Some(DrafterKind::Dspark));
+        assert!(!model_has_dspark(Some("DeepSeek-V4.1-Flash-../evil")));
     }
 
     #[test]
@@ -679,7 +703,7 @@ mod tests {
             fetch_arguments_for(DrafterKind::Dflash2, &folder, Some("Qwen4-35B-A3B")),
             ["fetch-dflash", "--model-name", "Qwen4-35B-A3B", "--model-draft", &folder.display().to_string()]
         );
-        std::fs::write(folder.join(DrafterKind::Dflash2.file_name_for(Some("Qwen4-35B-A3B"))), b"x").unwrap();
+        std::fs::write(folder.join(DrafterKind::Dflash2.file_name_for(Some("Qwen4-35B-A3B")).as_ref()), b"x").unwrap();
         assert!(has_drafter_for(&folder, DrafterKind::Dflash2, Some("Qwen4-35B-A3B")));
         assert!(has_drafter(&folder, DrafterKind::Dflash2));
     }

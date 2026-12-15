@@ -260,9 +260,9 @@ mod tests {
         // (a newer setup says whose bundle it is, and who quantized it: two models may each have a UD-IQ1_M)
         let read = installed("model = 'C:\\m\\UD-IQ1_M'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_M\"\n").unwrap();
         assert_eq!(read.bundle, Bundle::new("Qwen3.8-Flash-Next", "Unsloth", "UD-IQ1_M"));
-        let old = installed("model = 'C:\\m\\GSQ-RCO-IQ2_XS'\nquant = \"GSQ-RCO-IQ2_XS\"\n").unwrap();
-        assert_eq!(old.bundle, Bundle::new("DeepSeek-V4.1-Flash-1017", "ISTA-DASLab", "IQ2_XS"));
-        assert_eq!((old.drafter.clone(), old.drafter_kind()), (None, None));
+        let deepseek = installed("model = 'C:\\m\\UD-IQ1_M'\nmodel_name = \"DeepSeek-V4.1-Flash-1214\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_M\"\n").unwrap();
+        assert_eq!(deepseek.bundle, Bundle::new("DeepSeek-V4.1-Flash-1214", "Unsloth", "UD-IQ1_M"));
+        assert_eq!((deepseek.drafter.clone(), deepseek.drafter_kind()), (None, None));
     }
 
     /// The settings with DFlash2 in use: its folder, or its file named by hand, and one put aside by a `#` is none.
@@ -320,10 +320,10 @@ mod tests {
     fn deepseeks_file_with_its_shards_counts_and_an_unfinished_one_does_not() {
         let dir = crate::in_container::tempdir().unwrap();
         let (_, read) = setup(dir.path(), "");
-        file(&read.model.join("DeepSeek-V4.1-Flash-1017-Vision-BF16.gguf.part"));
-        file(&read.model.join("DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS.gguf"));
+        file(&read.model.join("DeepSeek-V4.1-Flash-1214-Vision-BF16.gguf.part"));
+        file(&read.model.join("DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf"));
         assert_eq!(state(&read), State::Absent);
-        let whole = read.model.join("DeepSeek-V4.1-Flash-1017-Vision-BF16.gguf");
+        let whole = read.model.join("DeepSeek-V4.1-Flash-1214-Vision-BF16.gguf");
         file(&whole);
         assert_eq!(state(&read), State::On(whole));
     }

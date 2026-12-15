@@ -7094,8 +7094,10 @@ impl App {
             let mark_height = title_height(mark_width);
             let dog_bottom = dog * 91 / 100;
             // Under the name, the workspace the session will work in and the button that switches it: the chip under the composer says the
-            // same, but a session not begun yet is where the folder is chosen, and the eye is on the dog there.
-            let folder_row = s(ds::space::L) + s(START_NAME_ROW) + s(ds::size::CONTROL) + s(ds::space::XS);
+            // same, but a session not begun yet is where the folder is chosen, and the eye is on the dog there. It stands as far under the
+            // name as the first screen's button does: the name's descender reaches down to where the gap is measured from.
+            let under_mark = s(ds::space::XXL);
+            let folder_row = under_mark + s(START_NAME_ROW) + s(ds::size::CONTROL) + s(ds::space::XS);
             let greeting_height = bubble_height + dog_gap + dog_bottom + mark_height + folder_row + s(ds::space::XL);
             let mut greeting_folder = false;
             let card_top = foot;
@@ -7125,7 +7127,7 @@ impl App {
                     // picker over what lies below (`place_picker`).
                     let across = s(420).min(column);
                     let x = left + (column - across) / 2;
-                    let top = dog_top + dog_bottom + mark_height + s(ds::space::L);
+                    let top = dog_top + dog_bottom + mark_height + under_mark;
                     let (named, inset, choice) = (s(START_NAME_ROW), s(ds::space::XS), s(ds::size::CONTROL));
                     let card = rect(x, top, across, named + choice + inset);
                     shapes.push(Shape::Round { area: card, radius: s(ds::radius::CARD), fill: Some(theme::surface()), border: Some(theme::line()) });
@@ -21292,7 +21294,7 @@ mod tests {
     fn model_sliders_use_card_memory_and_engine_limits() {
         let list = r#"{"machine":{"gpus":[{"name":"A","total_bytes":17179869184},{"name":"B","total_bytes":8589934592}]},"bundles":[
             {"model":"Qwen3.8-Flash-Next","provider":"P","quant":"Q2_0","runs":true,"context":32768,"context_max":262144},
-            {"model":"DeepSeek-V4.1-Flash-1017","provider":"P","quant":"IQ2_XS","runs":true,"context":65536,"context_max":1048576}]}"#;
+            {"model":"DeepSeek-V4.1-Flash-1214","provider":"P","quant":"IQ2_XS","runs":true,"context":65536,"context_max":1048576}]}"#;
         let catalog = engine::parse_list(list, true).unwrap();
         assert_eq!(catalog.gpu_vram_bytes.map(vram_steps_for_bytes), Some(800));
         let qwen = catalog.entries.iter().find(|entry| entry.name.starts_with("Qwen")).unwrap();
@@ -21329,13 +21331,13 @@ mod tests {
     fn the_models_list_has_what_is_here_first_and_the_rest_folded_by_model() {
         let list = r#"{"machine":{"gpus":[{"name":"A","total_bytes":17179869184}]},"bundles":[
             {"model":"Qwen3.8-Flash-Next","provider":"Unsloth","quant":"UD-IQ1_S","runs":true,"recommended":true,"download_bytes":72000000000},
-            {"model":"DeepSeek-V4.1-Flash-1017","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"download_bytes":275000000000},
+            {"model":"DeepSeek-V4.1-Flash-1214","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"download_bytes":275000000000},
             {"model":"Qwen3.8-Flash-Next","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"download_bytes":74000000000},
             {"model":"Qwen3.8-Flash-Next","provider":"ISTA-DASLab","quant":"IQ3_S","runs":true,"download_bytes":90000000000},
             {"model":"Qwen4-35B-A3B","provider":"Unsloth","quant":"UD-Q4_K_XL","runs":true,"download_bytes":37000000000}]}"#;
         let catalog = engine::parse_list(list, true).unwrap().entries;
         // (by model and quantization: IQ2_XS is DeepSeek's as well as Qwen3.8's)
-        let at = |quant: &str| catalog.iter().position(|entry| entry.bundle.as_ref().is_some_and(|bundle| bundle.quant == quant && bundle.model.as_deref() != Some("DeepSeek-V4.1-Flash-1017"))).unwrap();
+        let at = |quant: &str| catalog.iter().position(|entry| entry.bundle.as_ref().is_some_and(|bundle| bundle.quant == quant && bundle.model.as_deref() != Some("DeepSeek-V4.1-Flash-1214"))).unwrap();
         let mut have = vec![Have::None; catalog.len()];
         have[at("IQ2_XS")] = Have::InUse;
         have[at("UD-Q4_K_XL")] = Have::Here;
@@ -21371,7 +21373,7 @@ mod tests {
     fn the_models_page_opens_on_the_model_set_up() {
         let list = r#"{"machine":{"gpus":[{"name":"A","total_bytes":17179869184}]},"bundles":[
             {"model":"Qwen3.8-Flash-Next","provider":"Unsloth","quant":"UD-IQ1_S","runs":true,"recommended":true,"context":262144,"context_max":262144},
-            {"model":"DeepSeek-V4.1-Flash-1017","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"context":65536,"context_max":1048576},
+            {"model":"DeepSeek-V4.1-Flash-1214","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"context":65536,"context_max":1048576},
             {"model":"Qwen3.8-Flash-Next","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"context":262144,"context_max":262144}]}"#;
         let catalog = engine::parse_list(list, true).unwrap().entries;
         let row = |config: &str| opening_row(&catalog, crate::vision::installed(config).as_ref().map(|installed| &installed.bundle));
