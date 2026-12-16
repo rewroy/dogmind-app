@@ -1200,7 +1200,7 @@ fn records_note(records: &[PathBuf]) -> Option<String> {
     let sessions = records.first().filter(|folder| folder.is_dir())?;
     let log = records.get(1).filter(|file| file.is_file()).map_or(String::new(), |file| format!(", the engine's log is `{}`", file.display()));
     let installed = records.get(2).filter(|folder| folder.is_dir()).map_or(String::new(), |folder| format!(", and the app is installed in `{}`", folder.display()));
-    Some(format!("- Dogmind's own conversations on this machine, each with its trajectory, are in `{}`{log}{installed}: commands and the tools can read them, and write in none of it.", sessions.display()))
+    Some(format!("- Dogmind's own conversations on this machine, each with its trajectory, are in `{}`{log}{installed}: commands and the tools can read only those exact paths (write in none of them). Their parent app-data folder holds settings and credentials; do not list or read other files in it.", sessions.display()))
 }
 
 /// Whether the reasoning, as it streams, has become a draft of what is to be written: a run of `DRAFT_LINES` lines of code of its own. What it was shown (`lines_shown`) and says again is
@@ -1638,6 +1638,8 @@ struct Agent {
     always_files: Vec<PathBuf>,
     always_folders: Vec<PathBuf>,
     always_networks: Vec<String>,
+    /// Workspaces where restricted-token `cargo` (`cargo_lifted`) has been allowed for this session.
+    always_cargo: Vec<PathBuf>,
     /// The `create_file` calls of this response that were cut off: their results say so, and go on from there.
     cut_writes: HashMap<String, (String, String)>,
     used: u64,
@@ -1922,6 +1924,7 @@ impl Agent {
             always_files: Vec::new(),
             always_folders: Vec::new(),
             always_networks: Vec::new(),
+            always_cargo: Vec::new(),
             cut_writes: HashMap::new(),
             used: 0,
             counted: 0,
@@ -2336,6 +2339,7 @@ impl Agent {
         self.always_files.clear();
         self.always_folders.clear();
         self.always_networks.clear();
+        self.always_cargo.clear();
         self.session_servers.clear();
         self.used = 0;
         self.counted = 0;
@@ -4737,11 +4741,13 @@ impl Agent {
             // (a site is the person's to trust, with a page in the conversation too: that is when they are asked)
             Some(AlwaysScope::Network(_)) if tool == "web_read" => true,
             Some(AlwaysScope::Network(_)) => !web_seen && risk < Risk::High && reason.as_deref() == Some(safety::REASON_NETWORK),
+            Some(AlwaysScope::Cargo(_)) => !web_seen && risk < Risk::High && reason.as_deref() == Some(safety::REASON_CARGO_OUTSIDE),
             Some(_) => !web_seen,
             None => risk < Risk::High && !from_web,
         };
         if let Some(scope) = scope.as_ref().filter(|_| offered) {
-            if safety::covered(scope, &self.always_files, &self.always_folders, &self.always_networks) {
+            let cargo_covered = matches!(scope, AlwaysScope::Cargo(root) if self.always_cargo.iter().any(|known| safety::inside(known, root)));
+            if cargo_covered || safety::covered(scope, &self.always_files, &self.always_folders, &self.always_networks) {
                 return Permission::Run;
             }
         } else if (offered && self.always.contains(&key)) || (free && rules::allows(&self.rules, &self.gate, &place, tool, arguments, risk)) {
@@ -4800,6 +4806,10 @@ impl Agent {
                         }
                         Some(AlwaysScope::Network(reach)) => {
                             self.always_networks.push(reach);
+                            break ("always", Permission::Run);
+                        }
+                        Some(AlwaysScope::Cargo(root)) => {
+                            self.always_cargo.push(root);
                             break ("always", Permission::Run);
                         }
                         Some(AlwaysScope::Servers(servers)) => {

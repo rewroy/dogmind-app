@@ -259,12 +259,16 @@ const SECRET_FILES: [&str; 14] = [
 ];
 const SECRET_EXTENSIONS: [&str; 8] = [".pem", ".key", ".pfx", ".p12", ".ppk", ".kdbx", ".jks", ".keystore"];
 /// What a file named like a secret is when it ends so: a template of one, or the code that handles them. Neither holds a key, and every project has them.
-const NOT_SECRETS: [&str; 16] = [".example", ".sample", ".template", ".dist", ".md", ".rs", ".py", ".js", ".ts", ".go", ".java", ".cs", ".c", ".h", ".cpp", ".rb"];
+const NOT_SECRETS: [&str; 21] = [".example", ".sample", ".template", ".dist", ".md", ".rs", ".py", ".js", ".ts", ".tsx", ".jsx", ".vue", ".kt", ".swift", ".go", ".java", ".cs", ".c", ".h", ".cpp", ".rb"];
 
 /// A place secrets are kept, by how its path reads, in any case. It is what stands between what a page tells a model and the person's keys.
 pub(crate) fn sensitive(path: &Path) -> bool {
     let text = as_opened(&path.to_string_lossy().replace('\\', "/").to_lowercase());
-    let named = SECRET_NAMES.iter().any(|mark| text.contains(mark)) && !NOT_SECRETS.iter().any(|end| text.ends_with(end));
+    let file = text.rsplit('/').next().unwrap_or("");
+    let named = SECRET_NAMES.iter().any(|mark| {
+        let stem = mark.trim_start_matches('/');
+        file == stem || file.starts_with(&format!("{stem}."))
+    }) && !NOT_SECRETS.iter().any(|end| file.ends_with(end));
     keys_folder(path)
         || named
         || SECRET_FILES.iter().any(|mark| text.ends_with(mark))
@@ -429,6 +433,8 @@ pub enum AlwaysScope {
     Parts(Vec<String>),
     /// What these MCP servers returned is why it asks, and nothing else: "always" trusts them, from now on and in their file (Settings turns it back).
     Servers(Vec<String>),
+    /// Cargo running with lifted read limits in this workspace for this session.
+    Cargo(PathBuf),
 }
 
 /// What a card says in place of "always", where a line's parts cannot each be allowed (see [`LineParts`]).
@@ -475,7 +481,7 @@ pub fn uses_network(command: &str) -> bool {
         // (a program's own switches may come before what it is told to do: `pip --no-cache-dir install`, `npm --silent install`)
         r"|(pip|pip3|uv|npm|pnpm|yarn|cargo|winget|choco|scoop|dotnet|go)(?:\s+--?[a-z][\w-]*(?:=\S+)?)*\s+(install|add|publish|update|upgrade|sync|restore|fetch|get|download)",
         r"|(npm|pnpm|yarn)\s+(i|ci)",
-        r"|git\s+(push|pull|fetch|clone|ls-remote|submodule)",
+        r"|git\s+(push|pull|fetch|clone|ls-remote|submodule\s+(?:update|init|add|sync))",
     );
     // (`do @curl` in a `for` is the same curl: the `@` that keeps it from being echoed can come after the word that starts it)
     // (built once: every command's every check asks this)
@@ -483,10 +489,14 @@ pub fn uses_network(command: &str) -> bool {
     static SHELL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static ANYWHERE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static BEFORE_PROGRAM: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let run = RUN.get_or_init(|| Regex::new(&format!(r#"(?i)^\s*@?(?:(?:call|do|then|else)\s+@?)*(?:{WORDS}|(?:python3?|py)(?:\s+-[\w.]+)*?\s+-m\s+(?:pip|uv)(?:\s+--?[a-z][\w-]*(?:=\S+)?)*\s+(?:install|download)|uv\s+pip\s+install)(?:\s|$)"#)).expect("the pattern is valid"));
+    static OFFLINE_PKG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static PS_QUOTED_SEARCH: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let run = RUN.get_or_init(|| Regex::new(&format!(r#"(?i)^\s*@?(?:(?:call|do|then|else)\s+@?)*(?:{WORDS}|(?:python3?|py)(?:\s+-[\w.]+)*?\s+-m\s+(?:pip|uv)(?:\s+--?[a-z][\w-]*(?:=\S+)?)*\s+(?:(?:pip\s+)?(?:install|sync|download))|uv\s+pip\s+(?:install|sync|download))(?:\s|$)"#)).expect("the pattern is valid"));
     let shell = SHELL.get_or_init(|| Regex::new(r"(?i)^\s*@?(?:call\s+)?(?:cmd|powershell|pwsh|bash|sh|wsl)\b").expect("the pattern is valid"));
     let anywhere = ANYWHERE.get_or_init(|| Regex::new(&format!(r"(?i)\b(?:{WORDS})\b")).expect("the pattern is valid"));
     let before_program = BEFORE_PROGRAM.get_or_init(|| Regex::new(r"(?i)^\s*@?(?:(?:call|do|then|else)\s+@?)*").expect("the pattern is valid"));
+    let offline_pkg = OFFLINE_PKG.get_or_init(|| Regex::new(r"(?i)^\s*@?(?:(?:call|do|then|else)\s+@?)*(?:pip|pip3|uv|npm|pnpm|yarn|cargo|dotnet)\b.*\s--offline(?:\s|$)").expect("the pattern is valid"));
+    let ps_quoted_search = PS_QUOTED_SEARCH.get_or_init(|| Regex::new(r#"(?i)(?:^|[\s"'(;|])(?:select-string|-match|-imatch|-cmatch|-like|-contains|write-host|write-output)\s+(?:'[^']*')"#).expect("the pattern is valid"));
     // (git's own options before its subcommand say nothing of what it does: `git -C sub push` pushes)
     let line = without_git_options(&command.replace('^', "")).into_owned();
     command_parts(&line).iter().any(|part| {
@@ -500,7 +510,17 @@ pub fn uses_network(command: &str) -> bool {
         let name = rest[..end].trim_matches('"').rsplit(['\\', '/']).next().unwrap_or("");
         let bare = [".exe", ".cmd", ".bat"].iter().find_map(|extension| name.len().checked_sub(extension.len()).and_then(|cut| name.get(cut..).filter(|tail| tail.eq_ignore_ascii_case(extension)).and_then(|_| name.get(..cut)))).unwrap_or(name);
         let plain = format!("{}{bare}{}", &part[..at], &rest[end..]);
-        run.is_match(&plain) || (shell.is_match(&plain) && anywhere.is_match(&plain))
+        if offline_pkg.is_match(&plain) {
+            return false;
+        }
+        if run.is_match(&plain) {
+            return true;
+        }
+        if shell.is_match(&plain) {
+            let scrubbed = ps_quoted_search.replace_all(&plain, " ");
+            return anywhere.is_match(&scrubbed);
+        }
+        false
     })
 }
 
@@ -513,20 +533,39 @@ pub fn network_reach(command: &str, compound: bool) -> Option<String> {
     let command = without_git_options(command);
     let mut words = command.split_whitespace();
     let first = words.next()?.rsplit(['\\', '/']).next()?.trim_matches('"').to_lowercase();
-    let program = first.strip_suffix(".exe").unwrap_or(&first);
+    let program = [".exe", ".cmd", ".bat"].iter().find_map(|ext| first.strip_suffix(ext)).unwrap_or(&first);
     let rest: Vec<&str> = words.collect();
     let reach = match program {
         "curl" | "wget" => fetched_site(program, &rest)?,
         "npm" | "pnpm" | "yarn" | "pip" | "pip3" | "uv" | "cargo" | "go" | "dotnet" | "winget" | "choco" | "scoop" => {
             // (after the program's own switches, as `pip --no-cache-dir install`)
-            let verb = rest.iter().find(|word| !word.starts_with('-'))?.to_lowercase();
-            ["install", "i", "ci", "add", "update", "upgrade", "sync", "restore", "fetch", "get", "download"].contains(&verb.as_str()).then_some(verb)?
+            let mut non_flags = rest.iter().filter(|word| !word.starts_with('-'));
+            let verb = non_flags.next()?.to_lowercase();
+            if program == "uv" && verb == "pip" {
+                let sub = non_flags.next()?.to_lowercase();
+                ["install", "sync", "download"].contains(&sub.as_str()).then(|| format!("pip {sub}"))?
+            } else {
+                ["install", "i", "ci", "add", "update", "upgrade", "sync", "restore", "fetch", "get", "download"].contains(&verb.as_str()).then_some(verb)?
+            }
         }
         // (as often written as `pip` itself)
         "python" | "python3" | "py" => {
             let at = rest.iter().position(|word| *word == "-m")?;
-            let verb = rest.iter().skip(at + 2).find(|word| !word.starts_with('-'))?.to_lowercase();
-            (rest.get(at + 1).is_some_and(|module| module.eq_ignore_ascii_case("pip")) && ["install", "download"].contains(&verb.as_str())).then_some(verb)?
+            let module = rest.get(at + 1)?.to_lowercase();
+            let mut non_flags = rest.iter().skip(at + 2).filter(|word| !word.starts_with('-'));
+            let verb = non_flags.next()?.to_lowercase();
+            if module == "pip" && ["install", "download"].contains(&verb.as_str()) {
+                verb
+            } else if module == "uv" {
+                if verb == "pip" {
+                    let sub = non_flags.next()?.to_lowercase();
+                    ["install", "sync", "download"].contains(&sub.as_str()).then(|| format!("uv pip {sub}"))?
+                } else {
+                    ["install", "add", "sync", "update", "upgrade", "download"].contains(&verb.as_str()).then(|| format!("uv {verb}"))?
+                }
+            } else {
+                return None;
+            }
         }
         // What it runs is fetched first unless it is in the project already, and it cannot be told which from here.
         "npx" | "pnpx" => rest.iter().find(|word| !word.starts_with('-'))?.to_string(),
@@ -892,7 +931,7 @@ impl Gate {
             return Err(format!("blocked, it can destroy the system: {command}"));
         }
         // (a word that opens another machine's share, or a device, gives it the person's sign-in: that is not a look, whatever program it is given to)
-        if self.high.is_match(&read) || self.names_a_secret(command) || names_a_place_off_this_pc(command).is_some() {
+        if self.matches_high(command, &read) || self.names_a_secret(command).is_some() || names_a_place_off_this_pc(command).is_some() {
             return Ok(Risk::High);
         }
         let medium = self.medium.is_match(&without_git_options(&without_what_a_program_is_given(&without_git_options(command)))) || names_a_new_branch(&read) || sets_gits_config(&reads);
@@ -917,20 +956,97 @@ impl Gate {
         CMD_OWN.contains(&first.as_str()) || self.is_look(command)
     }
 
-    /// A word of this command that is a place secrets are kept, as `read_file` asks for: `type .env` is the same read. A word about them, as in `git log --grep=token`, is not.
-    fn names_a_secret(&self, command: &str) -> bool {
-        let command = command.replace('^', "");
-        // (a word alone can be about them, in `git log --grep=credentials`, but not to a program that prints a file)
-        let prints_files = ["type", "more", "findstr"].iter().any(|program| command.trim_start().get(..program.len()).is_some_and(|start| start.eq_ignore_ascii_case(program)));
-        // (cmd's own separators are a `,` too. In `HEAD:.env` what follows the `:` is the path, and in `C:\x` the whole word is. What is in quotes is one word as well,
-        // spaces and all: the stores of browsers are in `User Data`, which split at its space is no store.)
-        let quoted = ['"', '\''].into_iter().flat_map(|quote| command.split(quote).skip(1).step_by(2));
-        quoted.chain(command.split(separates_words)).filter(|word| !word.is_empty() && (prints_files || !word.eq_ignore_ascii_case("credentials"))).any(|word| {
-            let path = Path::new(word);
-            let rooted = |path: &Path| if path.is_absolute() { path.to_path_buf() } else { Path::new("/").join(path) };
-            let after_a_revision = word.rsplit_once(':').map(|(_, path)| Path::new(path));
-            sensitive(&rooted(path)) || after_a_revision.is_some_and(|path| sensitive(&rooted(path))) || self.kept_secret(path)
+    /// Evaluates `self.high` part-by-part so `&&` / `|` boundaries are never crossed (e.g. `git checkout -b fix && git add .`),
+    /// and excludes safe dry-run/staging-only git operations and quoted commit/search text.
+    fn matches_high(&self, raw: &str, read: &str) -> bool {
+        let can_split = !raw.contains(['^', '%']);
+        let parts: Vec<&str> = if can_split { command_parts(read) } else { vec![read] };
+        parts.into_iter().any(|part| {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            if can_split {
+                let first = trimmed.split_whitespace().next().unwrap_or("").trim_matches('"').to_ascii_lowercase();
+                let second = trimmed.split_whitespace().nth(1).unwrap_or("").to_ascii_lowercase();
+                if matches!(first.as_str(), "rg" | "findstr" | "echo") {
+                    return false;
+                }
+                if first == "git" && matches!(second.as_str(), "commit" | "log" | "grep") {
+                    return false;
+                }
+                // `git restore --staged` / `-S` (without `--worktree` / `-W`) only unstages and never discards worktree edits.
+                if first == "git" && second == "restore" {
+                    let words: Vec<&str> = trimmed.split_whitespace().collect();
+                    let staged = words.iter().any(|w| *w == "--staged" || *w == "-S");
+                    let worktree = words.iter().any(|w| *w == "--worktree" || *w == "-W");
+                    if staged && !worktree {
+                        return false;
+                    }
+                }
+                // `git clean -n` / `--dry-run` (e.g. `-nd`, `-ndx`) only previews deletions.
+                if first == "git" && second == "clean" {
+                    let dry_run = trimmed.split_whitespace().skip(2).any(|w| {
+                        w == "--dry-run" || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('n'))
+                    });
+                    if dry_run {
+                        return false;
+                    }
+                }
+            }
+            self.high.is_match(trimmed)
         })
+    }
+
+    /// A word of this command that is a place secrets are kept, as `read_file` asks for: `type .env` is the same read. A word about them, as in `git log --grep=token`, is not.
+    fn names_a_secret(&self, command: &str) -> Option<String> {
+        static GIT_TEXT_FLAGS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        let command_no_caret = command.replace('^', "");
+        let can_strip = !command.contains(['^', '%']);
+        // Strip quoted commit messages / search patterns on git commands so `git commit -m "add .env"` does not false-positive.
+        let scrubbed: std::borrow::Cow<'_, str> = if can_strip {
+            let re = GIT_TEXT_FLAGS.get_or_init(|| Regex::new(r#"(?i)(?:^|\s)(?:(?:-m|--message|--grep|-S|-G)(?:\s+|=\s*)"[^"]*"|(?:--grep|-S|-G)=\S+)"#).expect("valid regex"));
+            re.replace_all(&command_no_caret, " ")
+        } else {
+            std::borrow::Cow::Borrowed(&command_no_caret)
+        };
+        let parts: Vec<&str> = if can_strip { command_parts(&scrubbed) } else { vec![scrubbed.as_ref()] };
+        for part in parts {
+            let trimmed = part.trim_start();
+            // (a word alone can be about them, in `git log --grep=credentials`, but not to a program that prints a file)
+            let prints_files = ["type", "more", "findstr", "get-content", "gc", "cat", "mklink", "copy", "cp", "move", "mv"]
+                .iter()
+                .any(|program| trimmed.get(..program.len()).is_some_and(|start| start.eq_ignore_ascii_case(program)));
+            let first = trimmed.split_whitespace().next().unwrap_or("").trim_matches('"').to_ascii_lowercase();
+            let second = trimmed.split_whitespace().nth(1).unwrap_or("").to_ascii_lowercase();
+            let is_inline_or_search = can_strip
+                && !prints_files
+                && (matches!(first.as_str(), "rg" | "echo")
+                    || (first == "git" && matches!(second.as_str(), "log" | "grep" | "commit"))
+                    || (matches!(first.as_str(), "python" | "python3" | "py" | "python.exe" | "node" | "node.exe")
+                        && trimmed.split_whitespace().skip(1).any(|arg| matches!(arg, "-c" | "-e"))));
+            // (cmd's own separators are a `,` too. In `HEAD:.env` what follows the `:` is the path, and in `C:\x` the whole word is. What is in quotes is one word as well,
+            // spaces and all: the stores of browsers are in `User Data`, which split at its space is no store.)
+            let quoted = ['"', '\''].into_iter().flat_map(|quote| part.split(quote).skip(1).step_by(2));
+            for word in quoted.chain(part.split(separates_words)).filter(|word| !word.is_empty() && (prints_files || !word.eq_ignore_ascii_case("credentials"))) {
+                // Skip bare `obj.key` / `e.key` / `a.key:` property access inside inline scripts or search patterns.
+                let has_sep = word.contains(['/', '\\']);
+                if is_inline_or_search && !has_sep {
+                    let lower = word.to_ascii_lowercase();
+                    let bare = lower.split(':').next().unwrap_or(&lower);
+                    if bare.ends_with(".key") || (first == "rg" && bare == ".env") {
+                        continue;
+                    }
+                }
+                let path = Path::new(word);
+                let rooted = |path: &Path| if path.is_absolute() { path.to_path_buf() } else { Path::new("/").join(path) };
+                let after_a_revision = word.rsplit_once(':').filter(|(_, tail)| !tail.is_empty()).map(|(_, path)| Path::new(path));
+                if sensitive(&rooted(path)) || after_a_revision.is_some_and(|path| sensitive(&rooted(path))) || self.kept_secret(path) {
+                    return Some(word.to_string());
+                }
+            }
+        }
+        None
     }
 
     /// Under a place that holds keys, as the app's folder does, and not one of the records in it.
@@ -962,10 +1078,13 @@ impl Gate {
             let cwd = resolve(workspace, arguments.get("cwd").and_then(Value::as_str).unwrap_or("."));
             if reaches_out(&cwd)
                 || names_a_place_off_this_pc(command).is_some()
-                || !cargo_lifted(command, &cwd, workspace).is_empty()
                 || self.command_risk(command, None).map_or(true, |risk| risk >= Risk::High)
             {
                 return None;
+            }
+            let lifted = cargo_lifted(command, &cwd, workspace);
+            if !lifted.is_empty() {
+                return (lifted.len() == 1 && !wants_network(arguments)).then(|| AlwaysScope::Cargo(real_path(workspace).unwrap_or_else(|| workspace.to_path_buf())));
             }
             // (settings for the command, as a skill's instructions put before it, go with what it reaches: "always" is said of that command with those settings)
             let reach = match after_settings(command).filter(|(_, rest)| !self.is_compound(rest)) {
@@ -1065,9 +1184,10 @@ impl Gate {
                         let risk = if risk == Risk::Safe && !answered.is_empty() { Risk::Medium } else { risk };
                         // (outside the sandbox it has the network and all the person's files: that is the one reason, and what else there is to say of it is said too)
                         let risk = if outside { Risk::High } else { risk };
+                        let secret = self.names_a_secret(command).map(|word| reason_of(REASON_SECRET_READ, &[&word]));
                         let network = (wants_network(arguments) && !outside).then(|| REASON_NETWORK.to_string());
                         let reasons: Vec<String> =
-                            outside.then(|| REASON_OUTSIDE_SANDBOX.to_string()).into_iter().chain(planted).chain(off_this_pc).chain(network).chain(lifted).collect();
+                            outside.then(|| REASON_OUTSIDE_SANDBOX.to_string()).into_iter().chain(planted).chain(off_this_pc).chain(secret).chain(network).chain(lifted).collect();
                         Verdict::Ask { risk, reason: (!reasons.is_empty()).then(|| reasons.join("; ")) }
                     }
                     Err(reason) => Verdict::Deny(reason),
@@ -1279,7 +1399,7 @@ pub fn covered(scope: &AlwaysScope, files: &[PathBuf], folders: &[PathBuf], netw
         AlwaysScope::Folders(wanted) => wanted.iter().all(|folder| folders.iter().any(|known| inside(known, folder))),
         AlwaysScope::Network(reach) => networks.contains(reach),
         // (its parts are each looked at on their own, as they come; a server's trust is in its file, and what it returns is no longer a reason)
-        AlwaysScope::Parts(_) | AlwaysScope::Servers(_) => false,
+        AlwaysScope::Parts(_) | AlwaysScope::Servers(_) | AlwaysScope::Cargo(_) => false,
     }
 }
 
@@ -1641,6 +1761,68 @@ mod tests {
         // Plan mode must never delegate even safe commands when safe_commands == true.
         assert!(!delegated(Mode::Plan, "execute_command", Risk::Safe, None, true));
         assert!(!delegated(Mode::Plan, "execute_command", Risk::Low, None, true));
+    }
+
+    #[test]
+    fn phase2_reduces_auto_mode_false_positives_while_keeping_real_secrets_and_high_risk() {
+        let gate = Gate::new();
+        let work = Path::new("C:\\work");
+
+        // `sensitive()` must not false-positive on directory names or .tsx/.jsx code files.
+        for ok_path in ["C:\\Projects\\credentials-api\\src\\main.rs", "src\\credentials\\handler.tsx", "src\\auth\\credentials.jsx", "C:\\Projects\\.env-tools\\README.md"] {
+            assert_eq!(gate.check("read_file", &json!({"path": ok_path}), work), Verdict::Allow, "{ok_path}");
+            assert!(matches!(gate.check("create_file", &json!({"path": ok_path, "content": "x"}), work), Verdict::Ask { .. }), "{ok_path}");
+        }
+
+        // `names_a_secret` must not false-positive on inline `.key` property access or git commit messages,
+        // and when it DOES trigger, Gate::check must populate `reason` with REASON_SECRET_READ.
+        for ok_cmd in [
+            "node -e \"if (e.key === 'Enter') console.log(1)\"",
+            "python -c \"sorted(xs, key=lambda x: x.key)\"",
+            "rg \"event.key\" src/",
+            "git commit -m \"add .env to gitignore\"",
+            "git log -S \"obj.key\"",
+        ] {
+            assert!(gate.command_risk(ok_cmd, None).unwrap() < Risk::High, "{ok_cmd}");
+        }
+        match gate.check("execute_command", &json!({"command": "type server.key"}), work) {
+            Verdict::Ask { risk: Risk::High, reason: Some(reason) } => assert!(reason.contains("server.key"), "{reason}"),
+            other => panic!("expected secret reason for type server.key, got {other:?}"),
+        }
+
+        // `Gate.high` must evaluate per command part and exclude safe dry-run / staging-only git commands.
+        for ok_cmd in [
+            "git checkout -b fix && git add .",
+            "git checkout main && npm test -- --run",
+            "git push origin feat && rm -f tmp.log",
+            "git restore --staged src/lib.rs",
+            "git clean -n",
+            "git clean -ndx",
+            "git commit -m \"fix git reset --hard handling\"",
+            "rg \"git clean\" src/",
+        ] {
+            assert!(gate.command_risk(ok_cmd, None).unwrap() < Risk::High, "{ok_cmd}");
+        }
+        for high_cmd in ["git reset --hard", "git restore src/lib.rs", "git restore --staged --worktree src/lib.rs", "git clean -fd", "git push -f origin main"] {
+            assert_eq!(gate.command_risk(high_cmd, None).unwrap(), Risk::High, "{high_cmd}");
+        }
+
+        // `uses_network` & `network_reach` accuracy improvements.
+        for offline_cmd in [
+            "git submodule status",
+            "cargo fetch --offline",
+            "uv sync --offline",
+            "npm ci --offline",
+            "powershell -Command \"Select-String 'curl' README.md\"",
+            "powershell -Command \"Get-ChildItem | Where-Object { $_.Name -match 'ssh' }\"",
+        ] {
+            assert!(!uses_network(offline_cmd), "{offline_cmd}");
+        }
+        assert!(uses_network("git submodule update --init"));
+        assert!(uses_network("uv pip install requests"));
+        assert_eq!(network_reach("npm.cmd install lodash", false), Some("npm install".to_string()));
+        assert_eq!(network_reach("uv pip install requests", false), Some("uv pip install".to_string()));
+        assert_eq!(network_reach("python -m uv pip install requests", false), Some("python uv pip install".to_string()));
     }
 
     #[test]
@@ -2439,7 +2621,7 @@ mod tests {
         for path in ["C:\\Data\\DogmindApp\\settings.json", "C:\\Data\\DogmindApp\\engine.log.old", "C:\\Data\\DogmindApp\\sessions-old\\a.jsonl", "D:\\keys\\openai.txt"] {
             assert!(matches!(read_verdict(&gate, path, root), Verdict::Ask { .. }), "{path}");
         }
-        assert!(!gate.names_a_secret("type C:\\Data\\DogmindApp\\sessions\\a.jsonl") && gate.names_a_secret("type C:\\Data\\DogmindApp\\settings.json"));
+        assert!(gate.names_a_secret("type C:\\Data\\DogmindApp\\sessions\\a.jsonl").is_none() && gate.names_a_secret("type C:\\Data\\DogmindApp\\settings.json").is_some());
     }
 
     #[test]

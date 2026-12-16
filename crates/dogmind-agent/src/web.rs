@@ -330,17 +330,26 @@ pub fn address_carries_nothing(url: &str) -> bool {
 
 pub fn query_problem(arguments: &Value) -> Option<String> {
     static LOOKS_PRIVATE: std::sync::OnceLock<RegexSet> = std::sync::OnceLock::new();
+    static LONG_TOKEN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let looks_private = LOOKS_PRIVATE.get_or_init(|| {
         RegexSet::new([
             r"(?i)\b(sk|pk|rk)-[a-z0-9_-]{16,}", r"\bgh[pousr]_[A-Za-z0-9]{20,}", r"\bAKIA[0-9A-Z]{12,}", r"-----BEGIN", r"\bxox[abprs]-",
-            r"(?i)\b[a-z]:\\users\\", r"(?i)/(home|users)/[a-z0-9_.-]+/", r"\b[0-9a-fA-F]{40,}\b", r"\b[A-Za-z0-9+/_-]{48,}={0,2}", r"(?i)\b(api[_-]?key|password|passwd|secret)\s*[:=]",
+            r"(?i)\b[a-z]:\\users\\", r"(?i)/(home|users)/[a-z0-9_.-]+/", r"\b[0-9a-fA-F]{48,}\b", r"(?i)\b(api[_-]?key|password|passwd|secret)\s*[:=]",
         ]).expect("the patterns are valid")
     });
+    // Avoid flagging normal 48+ char code paths or identifiers (e.g. `windows_sys/Win32/...`): require mixed case + digits, or base64 padding/plus.
+    let long_token = LONG_TOKEN.get_or_init(|| Regex::new(r"\b[A-Za-z0-9+/_-]{48,}={0,2}").expect("the pattern is valid"));
     queries_of(arguments).iter().find_map(|query| {
         if query.chars().count() > MAX_QUERY {
             Some(crate::safety::reason_of(crate::safety::REASON_LONG_QUERY, &[&query.chars().count().to_string()]))
         } else {
-            looks_private.is_match(query).then(|| crate::safety::REASON_PRIVATE_QUERY.to_string())
+            let has_key_token = long_token.find_iter(query).any(|m| {
+                let s = m.as_str();
+                let mixed_key = s.chars().any(|c| c.is_ascii_uppercase()) && s.chars().any(|c| c.is_ascii_lowercase()) && s.chars().any(|c| c.is_ascii_digit());
+                let base64ish = s.ends_with('=') || s.contains('+');
+                (mixed_key || base64ish) && !s.contains('/')
+            });
+            (looks_private.is_match(query) || has_key_token).then(|| crate::safety::REASON_PRIVATE_QUERY.to_string())
         }
     })
 }
@@ -1666,7 +1675,7 @@ mod tests {
         for query in ["sk-abcdefghijklmnopqrstuv", "error at C:\\Users\\me\\x", "ghp_abcdefghijklmnopqrstuvwxyz012345", "password=hunter2", "AKIAIOSFODNN7EXAMPLE", &"x".repeat(301)] {
             assert!(query_problem(&json!({"queries": [query]})).is_some(), "{query}");
         }
-        for query in ["rust hashmap entry api", "ハッシュテーブル 衝突", "error E0502 cannot borrow"] {
+        for query in ["rust hashmap entry api", "ハッシュテーブル 衝突", "error E0502 cannot borrow", "commit 43670fad1234567890abcdef1234567890abcdef", "windows_sys/Win32/Storage/FileSystem/GetShortPathNameW"] {
             assert!(query_problem(&json!({"queries": [query]})).is_none(), "{query}");
         }
     }
