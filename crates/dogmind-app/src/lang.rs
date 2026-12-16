@@ -374,6 +374,7 @@ const JA: &[(&str, &str)] = &[
     (dogmind_agent::safety::REASON_TOO_LARGE_TO_KEEP, "このファイルは 256 MB より大きいため、巻き戻し用のコピーを取りません。書き換えたり消したりすると元に戻せません: {0}"),
     (dogmind_agent::safety::REASON_CARGO_CONFIG_RUNS, "ここの cargo の設定は {0} も実行し、同じ範囲に届きます"),
     (dogmind_agent::safety::REASON_OUTSIDE_SANDBOX, "サンドボックスの外で、あなたとして実行します。あなたが読み書きできるファイルはすべて読み書きでき、ネットワークにも届きます"),
+    (dogmind_agent::safety::REASON_UNTRUSTED_MCP, "この MCP サーバーはまだ信頼されていません。応答は信頼できないデータとして扱われます"),
     ("Needs tools this app does not have: mcp__{0}__…", "このアプリにないツールが必要です: mcp__{0}__…"),
     ("Needs something of another app that this app does not have: {0}", "このアプリにない、別のアプリの機能が必要です: {0}"),
     ("a connector of another app", "別のアプリのコネクター"),

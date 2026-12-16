@@ -3837,6 +3837,12 @@ impl Agent {
 
     /// Whether this call would run with no one asked.
     fn runs_unasked(&self, tool: &str, arguments: &Value) -> bool {
+        if matches!(tool, "create_file" | "apply_patch") && self.turn_is_read_only() {
+            let targets = edited_paths(tool, arguments, &self.workspace);
+            if targets.iter().any(|path| safety::within(&self.workspace, path)) {
+                return false;
+            }
+        }
         let place = self.bench.scratch_for(arguments).filter(|_| tool == "execute_command").unwrap_or_else(|| self.workspace.clone());
         match weigh(&self.gate, tool, arguments, &place).0 {
             Verdict::Allow => true,
@@ -3869,6 +3875,9 @@ impl Agent {
     /// Whether a call can run with others. One that is not JSON goes alone, to be told so: taken as no arguments, a listing would answer it with the workspace's top.
     /// One that opens a picture goes alone too, as its answer is more than words.
     fn free_read(&self, call: &crate::message::ToolCall) -> bool {
+        if self.round_goal.as_ref().is_some_and(|goal| goal.closing) {
+            return false;
+        }
         let Some(arguments) = arguments_of(call) else { return false };
         // (one whose argument is of the wrong type runs alone, where it is answered so: [`Agent::run_gated_call`])
         if self.argument_type_error(&call.function.name, &arguments).is_some() {
@@ -3902,6 +3911,7 @@ impl Agent {
                 None => result,
             };
             failures += usize::from(result.is_err());
+            self.this_pc_seen |= reads_this_pc(&call.function.name);
             self.note_outcome(&call.function.name, arguments, &result);
             self.finish_call(&call.id, result, false, elapsed);
         }
@@ -4683,8 +4693,11 @@ impl Agent {
         // What a page said may have become the model's next step. Edits stay inside the workspace and can be rewound;
         // what reaches outside it (a command with the network, an MCP server's tool, which runs outside the sandbox) can do more, so a person looks, whatever the mode and
         // the saved rules. That goes for what the gate calls safe too.
+        let untrusted_mcp = tool.starts_with("mcp__") && self.mcp.as_ref().is_some_and(|hub| !hub.trusts_tool(tool));
         if web_asks && reason.is_none() {
             reason = Some(safety::REASON_WEB_ASKED.to_string());
+        } else if untrusted_mcp && reason.is_none() {
+            reason = Some(safety::REASON_UNTRUSTED_MCP.to_string());
         }
         if delegated(self.mode, tool, risk, reason.as_deref(), self.safe_commands) {
             return Permission::Run;
@@ -4714,12 +4727,16 @@ impl Agent {
         let web_caused = matches!(reason.as_deref(), Some(safety::REASON_WEB_ASKED | safety::REASON_WEB_NOTE | safety::REASON_WEB_FORGET));
         let scope = match self.stranger_servers().filter(|_| web_caused && risk < Risk::High) {
             Some(servers) => Some(AlwaysScope::Servers(servers)),
+            None if reason.as_deref() == Some(safety::REASON_UNTRUSTED_MCP) && risk < Risk::High => server.clone().map(|name| AlwaysScope::Servers(vec![name])),
             None => scope,
         };
+        let only_outside_reason = reason.as_deref().is_some_and(|why| why.split("; ").all(|part| part.starts_with("outside the workspace: ")));
         let offered = !planted && match &scope {
-            Some(AlwaysScope::Folders(_) | AlwaysScope::Servers(_)) => true,
+            Some(AlwaysScope::Folders(_)) => only_outside_reason,
+            Some(AlwaysScope::Servers(_)) => true,
             // (a site is the person's to trust, with a page in the conversation too: that is when they are asked)
             Some(AlwaysScope::Network(_)) if tool == "web_read" => true,
+            Some(AlwaysScope::Network(_)) => !web_seen && risk < Risk::High && reason.as_deref() == Some(safety::REASON_NETWORK),
             Some(_) => !web_seen,
             None => risk < Risk::High && !from_web,
         };
@@ -6712,7 +6729,22 @@ mod tests {
         handle.commands.send(Command::Provider(Arc::new(client), "model".into(), 100_000)).unwrap();
         let run = Run { handle, events, _sessions: sessions };
         run.handle.commands.send(Command::Send("go".into())).unwrap();
-        assert_eq!(approvals_and_reasons(&run, Decision::Reject), [("mcp__srv__t".to_string(), true, Some(safety::REASON_WEB_ASKED.to_string()))], "the first ran in auto, the second asks");
+        let mut asked = Vec::new();
+        loop {
+            match run.events.recv_timeout(Duration::from_secs(20)).expect("the turn ended") {
+                Event::Approval(approval) => {
+                    let decision = if asked.is_empty() { Decision::Approve } else { Decision::Reject };
+                    asked.push((approval.tool, approval.always_allowed, approval.reason));
+                    approval.answer.send((decision, None)).unwrap();
+                }
+                Event::TurnEnded { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(asked, [
+            ("mcp__srv__t".to_string(), true, Some(safety::REASON_UNTRUSTED_MCP.to_string())),
+            ("mcp__srv__t".to_string(), true, Some(safety::REASON_WEB_ASKED.to_string())),
+        ], "untrusted MCP asks first, and once approved its answer taints the conversation");
     }
 
     /// What a server that is not trusted says when a call fails counts as its answer does: the next call of its tool asks with the web as its reason.
@@ -6734,7 +6766,22 @@ mod tests {
         handle.commands.send(Command::Provider(Arc::new(client), "model".into(), 100_000)).unwrap();
         let run = Run { handle, events, _sessions: sessions };
         run.handle.commands.send(Command::Send("go".into())).unwrap();
-        assert_eq!(approvals_and_reasons(&run, Decision::Reject), [("mcp__srv__t".to_string(), true, Some(safety::REASON_WEB_ASKED.to_string()))], "the first ran in auto, the second asks");
+        let mut asked = Vec::new();
+        loop {
+            match run.events.recv_timeout(Duration::from_secs(20)).expect("the turn ended") {
+                Event::Approval(approval) => {
+                    let decision = if asked.is_empty() { Decision::Approve } else { Decision::Reject };
+                    asked.push((approval.tool, approval.always_allowed, approval.reason));
+                    approval.answer.send((decision, None)).unwrap();
+                }
+                Event::TurnEnded { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(asked, [
+            ("mcp__srv__t".to_string(), true, Some(safety::REASON_UNTRUSTED_MCP.to_string())),
+            ("mcp__srv__t".to_string(), true, Some(safety::REASON_WEB_ASKED.to_string())),
+        ], "untrusted MCP asks first, and its failure taints the conversation");
     }
 
     /// A server's tool in auto, after what that server returned: the card's "always" trusts the server, in its file, and the conversation's mark
@@ -6764,15 +6811,19 @@ mod tests {
         loop {
             match run.events.recv_timeout(Duration::from_secs(20)).expect("the turn ended") {
                 Event::Approval(approval) => {
+                    let decision = if asked.is_empty() { Decision::Approve } else { Decision::Always };
                     asked.push((approval.scope.clone(), approval.always_allowed, approval.reason.clone()));
-                    approval.answer.send((Decision::Always, None)).unwrap();
+                    approval.answer.send((decision, None)).unwrap();
                 }
                 Event::WebSeen(on) => marks.push(on),
                 Event::TurnEnded { .. } => break,
                 _ => {}
             }
         }
-        assert_eq!(asked, [(Some(AlwaysScope::Servers(vec!["srv".into()])), true, Some(safety::REASON_WEB_ASKED.to_string()))], "the first ran in auto, the third as the first");
+        assert_eq!(asked, [
+            (Some(AlwaysScope::Servers(vec!["srv".into()])), true, Some(safety::REASON_UNTRUSTED_MCP.to_string())),
+            (Some(AlwaysScope::Servers(vec!["srv".into()])), true, Some(safety::REASON_WEB_ASKED.to_string())),
+        ], "first asks because untrusted, second asks after its answer, always trusts it so third runs");
         assert!(hub.trust().contains(&("srv".to_string(), true)));
         assert!(std::fs::read_to_string(&listed).unwrap().contains("\"trusted\": true"), "in the person's file, where Settings shows it");
         assert_eq!(marks, [true, false], "the mark came with its answer and went with the trust");
@@ -10711,8 +10762,8 @@ Body").unwrap();
             let run = Run { handle, events, _sessions: sessions };
             run.handle.commands.send(Command::Send("go".into())).unwrap();
             let path = session_file(&run);
-            let (log, _) = until_end(&run, Decision::Reject);
-            assert!(!log.iter().any(|line| line.starts_with("approval:")), "{log:?}");
+            let (log, _) = until_end(&run, if trusted { Decision::Reject } else { Decision::Approve });
+            assert_eq!(log.iter().any(|line| line.starts_with("approval:")), !trusted, "trusted={trusted}: {log:?}");
             assert_eq!(crate::session::web_seen(&path), expected, "trusted: {trusted}");
             // Marked as data all the same: it may have passed on what a stranger wrote.
             let bodies = bodies.lock().unwrap();

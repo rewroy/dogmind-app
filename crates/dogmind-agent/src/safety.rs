@@ -118,20 +118,14 @@ pub const REASON_CARGO_OUTSIDE: &str = "cargo cannot read this workspace inside 
 pub const REASON_CARGO_CONFIG_RUNS: &str = "cargo's config here also runs {0}, with the same reach";
 pub const REASON_TOO_LARGE_TO_KEEP: &str = "this file is larger than 256 MB, so no copy of it is kept for a rewind: written over or taken away, it cannot be brought back: {0}";
 pub const REASON_OUTSIDE_SANDBOX: &str = "this runs outside the sandbox, as you: it can read and change every file you can, and reach the network";
+pub const REASON_UNTRUSTED_MCP: &str = "this MCP server is not trusted yet: its answers are treated as untrusted data";
 
 /// Every reason a card can give, for the test that each has its Japanese in the app.
-pub const REASONS: [&str; 19] = [
+pub const REASONS: [&str; 20] = [
     REASON_OFF_THIS_PC, REASON_SECRET_READ, REASON_RUNS_OFF_THIS_PC, REASON_PLANTED, REASON_NETWORK, REASON_OUTSIDE_AND_OFF_THIS_PC, REASON_OUTSIDE, REASON_GIT_FOLDER, REASON_LONG_QUERY,
     REASON_PRIVATE_QUERY, REASON_WEB_ADDRESS_PATH, REASON_WEB_UNKNOWN_ADDRESS, REASON_WEB_NOTE, REASON_WEB_FORGET, REASON_WEB_ASKED, REASON_CARGO_OUTSIDE, REASON_CARGO_CONFIG_RUNS,
-    REASON_OUTSIDE_SANDBOX, REASON_TOO_LARGE_TO_KEEP,
+    REASON_OUTSIDE_SANDBOX, REASON_TOO_LARGE_TO_KEEP, REASON_UNTRUSTED_MCP,
 ];
-
-/// `dir` or `type`, which cmd runs itself: nothing else is started.
-fn cmd_own_look(command: &str) -> bool {
-    let first = as_cmd_reads(command).split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-    let name = first.split('/').next().unwrap_or("");
-    matches!(name, "dir" | "type")
-}
 
 /// Whether this call of `execute_command` asks to run as the person, outside the sandbox: for what they asked to have read or changed outside the workspace, which the sandbox
 /// refuses. The person is asked each time, with [`REASON_OUTSIDE_SANDBOX`], which no rule, "always" or mode answers.
@@ -203,9 +197,42 @@ fn names_a_place_off_this_pc(command: &str) -> Option<String> {
     })
 }
 
+fn normalized_key(path: &Path) -> String {
+    let opened = as_opened(&path.to_string_lossy().replace('\\', "/").to_lowercase());
+    let unc = opened.starts_with("//");
+    let has_root = !unc && opened.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    let mut is_drive = false;
+    for (idx, seg) in opened.split('/').enumerate() {
+        if idx == 0 && seg.len() == 2 && seg.as_bytes()[1] == b':' {
+            is_drive = true;
+            parts.push(seg);
+        } else if seg.is_empty() || seg == "." {
+            continue;
+        } else if seg == ".." {
+            let min_len = if unc { 2 } else if is_drive { 1 } else { 0 };
+            if parts.len() > min_len && parts.last() != Some(&"..") {
+                parts.pop();
+            } else if !unc && !has_root && !is_drive {
+                parts.push("..");
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+    if unc {
+        format!("//{}", parts.join("/"))
+    } else if has_root {
+        format!("/{}", parts.join("/"))
+    } else if is_drive && parts.len() == 1 {
+        format!("{}/", parts[0])
+    } else {
+        parts.join("/")
+    }
+}
+
 pub(crate) fn inside(workspace: &Path, path: &Path) -> bool {
-    let key = |p: &Path| as_opened(&p.to_string_lossy().replace('\\', "/").to_lowercase());
-    let (root, target) = (key(workspace), key(path));
+    let (root, target) = (normalized_key(workspace), normalized_key(path));
     target == root || target.starts_with(&format!("{}/", root.trim_end_matches('/')))
 }
 
@@ -929,6 +956,17 @@ impl Gate {
         }
         if tool == "execute_command" {
             let command = arguments.get("command").and_then(Value::as_str)?;
+            if outside_sandbox(arguments) {
+                return None;
+            }
+            let cwd = resolve(workspace, arguments.get("cwd").and_then(Value::as_str).unwrap_or("."));
+            if reaches_out(&cwd)
+                || names_a_place_off_this_pc(command).is_some()
+                || !cargo_lifted(command, &cwd, workspace).is_empty()
+                || self.command_risk(command, None).map_or(true, |risk| risk >= Risk::High)
+            {
+                return None;
+            }
             // (settings for the command, as a skill's instructions put before it, go with what it reaches: "always" is said of that command with those settings)
             let reach = match after_settings(command).filter(|(_, rest)| !self.is_compound(rest)) {
                 Some((settings, rest)) => network_reach(&rest, false).map(|reach| format!("{settings} {reach}")),
@@ -939,6 +977,13 @@ impl Gate {
         let mut folders: Vec<PathBuf> = Vec::new();
         for path in written(tool, arguments) {
             let full = resolve(workspace, &path);
+            if self.is_secret(&full)
+                || reaches_out(&full)
+                || in_gits_folder(&full)
+                || std::fs::metadata(&full).is_ok_and(|found| found.is_file() && found.len() > crate::checkpoint::MOST_KEPT)
+            {
+                return None;
+            }
             if !within(workspace, &full) {
                 let real = real_path(&full).unwrap_or(full);
                 if let Some(folder) = real.parent().map(Path::to_path_buf).filter(|folder| !folders.contains(folder)) {
@@ -1008,9 +1053,8 @@ impl Gate {
                 // (one cargo command that cannot run in the container here, and would run with its read limits lifted: always the person's to allow, with what its config runs too)
                 let lifted = cargo_lifted(command, &cwd, workspace);
                 let outside = outside_sandbox(arguments);
-                // (outside the sandbox only cmd's own `dir` and `type` are a look, as `list_files` and `read_file` are, which look anywhere unasked: any other program
-                // run there as the person, `git status` with a repository's fsmonitor included, can do more than it says)
-                let look = self.is_look(command) && (!outside || cmd_own_look(command));
+                // Outside the sandbox always asks the user; for reading outside the workspace, list_files and read_file apply path-level secret checks safely.
+                let look = self.is_look(command) && !outside;
                 if look && !wants_network(arguments) && within(workspace, &cwd) && answered.is_empty() && lifted.is_empty() {
                     return Verdict::Allow;
                 }
@@ -1242,7 +1286,7 @@ pub fn covered(scope: &AlwaysScope, files: &[PathBuf], folders: &[PathBuf], netw
 /// What a mode does with a call that would ask: `true` lets it through. High risk, and anything asking for a reason of
 /// its own (outside the workspace, secrets), is never delegated.
 pub fn delegated(mode: Mode, tool: &str, risk: Risk, reason: Option<&str>, safe_commands: bool) -> bool {
-    if reason.is_some() || risk >= Risk::High {
+    if mode == Mode::Plan || reason.is_some() || risk >= Risk::High {
         return false;
     }
     let command = tool == "execute_command";
@@ -1560,13 +1604,43 @@ mod tests {
             }
         }
         assert!(matches!(gate.check("execute_command", &outside("format c:"), work), Verdict::Deny(_)));
-        // (a look there is one, as `list_files` and `read_file` look anywhere unasked; one at keys is not)
+        // Outside the sandbox always asks, even for `dir` and `type`: list_files and read_file are the safe unasked readers.
         for command in ["dir /b \"C:\\Users\\me\\Documents\\old\"", "type C:\\Users\\me\\notes.txt", "DIR/b C:\\x"] {
-            assert_eq!(gate.check("execute_command", &outside(command), work), Verdict::Allow, "{command}");
+            assert!(matches!(gate.check("execute_command", &outside(command), work), Verdict::Ask { risk: Risk::High, reason: Some(ref r) } if r.starts_with(REASON_OUTSIDE_SANDBOX)), "{command}");
         }
         assert!(matches!(gate.check("execute_command", &outside("type C:\\Users\\me\\.ssh\\id_rsa"), work), Verdict::Ask { risk: Risk::High, .. }));
         assert!(matches!(gate.check("execute_command", &json!({"command": "dir"}), work), Verdict::Allow), "in the sandbox a look is still a look");
         assert!(!outside_sandbox(&json!({"command": "dir", "outside_sandbox": false})) && !outside_sandbox(&json!({"command": "dir"})));
+    }
+
+    #[test]
+    fn phase1_security_invariants_always_scope_inside_and_plan_mode() {
+        let mut gate = Gate::new();
+        gate.secrets.push(PathBuf::from("C:\\Users\\me\\AppData\\Local\\DogmindApp"));
+        gate.records.push(PathBuf::from("C:\\Users\\me\\AppData\\Local\\DogmindApp\\sessions"));
+        let work = Path::new("C:\\work");
+
+        // Parent-dir traversal out of records into app secrets must still be detected as secret.
+        assert!(gate.is_secret(Path::new("C:\\Users\\me\\AppData\\Local\\DogmindApp\\sessions\\..\\settings.json")));
+        assert!(!gate.is_secret(Path::new("C:\\Users\\me\\AppData\\Local\\DogmindApp\\sessions\\chat.jsonl")));
+        assert!(matches!(
+            gate.check("execute_command", &json!({"command": "type C:\\Users\\me\\AppData\\Local\\DogmindApp\\sessions\\..\\settings.json"}), work),
+            Verdict::Ask { risk: Risk::High, .. }
+        ));
+
+        // AlwaysScope must never be granted when outside_sandbox, .git, UNC, or high-risk flags are present.
+        assert_eq!(gate.always_scope("execute_command", &json!({"command": "npm install lodash", "outside_sandbox": true}), work), None);
+        assert_eq!(gate.always_scope("execute_command", &json!({"command": "curl -sL https://example.com/a", "outside_sandbox": true}), work), None);
+        assert_eq!(gate.always_scope("execute_command", &json!({"command": "npm install lodash", "cwd": "\\\\evil\\share"}), work), None);
+        assert_eq!(gate.always_scope("create_file", &json!({"path": "\\\\evil\\share\\a.txt"}), work), None);
+        assert_eq!(
+            gate.always_scope("apply_patch", &json!({"edits": [{"path": "C:\\other\\a.txt"}, {"path": ".git\\hooks\\pre-commit"}]}), work),
+            None
+        );
+
+        // Plan mode must never delegate even safe commands when safe_commands == true.
+        assert!(!delegated(Mode::Plan, "execute_command", Risk::Safe, None, true));
+        assert!(!delegated(Mode::Plan, "execute_command", Risk::Low, None, true));
     }
 
     #[test]
