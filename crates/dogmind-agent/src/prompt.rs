@@ -326,14 +326,16 @@ pub fn is_written_in_latin(text: &str) -> bool {
     !japanese && text.split_whitespace().filter(|word| word.chars().any(|c| c.is_ascii_alphabetic()) && word.chars().all(|c| c.is_ascii_alphabetic() || ",.!?:;'-".contains(c))).count() >= WORDS
 }
 
-/// The first line of the message the app sends after each message of the person's, with the facts of that moment: the time, the language they write in,
+/// The first line of the message the app pairs with each message of the person's, with the facts of that moment: the time, the language they write in,
 /// and the notes of the turn (the workspace, at a session's first message; what was attached; a mode). It is the app's, and is never shown as said by the
 /// person ([`is_nudge`] knows it). What the person typed goes on its own, as typed: what the app knows is a fact beside it, not a frame around it.
-pub const APP_FACTS: &str = "[From the app, not the user: facts as of the message above; where they differ from facts given earlier, these hold]";
+pub const APP_FACTS: &str = "[From the app, not the user: facts for this turn; where they differ from facts given earlier, these hold]";
+/// The earlier wording kept for sessions saved before facts moved ahead of the person's message.
+const APP_FACTS_LEGACY: &str = "[From the app, not the user: facts as of the message above; where they differ from facts given earlier, these hold]";
 
-/// Whether a message is the app's facts that follow a message of the person's ([`app_facts`]).
+/// Whether a message is the app's facts for a message of the person's ([`app_facts`]).
 pub fn is_app_facts(text: &str) -> bool {
-    text.starts_with(APP_FACTS)
+    text.starts_with(APP_FACTS) || text.starts_with(APP_FACTS_LEGACY)
 }
 
 /// The language the person writes in, as a fact, when it is known.
@@ -1431,6 +1433,7 @@ mod tests {
         assert!(!is_nudge("continue"));
         let facts = app_facts("now", None, &[]);
         assert!(is_nudge(&facts) && is_app_facts(&facts), "the app's facts are the app's");
+        assert!(is_app_facts(APP_FACTS_LEGACY), "sessions saved with the older wording still count as app facts");
         assert!(!is_app_facts(CONTINUE_NUDGE) && !is_app_facts("hi"));
     }
 

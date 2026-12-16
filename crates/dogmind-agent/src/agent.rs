@@ -2674,7 +2674,7 @@ impl Agent {
             let copies = images::copies_for_commands(&folder.join("attachments"), &name, &pictures);
             let lines: Vec<String> = copies.iter().zip(&pictures).map(|(path, picture)| format!("- `{}`: {}x{}, {}", path.display(), picture.width, picture.height, picture.media_type)).collect();
             if !lines.is_empty() {
-                notes.push(format!("## Attached Pictures\nThe pictures attached to the message above are also these files, which commands can read (a page or a program in the workspace needs a copy of one there):\n{}", lines.join("\n")));
+                notes.push(format!("## Attached Pictures\nThe pictures attached to the user's message are also these files, which commands can read (a page or a program in the workspace needs a copy of one there):\n{}", lines.join("\n")));
             }
         }
         if !self.rewound.is_empty() {
@@ -5712,13 +5712,13 @@ mod tests {
         run.handle.commands.send(Command::Send("hello".into())).unwrap();
         until_end(&run, Decision::Reject);
         let bodies = bodies.lock().unwrap();
-        let facts = |i: usize| bodies[i]["messages"][2]["content"].as_str().unwrap();
+        let facts = |i: usize| bodies[i]["messages"][1]["content"].as_str().unwrap();
         assert!(!facts(0).contains("a command does not run in it"));
         assert!(facts(1).contains("a place keys are kept, so a command does not run in it"), "{}", facts(1));
     }
 
     /// What the person typed goes to the model as it was typed, with nothing around it, and the app's facts (the time, the language, at the first message the workspace)
-    /// come in a message of their own after it. A later request sends what was sent before to the byte, and adds the next message and its facts at the end.
+    /// come in a message of their own ahead of it so the prompt ends with the person's words. A later request sends what was sent before to the byte, and adds the next facts and message at the end.
     #[test]
     fn what_was_typed_goes_as_it_is_and_the_apps_facts_come_after_it() {
         let dir = crate::in_container::tempdir().unwrap();
@@ -5732,15 +5732,15 @@ mod tests {
         let bodies = bodies.lock().unwrap();
         let first = bodies[0]["messages"].as_array().unwrap();
         assert_eq!(first.len(), 3, "{first:?}");
-        assert_eq!(first[1]["content"], "こんにちは、見てください", "as it was typed");
-        let facts = first[2]["content"].as_str().unwrap();
+        let facts = first[1]["content"].as_str().unwrap();
         assert!(prompt::is_app_facts(facts) && facts.contains("marker.txt") && facts.contains("- The user writes in Japanese."), "{facts}");
         assert!(!facts.contains("回答は"), "a fact, not a rule");
+        assert_eq!(first[2]["content"], "こんにちは、見てください", "as it was typed, last in the prompt");
         let second = bodies[1]["messages"].as_array().unwrap();
         assert_eq!(second[..3], first[..], "what was sent is sent again to the byte");
-        assert_eq!((second[3]["content"].as_str(), second[4]["content"].as_str()), (Some("hi"), Some("next")));
-        let later = second[5]["content"].as_str().unwrap();
+        let later = second[4]["content"].as_str().unwrap();
         assert!(prompt::is_app_facts(later) && !later.contains("marker.txt"), "the workspace is said once: {later}");
+        assert_eq!((second[3]["content"].as_str(), second[5]["content"].as_str()), (Some("hi"), Some("next")));
     }
 
     #[test]
@@ -5992,7 +5992,8 @@ mod tests {
         let messages = bodies[1]["messages"].as_array().unwrap();
         let kept = messages.iter().position(|message| message["role"] == "assistant").unwrap();
         assert_eq!(messages[kept]["content"], "half an");
-        assert!(messages[kept + 1]["content"].as_str().unwrap().contains("second"));
+        assert!(messages[kept + 1]["content"].as_str().is_some_and(prompt::is_app_facts));
+        assert!(messages[kept + 2]["content"].as_str().unwrap().contains("second"));
         // The half answer is the message that request made, and the trajectory says where it is.
         let first = of_kind(&trajectory_of(&run), "request")[0].clone();
         assert_eq!(first["message"].as_u64(), Some(kept as u64), "{first}");
@@ -6264,7 +6265,7 @@ mod tests {
         run.handle.commands.send(Command::Send("again".into())).unwrap();
         until_end(&run, Decision::Reject);
         let bodies = bodies.lock().unwrap();
-        let told = |body: &Value| body["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().contains("x.txt");
+        let told = |body: &Value| body["messages"].as_array().unwrap().iter().rev().find(|m| m["content"].as_str().is_some_and(prompt::is_app_facts)).unwrap()["content"].as_str().unwrap().contains("x.txt");
         assert!(told(&bodies[2]));
         assert!(!told(&bodies[3]), "once");
         assert_eq!(prompt::typed_text(bodies[2]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user" && !m["content"].as_str().is_some_and(prompt::is_nudge)).unwrap()["content"].as_str().unwrap()), "next");
@@ -7588,10 +7589,10 @@ mod tests {
         run.handle.commands.send(Command::Send("続行".into())).unwrap();
         until_end(&run, Decision::Reject);
         let bodies = bodies.lock().unwrap();
-        let last_user = |body: &Value| body["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_string();
-        assert!(!last_user(&bodies[0]).contains("writes in Japanese"));
-        assert!(last_user(&bodies[1]).contains("The user writes in Japanese."));
-        assert!(last_user(&bodies[2]).contains("The user writes in Japanese."), "no kana, and still Japanese");
+        let last_facts = |body: &Value| body["messages"].as_array().unwrap().iter().rev().find(|m| m["content"].as_str().is_some_and(prompt::is_app_facts)).unwrap()["content"].as_str().unwrap().to_string();
+        assert!(!last_facts(&bodies[0]).contains("writes in Japanese"));
+        assert!(last_facts(&bodies[1]).contains("The user writes in Japanese."));
+        assert!(last_facts(&bodies[2]).contains("The user writes in Japanese."), "no kana, and still Japanese");
     }
 
     #[test]
@@ -7609,7 +7610,7 @@ mod tests {
         until_end(&run, Decision::Reject);
         let bodies = bodies.lock().unwrap();
         assert!(bodies[0]["messages"][0]["content"].as_str().unwrap().contains("回答の最後に参考にしたファイルを挙げてください"));
-        assert!(bodies[0]["messages"][2]["content"].as_str().unwrap().contains("The user writes in Japanese."), "kanji alone, on a Japanese system");
+        assert!(bodies[0]["messages"][1]["content"].as_str().unwrap().contains("The user writes in Japanese."), "kanji alone, on a Japanese system");
     }
 
     #[test]
@@ -7629,7 +7630,7 @@ mod tests {
         assert!(bodies[0]["messages"][0]["content"].as_str().unwrap().contains("- haiku: Writes haiku"));
         assert!(bodies[0]["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "skill"));
         let users: Vec<&str> = bodies[2]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_str()).collect();
-        let facts = users.last().unwrap();
+        let facts = users.iter().rev().find(|text| prompt::is_app_facts(text)).unwrap();
         assert!(facts.contains("Count the morae of 古池."), "{facts}");
         assert_eq!(users.iter().rev().find(|text| !prompt::is_nudge(text)).map(|text| prompt::typed_text(text)), Some("/haiku 古池"));
     }
@@ -7663,7 +7664,7 @@ mod tests {
         let bodies = bodies.lock().unwrap();
         let listed = bodies[0]["messages"][0]["content"].as_str().unwrap();
         assert!(listed.contains("- pdf: the person's pdf") && listed.contains("- csv: the project's csv") && !listed.contains("the project's pdf"), "{listed}");
-        let asked = bodies[2]["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_string();
+        let asked = bodies[2]["messages"].as_array().unwrap().iter().rev().find(|m| m["content"].as_str().is_some_and(prompt::is_app_facts)).unwrap()["content"].as_str().unwrap().to_string();
         assert!(asked.contains("home csv body") && !asked.contains("project csv body"), "the person starts the csv that they may: {asked}");
     }
 
@@ -7683,7 +7684,7 @@ mod tests {
         assert!(!dir.path().join("x.txt").exists());
         assert!(!log.iter().any(|line| line.starts_with("approval:")), "{log:?}");
         assert_eq!(log.iter().filter(|line| line.contains("plan mode")).count(), 2, "{log:?}");
-        assert!(bodies.lock().unwrap()[0]["messages"][2]["content"].as_str().unwrap().contains("## Plan Mode"));
+        assert!(bodies.lock().unwrap()[0]["messages"][1]["content"].as_str().unwrap().contains("## Plan Mode"));
     }
 
     #[test]
@@ -10584,7 +10585,7 @@ Body").unwrap();
         let bodies = bodies.lock().unwrap();
         let told = |body: &Value| body["messages"].as_array().unwrap().iter().filter(|message| message["content"].as_str().is_some_and(|text| text.contains("`mcp__late__u`"))).count();
         assert_eq!((told(&bodies[1]), told(&bodies[2]), told(&bodies[3])), (1, 1, 1), "told in the second turn, again in the fork's first, and not a third time");
-        let reports_connection = |body: &Value| body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("late: connected");
+        let reports_connection = |body: &Value| body["messages"].as_array().unwrap().iter().rev().find(|m| m["content"].as_str().is_some_and(prompt::is_app_facts)).unwrap()["content"].as_str().unwrap().contains("late: connected");
         assert!(reports_connection(&bodies[1]), "a state change reaches an ordinary follow-up");
         assert!(reports_connection(&bodies[2]), "the fork predates the new server");
         assert!(!reports_connection(&bodies[3]), "unchanged facts are already in this conversation");
@@ -10690,7 +10691,7 @@ Body").unwrap();
         let (log, _) = until_end(&run, Decision::Reject);
         assert!(log.iter().any(|line| line.starts_with("tool:true:false:") && line.contains("the late one answered")), "{log:?}");
         let bodies = bodies.lock().unwrap();
-        let facts = |turn: usize| bodies[turn]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        let facts = |turn: usize| bodies[turn]["messages"].as_array().unwrap().iter().rev().find(|m| m["content"].as_str().is_some_and(prompt::is_app_facts)).unwrap()["content"].as_str().unwrap();
         assert!(facts(0).contains("built-in MCP client") && facts(0).contains("No servers configured") && facts(0).contains("/mcp import"), "{}", facts(0));
         assert!(facts(1).contains("late: connected, tools: 1") && facts(1).contains("`mcp__late__u`"), "{}", facts(1));
     }
@@ -10804,10 +10805,10 @@ Body").unwrap();
         run.handle.commands.send(Command::Send("and now".into())).unwrap();
         until_end(&run, Decision::Reject);
         let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies[0]["messages"][1]["content"][0]["image_url"]["url"], url);
-        assert_eq!(bodies[1]["messages"][1].to_string(), bodies[0]["messages"][1].to_string());
-        assert_eq!(prompt::typed_text(bodies[0]["messages"][1]["content"][1]["text"].as_str().unwrap()), "what is this");
-        assert_eq!(bodies[1]["messages"][4]["content"].as_str().map(prompt::typed_text), Some("and now"), "words alone stay a plain string");
+        assert_eq!(bodies[0]["messages"][2]["content"][0]["image_url"]["url"], url);
+        assert_eq!(bodies[1]["messages"][2].to_string(), bodies[0]["messages"][2].to_string());
+        assert_eq!(prompt::typed_text(bodies[0]["messages"][2]["content"][1]["text"].as_str().unwrap()), "what is this");
+        assert_eq!(bodies[1]["messages"][5]["content"].as_str().map(prompt::typed_text), Some("and now"), "words alone stay a plain string");
     }
 
     #[test]
