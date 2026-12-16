@@ -4172,7 +4172,8 @@ fn members_by_pattern(cwd: &Path, root: &Path) -> bool {
 
 /// What cmd is to be given. It ends a line at its first line break and says nothing: of two commands the second never runs, and `python -c "` with its code on the next lines runs
 /// an empty program, with no output and exit code 0, which sent a model looking for what was wrong and then writing the same code into a file left behind in the workspace.
-/// So lines become commands joined by `&`, as they would run in a batch file, and code on several lines given to `python -c` or `node -e` goes as one line that runs the same text.
+/// So lines become commands joined by `&`, as they would run in a batch file, and code on several lines given to `python -c`, `node -e`, or a bash-style heredoc (`python - <<'EOF'`)
+/// goes as one line that runs the same text.
 /// None of that can be done for a line break in any other quotes, and that is refused, as only a part of what was asked would run.
 #[cfg(windows)]
 fn on_one_line(line: &str) -> Result<std::borrow::Cow<'_, str>, String> {
@@ -4198,6 +4199,21 @@ fn on_one_line(line: &str) -> Result<std::borrow::Cow<'_, str>, String> {
                 }
                 out.push_str(&rest[..end + 2]);
                 rest = &quoted[end + 1..];
+            }
+            '<' if rest.starts_with("<<") => {
+                if let Some((trim_to, flag, run)) = heredoc_code(&out) {
+                    if let Some((body, tail, after)) = heredoc_body(rest) {
+                        out.truncate(trim_to);
+                        if !out.is_empty() && !out.ends_with([' ', '\t', '(']) {
+                            out.push(' ');
+                        }
+                        out.push_str(&format!("{flag} \"{run}('{}')\"{tail}", escaped_for_a_string(&body)));
+                        rest = after;
+                        continue;
+                    }
+                }
+                out.push('<');
+                rest = &rest[1..];
             }
             // (its escape: at a line's end that line goes on, and otherwise what follows is only a letter, a quote as well)
             '^' => {
@@ -4260,6 +4276,126 @@ fn runs_code(written: &str) -> Option<&'static str> {
         return Some("exec");
     }
     (program == "node" && matches!(flag, "-e" | "--eval" | "-p" | "--print")).then_some("eval")
+}
+
+/// Where a bash-style heredoc follows `python` or `node` (with optional flags and a trailing `-` for stdin), the byte position in `written` to keep before `-c` / `-e`,
+/// the flag, and the wrapper call. A script path or `-m` / `-c` / `-e` already present means the heredoc is data on stdin, not code to run.
+#[cfg(windows)]
+fn heredoc_code(written: &str) -> Option<(usize, &'static str, &'static str)> {
+    let (mut cmd_start, mut in_quotes) = (0, false);
+    for (at, c) in written.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '&' | '|' | '(' if !in_quotes => cmd_start = at + 1,
+            _ => {}
+        }
+    }
+    let trimmed = written[cmd_start..].trim_start();
+    let (raw_program, after_program) = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        (&rest[..end], &rest[end + 1..])
+    } else {
+        match trimmed.find(char::is_whitespace) {
+            Some(end) => (&trimmed[..end], &trimmed[end..]),
+            None => (trimmed, ""),
+        }
+    };
+    let program = raw_program.rsplit(['\\', '/']).next().unwrap_or(raw_program).trim_end_matches(".exe").to_ascii_lowercase();
+    let (is_python, flag, run) = match program.as_str() {
+        "python" | "python3" | "py" => (true, "-c", "exec"),
+        "node" => (false, "-e", "eval"),
+        _ => return None,
+    };
+    let mut words = after_program.split_whitespace().peekable();
+    let mut has_stdin_dash = false;
+    while let Some(word) = words.next() {
+        if word == "-" {
+            if words.peek().is_some() {
+                return None;
+            }
+            has_stdin_dash = true;
+            break;
+        }
+        if !word.starts_with('-') {
+            return None;
+        }
+        if is_python {
+            if matches!(word, "-c" | "-m") || word.starts_with("-c") || word.starts_with("-m") {
+                return None;
+            }
+            if matches!(word, "-W" | "-X" | "-Q" | "--check-hash-based-pycs") {
+                words.next()?;
+            }
+        } else {
+            if matches!(word, "-e" | "--eval" | "-p" | "--print") || word.starts_with("--eval=") || word.starts_with("--print=") {
+                return None;
+            }
+            if matches!(word, "-r" | "--require" | "--import" | "--loader" | "--conditions" | "-C") {
+                words.next()?;
+            }
+        }
+    }
+    let mut keep = written.trim_end();
+    if has_stdin_dash {
+        keep = keep.strip_suffix('-')?.trim_end();
+    }
+    Some((keep.len(), flag, run))
+}
+
+/// The body of a bash-style heredoc (`<<'EOF'\n...\nEOF`), any trailing tokens on its header line, and what follows the closing marker line.
+#[cfg(windows)]
+fn heredoc_body(rest: &str) -> Option<(String, &str, &str)> {
+    let after = rest.strip_prefix("<<")?;
+    let (strip_tabs, after) = match after.strip_prefix('-') {
+        Some(s) => (true, s),
+        None => (false, after),
+    };
+    let after = after.trim_start_matches([' ', '\t']);
+    let (marker, after_marker) = if let Some(quoted) = after.strip_prefix('\'') {
+        let end = quoted.find('\'')?;
+        let marker = &quoted[..end];
+        if marker.is_empty() || marker.contains(['\n', '\r']) {
+            return None;
+        }
+        (marker, &quoted[end + 1..])
+    } else if let Some(quoted) = after.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        let marker = &quoted[..end];
+        if marker.is_empty() || marker.contains(['\n', '\r']) {
+            return None;
+        }
+        (marker, &quoted[end + 1..])
+    } else {
+        let unescaped = after.strip_prefix('\\').unwrap_or(after);
+        let end = unescaped.find(|c: char| c.is_whitespace() || matches!(c, '&' | '|' | ';' | '(' | ')' | '<' | '>' | '\'' | '"')).unwrap_or(unescaped.len());
+        let marker = &unescaped[..end];
+        if marker.is_empty() {
+            return None;
+        }
+        (marker, &unescaped[end..])
+    };
+    let nl = after_marker.find('\n')?;
+    let tail = after_marker[..nl].trim_end_matches('\r');
+    let mut body = String::new();
+    let mut cursor = &after_marker[nl + 1..];
+    loop {
+        if cursor.is_empty() {
+            return None;
+        }
+        let (line, next) = match cursor.find('\n') {
+            Some(at) => (&cursor[..at], &cursor[at + 1..]),
+            None => (cursor, ""),
+        };
+        let raw_line = line.trim_end_matches('\r');
+        let check = if strip_tabs { raw_line.trim_start_matches('\t') } else { raw_line };
+        if check == marker {
+            let after_close = if next.is_empty() { "" } else { &cursor[line.len()..] };
+            return Some((body, tail, after_close));
+        }
+        body.push_str(check);
+        body.push('\n');
+        cursor = next;
+    }
 }
 
 /// Where an argument that opened with a double quote ends, as a program's own reading of its command line finds it: `\"` is a quote inside it.
@@ -6400,6 +6536,47 @@ mod tests {
         assert_eq!(through_cmd(code), "a 2 5% q'\nb 1 5% q'\na\tb & c | d > e\n");
         assert_eq!(through_cmd("python -I -c \"\nimport sys\nprint(sys.argv[1:])\n\" x y"), "['x', 'y']\n", "what follows it stays its arguments");
         assert_eq!(through_cmd("echo before && python -I -c \"\nprint(1)\n\" && echo after"), "before \n1\nafter\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bash_heredoc_for_python_or_node_runs_as_written_and_stdin_data_is_left_alone() {
+        assert_eq!(
+            on_one_line("python - <<'EOF'\nprint(\"a'b\", '%d%%' % 5)\nEOF").unwrap(),
+            "python -c \"exec('print(\\x22a\\'b\\x22, \\'\\x25d\\x25\\x25\\' \\x25 5)\\n')\""
+        );
+        assert_eq!(
+            on_one_line("python - << 'EOF'\nprint(1)\nEOF\necho after").unwrap(),
+            "python -c \"exec('print(1)\\n')\" & echo after"
+        );
+        assert_eq!(
+            on_one_line("python -X utf8 - <<- 'EOF' && echo ok\n\tprint(1)\n\tEOF").unwrap(),
+            "python -X utf8 -c \"exec('print(1)\\n')\" && echo ok"
+        );
+        assert_eq!(
+            on_one_line("echo hi && \"C:\\Program Files (x86)\\Python\\python.exe\" <<EOF\nprint(2)\nEOF").unwrap(),
+            "echo hi && \"C:\\Program Files (x86)\\Python\\python.exe\" -c \"exec('print(2)\\n')\""
+        );
+        assert_eq!(
+            on_one_line("node - <<'EOF'\nconsole.log(1 + 2)\nEOF").unwrap(),
+            "node -e \"eval('console.log(1 + 2)\\n')\""
+        );
+        // Script path, -m, -c, or other programs keep the heredoc untouched (it is stdin data, not inline code).
+        for untouched in [
+            "python script.py <<'EOF'\nhello\nEOF",
+            "python -m json.tool <<'EOF'\n{\"a\":1}\nEOF",
+            "python -c \"import sys; print(sys.stdin.read())\" <<'EOF'\nhi\nEOF",
+            "cat <<'EOF'\nhello\nEOF",
+        ] {
+            let out = on_one_line(untouched).unwrap();
+            assert!(!out.contains("exec(") && !out.contains("eval("), "{untouched} -> {out}");
+        }
+        if has_program("python") {
+            let real_case = "python -I - <<'EOF'\nimport re\ns = 'REVISION = \"149\"'\nprint(re.findall(r'REVISION\\s*=\\s*[\"\\'](\\d+)', s))\nprint('%d%%' % 7, \"a & b | c > d\")\nEOF";
+            assert_eq!(through_cmd(real_case), "['149']\n7% a & b | c > d\n");
+            assert_eq!(through_cmd("python -I - << 'EOF' arg1 arg2\nimport sys\nprint(sys.argv[1:])\nEOF"), "['arg1', 'arg2']\n");
+            assert_eq!(through_cmd("echo before && python -I <<EOF && echo after\nprint(42)\nEOF"), "before \n42\nafter\n");
+        }
     }
 
     #[cfg(windows)]
