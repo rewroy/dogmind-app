@@ -10258,6 +10258,17 @@ impl App {
         // A new page is drawn whole: a control that was told to draw while another was still over it has nothing left to draw, and shows what lay under it.
         RedrawWindow(self.window, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
         // A dialog begins at its list, from where the arrows go through it and Tab into what it shows; and when it goes, the focus goes back.
+        if closing && !self.modal_open && !self.modal_return.is_null() && panel == Panel::Chat && IsWindowVisible(self.modal_return) != 0 && self.modal_return != self.window {
+            SetFocus(self.modal_return);
+            return;
+        }
+        self.focus_current_panel();
+    }
+
+    /// Focuses the control that owns keyboard input on the current panel.
+    /// Called both on panel switches and right after the main window is first shown (SetFocus on a hidden window is a no-op).
+    unsafe fn focus_current_panel(&self) {
+        let panel = self.panel;
         if self.modal_open {
             let (rows, chosen) = self.nav_rows();
             SetFocus(match panel {
@@ -10270,10 +10281,6 @@ impl App {
             if panel == Panel::Rename {
                 SendMessageW(self.fields[0], EM_SETSEL, 0, -1);
             }
-            return;
-        }
-        if closing && !self.modal_return.is_null() && panel == Panel::Chat && IsWindowVisible(self.modal_return) != 0 && self.modal_return != self.window {
-            SetFocus(self.modal_return);
             return;
         }
         // Where the keys are for: to a hidden composer they would go nowhere.
@@ -11057,12 +11064,22 @@ impl App {
         if crate::machine::kept_from_the_real_machine() {
             ShowWindow(self.window, SW_SHOWNA);
         } else {
-            ShowWindow(self.window, SW_SHOW);
+            let was_hidden = IsWindowVisible(self.window) == 0;
+            let cmd = if was_hidden && self.settings.maximized { SW_SHOWMAXIMIZED } else { SW_SHOW };
+            if was_hidden {
+                reveal_window(self.window, cmd);
+            } else {
+                ShowWindow(self.window, cmd);
+            }
             if IsIconic(self.window) != 0 {
                 ShowWindow(self.window, SW_RESTORE);
             }
             SetForegroundWindow(self.window);
-            SetFocus(if self.panel == Panel::Chat && self.pending.is_none() { self.composer } else { self.window });
+            if self.panel == Panel::Chat && self.pending.is_some() {
+                SetFocus(self.window);
+            } else {
+                self.focus_current_panel();
+            }
         }
         self.look_for_release_after(updates::ON_RETURN);
     }
@@ -17698,9 +17715,9 @@ unsafe extern "system" fn list_subclass(window: HWND, message: u32, wparam: WPAR
     let base = std::mem::transmute::<isize, WNDPROC>(app.list_procedure);
     let is_side = window == app.side;
     let is_tree = window == app.tree_list;
-    // (the sidebar's and the settings' lists are drawn whole in a bitmap and then shown: erased first and drawn row by row on the screen, as a list
-    // box does, the settings' list flickered at each scroll, press and search)
-    let buffered = is_side || window == app.list;
+    // (the sidebar's, the files panel's and the settings' lists are drawn whole in a bitmap and then shown: erased first and drawn row by row on the screen, as a list
+    // box does, the lists flickered at resize, scroll, press and search)
+    let buffered = is_side || is_tree || window == app.list;
     match message {
         WM_ERASEBKGND if buffered => 1,
         WM_PRINTCLIENT if buffered => {
@@ -19554,6 +19571,17 @@ unsafe fn title_bar(window: HWND) {
     DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR as u32, std::ptr::addr_of!(border).cast(), 4);
 }
 
+/// Shows a hidden top-level window only after its final layout and first full paint have finished.
+/// Cloaking via DWM while `ShowWindow` resizes/maximizes and `RedrawWindow` paints prevents an unpainted white surface or pre-maximize child positions from flashing on screen.
+unsafe fn reveal_window(window: HWND, command: i32) {
+    let cloak: i32 = 1;
+    DwmSetWindowAttribute(window, DWMWA_CLOAK as u32, std::ptr::addr_of!(cloak).cast(), 4);
+    ShowWindow(window, command);
+    RedrawWindow(window, std::ptr::null(), std::ptr::null_mut(), RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    let uncloak: i32 = 0;
+    DwmSetWindowAttribute(window, DWMWA_CLOAK as u32, std::ptr::addr_of!(uncloak).cast(), 4);
+}
+
 /// What a call is, as a person reads it: what it is for, then what it will do, in full, with no JSON around it. Nothing of a
 /// command is left out, as it is being approved; a file's content may be long, and its first part tells what it is.
 /// What a call says of itself, and what it brought back, is drawn as it is written: a command with a right-to-left override in it showed its end backwards, as `echo safe live world`
@@ -20752,10 +20780,6 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         DragAcceptFiles(window, 1);
         SendMessageW(app.tooltip, TTM_SETMAXTIPWIDTH, 0, scale(dpi, 420) as LPARAM);
         app.apply_language();
-        // (a copy that took over from one in the tray stays there, out of the person's way)
-        if !restart.hidden {
-            ShowWindow(window, if app.settings.maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
-        }
         SetTimer(window, TIMER_ENGINE, 1000, None);
         // (the engine an update fetched and checked: its turn is this start, before any engine runs, and never a conversation's middle)
         if let Some(version) = engine_updates::take_waiting(&app.folder) {
@@ -20779,7 +20803,6 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             app.look_at_workspace();
             app.refresh_changes();
         }
-        SetFocus(app.composer);
         // Someone who has used the app before setups came in has been through it, in effect.
         if too_long_for_commands(&app.workspace) {
             app.say(t(PATH_TOO_LONG));
@@ -20828,6 +20851,12 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         } else if let Some(pending) = app.crypt.keystore.as_ref().and_then(Keystore::pending) {
             // (a change of every conversation that was stopped before it was done, finished now)
             app.start_crypt(if pending == Pending::Encrypt { CryptJob::FinishOn } else { CryptJob::FinishOff }, String::new(), false);
+        }
+
+        // (a copy that took over from one in the tray stays there, out of the person's way)
+        if !restart.hidden {
+            reveal_window(window, if app.settings.maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
+            app.focus_current_panel();
         }
 
         crate::frametrace::start();
@@ -22641,6 +22670,64 @@ mod tests {
                 DestroyWindow(window);
             }
             assert_eq!(window_of_folder(WINDOW_CLASS, one), None, "a window that is gone is not found");
+        }
+    }
+
+    #[test]
+    fn reveal_window_paints_before_uncloaking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PAINTS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn count_paint(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            match message {
+                WM_ERASEBKGND => 1,
+                WM_PAINT => {
+                    let mut paint: PAINTSTRUCT = std::mem::zeroed();
+                    let _ = BeginPaint(window, &mut paint);
+                    PAINTS.fetch_add(1, Ordering::Relaxed);
+                    EndPaint(window, &paint);
+                    0
+                }
+                _ => DefWindowProcW(window, message, wparam, lparam),
+            }
+        }
+        PAINTS.store(0, Ordering::Relaxed);
+        // SAFETY: off-screen test window created and destroyed on this thread, shown without activation.
+        unsafe {
+            let class_name = wide("DogmindTestRevealClass");
+            let title = wide("reveal test");
+            let instance = GetModuleHandleW(std::ptr::null());
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(count_paint),
+                hInstance: instance,
+                lpszClassName: class_name.as_ptr(),
+                ..std::mem::zeroed()
+            });
+            let window = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                -20000,
+                -20000,
+                160,
+                120,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!window.is_null());
+            assert_eq!(IsWindowVisible(window), 0);
+            reveal_window(window, SW_SHOWNOACTIVATE);
+            assert_ne!(IsWindowVisible(window), 0, "revealed window is visible");
+            assert!(PAINTS.load(Ordering::Relaxed) >= 1, "first WM_PAINT runs synchronously before uncloak");
+            let mut dirty: RECT = std::mem::zeroed();
+            assert_eq!(GetUpdateRect(window, &mut dirty, 0), 0, "no unpainted region remains after reveal_window");
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, std::ptr::addr_of_mut!(cloaked).cast(), 4) == 0 {
+                assert_eq!(cloaked & DWM_CLOAKED_APP, 0, "window is uncloaked after reveal_window");
+            }
+            DestroyWindow(window);
         }
     }
 
