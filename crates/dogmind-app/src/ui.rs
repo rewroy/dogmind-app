@@ -21934,11 +21934,11 @@ mod tests {
         handle.commands.send(send_command(Outgoing { text: "見て".into(), images: vec![Attached { path: PathBuf::from("pasted.png"), picture }], card: "見て".into() })).unwrap();
         let body = seen.recv_timeout(std::time::Duration::from_secs(30)).expect("the server was asked");
         let request: serde_json::Value = serde_json::from_str(&body).unwrap();
-        // (the person's message, with the pictures; the app's facts come after it)
+        // (the app's facts come ahead of the person's message so the prompt ends with the person's own words and pictures)
         let messages = request["messages"].as_array().unwrap();
-        let last = &messages[messages.len() - 2];
+        assert!(messages[messages.len() - 2]["content"].as_str().is_some_and(dogmind_agent::prompt::is_app_facts));
+        let last = messages.last().unwrap();
         assert_eq!(last["role"], "user");
-        assert!(messages.last().unwrap()["content"].as_str().is_some_and(dogmind_agent::prompt::is_app_facts));
         let parts = last["content"].as_array().expect("pictures and words, in parts");
         assert!(parts[0]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,iVBOR"), "{}", parts[0]);
         assert!(parts.last().unwrap()["text"].as_str().unwrap().contains("見て"));

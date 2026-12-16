@@ -486,32 +486,51 @@ pub const APP_ROLE: &str = "system";
 /// OpenAI's own API: its role for what the application says, as opposed to the user.
 pub const OPENAI_APP_ROLE: &str = "developer";
 
-/// The switch that puts the app's facts before the person's message, to compare where a model takes them best (DeepSeek's own example puts the date and
-/// the place before the user's turn).
+/// The switch that puts the app's facts before (`"1"`, the default except for `latest_reminder`) or after (`"0"`) the person's message.
 pub const REMINDER_BEFORE_VARIABLE: &str = "DOGMIND_REMINDER_BEFORE";
 
 /// The app's messages in the role `reminders` names, and its facts before the person's message where it says so.
+/// When `before` places a turn's `app_facts` before the very first user turn under `APP_ROLE` (`system`), that first `app_facts` stays
+/// `user` so Straydog's `root_checkpoint` still ends right after the fixed leading system prompt and tools rather than absorbing per-turn timestamps.
 fn as_reminders(messages: &mut [Value], reminders: Reminders) {
-    let Some(role) = reminders.role else { return };
-    for at in 0..messages.len() {
-        let message = &messages[at];
-        if message["role"] != "user" || !message["content"].as_str().is_some_and(crate::prompt::is_from_app) {
-            continue;
+    let is_person_user = |m: &Value| m["role"] == "user" && !m["content"].as_str().is_some_and(crate::prompt::is_from_app);
+    if let Some(role) = reminders.role {
+        for at in 0..messages.len() {
+            let message = &messages[at];
+            if message["role"] != "user" || !message["content"].as_str().is_some_and(crate::prompt::is_from_app) {
+                continue;
+            }
+            // (latest_reminder is the facts that go with the person's message, right after it: its template opens the answer after that message, and a reminder
+            // with nothing of the person's before it, as the note after a stopped draft is, was the last thing in the prompt with no answer opened. DeepSeek went on
+            // writing the note itself, 47,000 characters of it as its answer, before its call. Every other note of the app's stays the user's, marked in its words.)
+            let after_the_person = at > 0 && is_person_user(&messages[at - 1]);
+            if role == REMINDER_ROLE && !(after_the_person && message["content"].as_str().is_some_and(crate::prompt::is_app_facts)) {
+                continue;
+            }
+            // Keep the first turn's app_facts in `user` when moving it ahead of the first user message under `system`,
+            // so Straydog's root KV checkpoint (everything before the first user token / trailing leading system blocks) stays invariant across sessions.
+            if reminders.before && role == APP_ROLE && after_the_person && message["content"].as_str().is_some_and(crate::prompt::is_app_facts) {
+                let has_earlier_user = messages[..at - 1].iter().any(|m| m["role"] == "user");
+                if !has_earlier_user {
+                    continue;
+                }
+            }
+            messages[at]["role"] = json!(role);
         }
-        // (latest_reminder is the facts that go with the person's message, right after it: its template opens the answer after that message, and a reminder
-        // with nothing of the person's before it, as the note after a stopped draft is, was the last thing in the prompt with no answer opened. DeepSeek went on
-        // writing the note itself, 47,000 characters of it as its answer, before its call. Every other note of the app's stays the user's, marked in its words.)
-        let after_the_person = at > 0 && messages[at - 1]["role"] == "user" && !messages[at - 1]["content"].as_str().is_some_and(crate::prompt::is_from_app);
-        if role == REMINDER_ROLE && !(after_the_person && message["content"].as_str().is_some_and(crate::prompt::is_app_facts)) {
-            continue;
-        }
-        messages[at]["role"] = json!(role);
     }
     if reminders.before {
-        for at in 1..messages.len() {
+        let mut at = 1;
+        while at < messages.len() {
             let facts = messages[at]["content"].as_str().is_some_and(crate::prompt::is_app_facts);
-            if facts && messages[at]["role"] == role && messages[at - 1]["role"] == "user" {
+            let matching_role = match reminders.role {
+                Some(role) => messages[at]["role"] == role || messages[at]["role"] == "user",
+                None => messages[at]["role"] == "user",
+            };
+            if facts && matching_role && is_person_user(&messages[at - 1]) {
                 messages.swap(at - 1, at);
+                at += 2;
+            } else {
+                at += 1;
             }
         }
     }
@@ -948,7 +967,8 @@ impl Client {
         } else {
             None
         };
-        Reminders { role, before: std::env::var(REMINDER_BEFORE_VARIABLE).is_ok_and(|value| value == "1") }
+        let before = std::env::var(REMINDER_BEFORE_VARIABLE).map_or(role != Some(REMINDER_ROLE), |value| value == "1");
+        Reminders { role, before }
     }
 
     /// `post_once`, and for a body with the app's messages in a role of their own that the server refused: once more with them as the user's (`again`
@@ -1248,14 +1268,14 @@ pub struct ServerInfo {
 }
 
 impl ServerInfo {
-    /// The role the app's own messages go to this server in: `latest_reminder` where it says it takes that, `system` for Straydog's other models
-    /// unless it says their template takes no system message after the first, none for a server whose templates are not known. Qwen3.8's refuses
-    /// one ("System message must be at the beginning."): sent so, the first request of each start was refused before the notes went as the user's.
+    /// The role the app's own messages go to this server in: `system` for Straydog models whose template accepts mid-conversation system
+    /// messages (including DeepSeek-V4.1's `<｜System｜>`, avoiding `latest_reminder`'s unclosed trailing text after `<｜Assistant｜><think>`),
+    /// `latest_reminder` only if a template supports it without mid-conversation `system`, and none when unknown or refused (Qwen3.8).
     pub fn app_role(&self) -> Option<&'static str> {
-        if self.latest_reminder {
-            Some(REMINDER_ROLE)
-        } else if self.straydog && self.system_after_first != Some(false) {
+        if self.straydog && self.system_after_first != Some(false) {
             Some(APP_ROLE)
+        } else if self.latest_reminder {
+            Some(REMINDER_ROLE)
         } else {
             None
         }
@@ -1484,6 +1504,8 @@ mod tests {
         assert_eq!((silent.system_after_first, silent.app_role()), (None, Some(APP_ROLE)));
         let reminders = straydog(r#"{"build_info": "straydog-0.1.18", "latest_reminder": true, "system_after_first": false}"#);
         assert_eq!(reminders.app_role(), Some(REMINDER_ROLE));
+        let deepseek = straydog(r#"{"build_info": "straydog-0.1.28", "latest_reminder": true, "system_after_first": true}"#);
+        assert_eq!(deepseek.app_role(), Some(APP_ROLE), "prefer mid-conversation system over latest_reminder when both are supported");
     }
 
     #[test]
@@ -1686,13 +1708,37 @@ mod tests {
         assert_eq!(roles(Reminders { role: Some(REMINDER_ROLE), before: false }), ["system:s", "user:make", "latest_reminder:[Fro", "assistant:ok", "user:[Fro"]);
         assert_eq!(roles(Reminders { role: Some(REMINDER_ROLE), before: true }), ["system:s", "latest_reminder:[Fro", "user:make", "assistant:ok", "user:[Fro"]);
         assert_eq!(roles(Reminders { role: Some(APP_ROLE), before: false }), ["system:s", "user:make", "system:[Fro", "assistant:ok", "system:[Fro"]);
+        // With `before: true` under `system`: turn 1's facts move ahead of the user message while staying `user` to preserve Straydog's root KV checkpoint;
+        // later turns' facts move ahead as `system` so `<|Assistant|><think>` always directly follows the user's own message.
+        let multi = [
+            Message::text("system", "s"),
+            Message::text("user", "make a page"),
+            Message::text("user", &facts),
+            Message::text("assistant", "ok"),
+            Message::text("user", "next question"),
+            Message::text("user", &facts),
+            Message::text("assistant", "ok2"),
+            Message::text("user", crate::prompt::CHECK_NUDGE),
+        ];
+        let multi_roles = |reminders: Reminders| -> Vec<String> {
+            request_body_held("m", &multi, None, None, None, None, reminders)["messages"].as_array().unwrap().iter().map(|message| format!("{}:{}", message["role"].as_str().unwrap(), message["content"].as_str().unwrap().chars().take(4).collect::<String>())).collect()
+        };
+        assert_eq!(
+            multi_roles(Reminders { role: Some(APP_ROLE), before: true }),
+            ["system:s", "user:[Fro", "user:make", "assistant:ok", "system:[Fro", "user:next", "assistant:ok2", "system:[Fro"]
+        );
+        assert_eq!(
+            multi_roles(Reminders { role: None, before: true }),
+            ["system:s", "user:[Fro", "user:make", "assistant:ok", "user:[Fro", "user:next", "assistant:ok2", "user:[Fro"]
+        );
         // (the person's own words that only look like it stay theirs: a message of theirs never begins so, as it is what they typed)
         let client = Client::new("http://127.0.0.1:1/v1", None).unwrap();
-        assert_eq!(client.reminders().role, None, "a server whose templates are not known");
-        assert_eq!(Client::new("https://api.openai.com/v1", None).unwrap().reminders().role, Some(OPENAI_APP_ROLE));
-        assert_eq!(Client { app_role: Some(REMINDER_ROLE), ..client.clone() }.reminders().role, Some(REMINDER_ROLE));
+        assert_eq!(client.reminders(), Reminders { role: None, before: true }, "a server whose templates are not known");
+        assert_eq!(Client::new("https://api.openai.com/v1", None).unwrap().reminders(), Reminders { role: Some(OPENAI_APP_ROLE), before: true });
+        assert_eq!(Client { app_role: Some(APP_ROLE), ..client.clone() }.reminders(), Reminders { role: Some(APP_ROLE), before: true });
+        assert_eq!(Client { app_role: Some(REMINDER_ROLE), ..client.clone() }.reminders(), Reminders { role: Some(REMINDER_ROLE), before: false });
         client.app_role_refused.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(Client { app_role: Some(REMINDER_ROLE), ..client }.reminders().role, None);
+        assert_eq!(Client { app_role: Some(REMINDER_ROLE), ..client }.reminders(), Reminders { role: None, before: true });
     }
 
     /// A server that keeps the pictures it was sent (`image_digests`) is sent a conversation's picture once, and then its digest; one that says it no longer
