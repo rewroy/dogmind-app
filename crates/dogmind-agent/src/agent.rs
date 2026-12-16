@@ -7964,22 +7964,29 @@ mod tests {
     /// asked. The same script for a request to make one, or a change to a file that was there before, has the word.
     #[test]
     fn a_question_answered_with_a_script_of_its_own_gets_no_word_about_checking_it() {
+        let read = |path: &str| sse(&[serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "r", "type": "function", "function": {"name": "read_file", "arguments": serde_json::json!({"path": path}).to_string()}}]}, "finish_reason": "tool_calls"}]})]);
         let write = |path: &str| sse(&[serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "w", "type": "function", "function": {"name": "create_file", "arguments": serde_json::json!({"path": path, "content": "x"}).to_string()}}]}, "finish_reason": "tool_calls"}]})]);
-        let turn = |asked: &str, existing: bool| {
+        let turn = |asked: &str, existing: bool, read_first: bool| {
             let dir = crate::in_container::tempdir().unwrap();
             if existing {
                 std::fs::write(dir.path().join("diag.ps1"), "old").unwrap();
             }
-            let (client, bodies) = server(vec![write("diag.ps1"), text_answer("look at the Task Manager"), text_answer("checked")]);
+            let mut steps = Vec::new();
+            if read_first {
+                steps.push(read("diag.ps1"));
+            }
+            steps.extend([write("diag.ps1"), text_answer("look at the Task Manager"), text_answer("checked")]);
+            let (client, bodies) = server(steps);
             let run = run_agent(dir.path(), client, Mode::Auto);
             run.handle.commands.send(Command::Send(asked.into())).unwrap();
             until_end(&run, Decision::Approve);
             let bodies = bodies.lock().unwrap();
             bodies.len()
         };
-        assert_eq!(turn("最近 PC が重いんですが、何を確認すればいいですか。", false), 2, "the answer stands");
-        assert_eq!(turn("PC の状態を調べるスクリプトを作って", false), 3, "a script asked for is checked");
-        assert_eq!(turn("最近 PC が重いんですが、何を確認すればいいですか。", true), 3, "a file that was there before has changed");
+        assert_eq!(turn("最近 PC が重いんですが、何を確認すればいいですか。", false, false), 2, "the answer stands");
+        assert_eq!(turn("PC の状態を調べるスクリプトを作って", false, false), 3, "a script asked for is checked");
+        assert_eq!(turn("最近 PC が重いんですが、何を確認すればいいですか。", true, true), 4, "a file that was there before has changed");
+        assert_eq!(turn("最近 PC が重いんですが、何を確認すればいいですか。", true, false), 2, "a failed overwrite changes nothing, so no check nudge");
         assert!(asks_for_a_change("Add an option --format") && asks_for_a_change("このバグを直してください") && asks_for_a_change("ポモドーロタイマーを作ってください"));
         assert!(!asks_for_a_change("Git の rebase と merge の違いがいまいち分かりません。") && !asks_for_a_change("Rust の所有権を説明してください"));
     }
