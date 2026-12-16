@@ -1297,6 +1297,47 @@ impl Workbench {
         self.seen_untold.clear();
     }
 
+    /// Reconstruct contiguous line coverage (`covered`) for previously seen files from the reopened conversation's tool history
+    /// so `create_file` overwrites and ranged edits do not force redundant re-reads right after resume.
+    pub fn restore_covered(&mut self, messages: &[crate::message::Message], workspace: &Path) {
+        let mut calls: HashMap<&str, (&str, Value)> = HashMap::new();
+        for message in messages {
+            for call in message.tool_calls.iter().flatten() {
+                if matches!(call.function.name.as_str(), "read_file" | "create_file") {
+                    if let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) {
+                        calls.insert(call.id.as_str(), (call.function.name.as_str(), args));
+                    }
+                }
+            }
+            if message.role == "tool" {
+                let Some(id) = message.tool_call_id.as_deref() else { continue };
+                let Some((name, args)) = calls.get(id) else { continue };
+                let Some(text) = message.content.as_deref() else { continue };
+                let Some(raw_path) = args.get("path").and_then(Value::as_str) else { continue };
+                let path = resolve(workspace, raw_path);
+                if !self.seen.contains_key(&path) {
+                    continue;
+                }
+                if *name == "read_file" {
+                    let mut covered = self.covered.get(&path).copied().unwrap_or(0);
+                    for number in text.lines().filter_map(|line| line.split_once('|')?.0.parse::<usize>().ok()) {
+                        if number > covered + 1 {
+                            break;
+                        }
+                        covered = covered.max(number);
+                    }
+                    if covered > 0 {
+                        self.covered.insert(path, covered);
+                    }
+                } else if *name == "create_file" && !text.starts_with("error:") {
+                    if let Some(content) = args.get("content").and_then(Value::as_str) {
+                        self.covered.insert(path, content.lines().count());
+                    }
+                }
+            }
+        }
+    }
+
     /// Files went back: a patch must read them again first.
     pub fn forget_seen(&mut self) {
         self.seen.clear();

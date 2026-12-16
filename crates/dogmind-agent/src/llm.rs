@@ -610,6 +610,18 @@ pub trait Provider: Send + Sync {
     fn warm(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
         self.stream(request, cancel, on)
     }
+    /// Whether the provider sends past `reasoning_content` back on later requests.
+    fn replays_reasoning(&self) -> bool {
+        true
+    }
+    /// Whether the provider can close thinking for a follow-up request after a stopped draft, without arming any one-shot flag yet.
+    fn can_close_thinking(&self) -> bool {
+        false
+    }
+    /// Whether the provider can require a tool call on a follow-up request after a stopped draft, without arming any one-shot flag yet.
+    fn can_require_call(&self) -> bool {
+        false
+    }
     /// The next request is to be answered with its thinking closed, where the server can be asked so (Straydog's `straydog.reasoning`):
     /// whether it will be. The request that writes after a stopped draft is one.
     fn close_thinking_once(&self) -> bool {
@@ -734,8 +746,20 @@ impl Provider for Client {
     }
 
     /// Straydog's: its body's `straydog.reasoning`, only when `/props` (or `/v1/models` `meta`) advertised `reasoning_off: true`.
+    fn replays_reasoning(&self) -> bool {
+        self.replay_reasoning
+    }
+
+    fn can_close_thinking(&self) -> bool {
+        self.replay_reasoning && self.reasoning_off
+    }
+
+    fn can_require_call(&self) -> bool {
+        self.replay_reasoning && self.reasoning_off && !self.required_refused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn close_thinking_once(&self) -> bool {
-        let will = self.replay_reasoning && self.reasoning_off;
+        let will = self.can_close_thinking();
         if will {
             self.close_next.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -743,7 +767,7 @@ impl Provider for Client {
     }
 
     fn require_call_once(&self) -> bool {
-        let will = self.replay_reasoning && self.reasoning_off && !self.required_refused.load(std::sync::atomic::Ordering::Relaxed);
+        let will = self.can_require_call();
         if will {
             self.require_next.store(true, std::sync::atomic::Ordering::Relaxed);
         }

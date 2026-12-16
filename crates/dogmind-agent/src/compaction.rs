@@ -177,20 +177,25 @@ pub fn apply_checkpoint(messages: &[Message], checkpoint: &str, keep: usize) -> 
     out
 }
 
-/// Whether a message is the person's own request: a user message that neither the app's nudges nor a wake's notice are.
+fn is_app_facts_msg(message: &Message) -> bool {
+    matches!(message.role.as_str(), "user" | "system") && message.content.as_deref().is_some_and(crate::prompt::is_app_facts)
+}
+
+/// Whether a message is the person's own request: a user message that neither the app's nudges, app facts, nor a wake's notice are.
 fn is_a_request(message: &Message) -> bool {
-    message.role == "user" && message.notice.is_none() && !message.content.as_deref().is_some_and(crate::prompt::is_nudge)
+    message.role == "user" && message.notice.is_none() && !is_app_facts_msg(message) && !message.content.as_deref().is_some_and(crate::prompt::is_nudge)
 }
 
 /// What a lean checkpoint keeps, as indexes in order: the system message, the first user message, the latest request when it is another, and the round the model is in, which it has not read the results of.
 /// Everything between them is what the checkpoint stands for.
 fn lean_kept(messages: &[Message]) -> Vec<usize> {
-    let first = messages.iter().position(|message| message.role == "user");
+    let first = messages.iter().position(is_a_request).or_else(|| messages.iter().position(|message| message.role == "user"));
     let latest = messages.iter().rposition(is_a_request).or(first);
     let mut kept: Vec<usize> = Vec::new();
     kept.extend(messages.first().filter(|message| message.role == "system").map(|_| 0));
-    // (the app's facts that follow a message of the person's go with it: the first one's say what the workspace is)
+    // Keep app_facts adjacent to the person's message (before in current sessions, after in legacy sessions).
     for at in first.into_iter().chain(latest.filter(|latest| Some(*latest) != first)) {
+        kept.extend(facts_before(messages, at));
         kept.push(at);
         kept.extend(facts_after(messages, at));
     }
@@ -200,9 +205,14 @@ fn lean_kept(messages: &[Message]) -> Vec<usize> {
     kept
 }
 
+/// The app's facts right before the message at `at`, if they are there ([`crate::prompt::app_facts`]).
+fn facts_before(messages: &[Message], at: usize) -> Option<usize> {
+    at.checked_sub(1).filter(|&prev| is_app_facts_msg(&messages[prev]))
+}
+
 /// The app's facts right after the message at `at`, if they are there ([`crate::prompt::app_facts`]).
 fn facts_after(messages: &[Message], at: usize) -> Option<usize> {
-    messages.get(at + 1).filter(|next| next.role == "user" && next.content.as_deref().is_some_and(crate::prompt::is_app_facts)).map(|_| at + 1)
+    messages.get(at + 1).filter(|next| is_app_facts_msg(next)).map(|_| at + 1)
 }
 
 /// Whether anything lies between the first user message and the latest request or the round in progress, for a lean checkpoint to sum up.
@@ -214,8 +224,8 @@ pub fn has_a_lean_middle(messages: &[Message]) -> bool {
 /// is only what the work cannot go on without, and the checkpoint stands for the rest (what was trimmed or dropped of the outputs stays in its files). The latest request is kept as the person wrote it, which
 /// is why the summary does not say it again. The calls of the round and all their results stay together.
 pub fn apply_lean_checkpoint(messages: &[Message], checkpoint: &str) -> Vec<Message> {
-    let first = messages.iter().position(|message| message.role == "user");
-    // (after the first message of the person's and the app's facts with it)
+    let first = messages.iter().position(is_a_request).or_else(|| messages.iter().position(|message| message.role == "user"));
+    // (after the first message of the person's and any trailing app_facts with it)
     let first = first.map(|first| facts_after(messages, first).unwrap_or(first));
     let summary = Message::text("assistant", format!("{SUMMARY_HEADER}{}", checkpoint.trim()));
     let mut out = Vec::new();
@@ -237,11 +247,10 @@ pub fn apply_lean_checkpoint(messages: &[Message], checkpoint: &str) -> Vec<Mess
 
 /// What the person last asked for, to say in a summary, if it is among what goes and not among what stays.
 fn latest_request(going: &[Message], staying: &[Message]) -> String {
-    let typed = |message: &&Message| message.role == "user" && !message.content.as_deref().is_some_and(crate::prompt::is_nudge);
-    if staying.iter().any(|message| typed(&message)) {
+    if staying.iter().any(is_a_request) {
         return String::new();
     }
-    going.iter().rev().find(typed).and_then(|message| message.content.as_deref()).map_or(String::new(), |asked| {
+    going.iter().rev().find(|message| is_a_request(message)).and_then(|message| message.content.as_deref()).map_or(String::new(), |asked| {
         let asked: String = crate::prompt::typed_text(asked).chars().take(MOST_OF_A_REQUEST).collect();
         format!("\nThe user's latest request was among them:\n{asked}")
     })
@@ -593,4 +602,41 @@ mod tests {
         assert_eq!(std::fs::read_to_string(file).unwrap(), long);
     }
 
+    #[test]
+    fn lean_checkpoint_preserves_app_facts_before_user_and_first_request() {
+        let facts1 = crate::prompt::app_facts("2026-12-16 13:00", None, &[]);
+        let facts2 = crate::prompt::app_facts("2026-12-16 13:05", None, &[]);
+        let mut wake = Message::text("user", "background job finished");
+        wake.notice = Some(Vec::new());
+        let messages = vec![
+            Message::text("system", "sys"),
+            Message::text("user", &facts1),
+            Message::text("user", "first request"),
+            Message::text("assistant", "first reply"),
+            Message::text("user", "middle request"),
+            Message::text("assistant", "middle reply"),
+            Message::text("system", &facts2),
+            Message::text("user", "latest request"),
+            wake,
+            Message::text("assistant", "working"),
+        ];
+        let out = apply_lean_checkpoint(&messages, "checkpoint body");
+        assert_eq!(out[0].content.as_deref(), Some("sys"));
+        assert_eq!(out[1].content.as_deref(), Some(facts1.as_str()));
+        assert_eq!(out[2].content.as_deref(), Some("first request"));
+        assert!(out[3].content.as_deref().unwrap().starts_with(SUMMARY_HEADER));
+        assert!(out.iter().any(|m| m.content.as_deref() == Some(facts2.as_str())));
+        assert!(out.iter().any(|m| m.content.as_deref() == Some("latest request")));
+        assert!(!out.iter().any(|m| m.content.as_deref() == Some("middle request")));
+    }
+
+    #[test]
+    fn latest_request_ignores_wake_notices() {
+        let mut wake = Message::text("user", "timer woke");
+        wake.notice = Some(Vec::new());
+        let going = vec![Message::text("user", "real task"), wake];
+        let staying = vec![Message::text("assistant", "done")];
+        let note = latest_request(&going, &staying);
+        assert!(note.contains("real task") && !note.contains("timer woke"), "{note}");
+    }
 }

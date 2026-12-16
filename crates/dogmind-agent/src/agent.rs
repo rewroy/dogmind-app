@@ -1374,7 +1374,7 @@ fn before_the_code(reasoned: &str, began: Option<usize>) -> &str {
 /// What goes back to it: what it had thought before the draft, in its own words, and to write. Not where: a person who asked for a review wrote no file, and a note that says
 /// to make one gets one made. But in the file it goes in, under its name: told that a file that is there is for apply_patch, a model that was making a page anew wrote
 /// kuji_new.html beside the person's kuji.html, and left theirs as it was.
-fn draft_stopped_note(reasoned: &str, stopped_before: u32, began: Option<usize>) -> String {
+fn draft_stopped_note(reasoned: &str, stopped_before: u32, began: Option<usize>, require_call: bool) -> String {
     let decided = before_the_code(reasoned, began).trim();
     let start = decided.char_indices().rev().nth(MOST_DECIDED).map_or(0, |(at, _)| at);
     // (told once and drafting again: what it has thought is here, so it has nothing left to work out before it writes)
@@ -1385,15 +1385,17 @@ fn draft_stopped_note(reasoned: &str, stopped_before: u32, began: Option<usize>)
         }
         return format!("{}You started on the code in your reasoning again. What you have thought so far is here, and it is enough:\n{}\nWrite the code now, once, in the file it goes in, and put no code in your reasoning.", prompt::DRAFT_NOTE, &decided[start..]);
     }
-    format!("{}You are writing the program in your reasoning, and all of it would be typed again where it goes. Your reasoning so far:\n{}\nWrite the code now, from its first line, where your task needs it: in the file it goes in, under that file's own name, with create_file for a new file or one written anew whole, and apply_patch for part of one; in your answer if no file is to be changed. Decide the rest of the design in the file, and improve it afterwards.", prompt::DRAFT_NOTE, &decided[start..])
+    let or_answer = if require_call { "" } else { "; in your answer if no file is to be changed" };
+    format!("{}You are writing the program in your reasoning, and all of it would be typed again where it goes. Your reasoning so far:\n{}\nWrite the code now, from its first line, where your task needs it: in the file it goes in, under that file's own name, with create_file for a new file or one written anew whole, and apply_patch for part of one{or_answer}. Decide the rest of the design in the file, and improve it afterwards.", prompt::DRAFT_NOTE, &decided[start..])
 }
 
 /// What goes back after a stop whose reasoning the conversation kept (the message before this one): to write, from what is there. No part of it is said again.
-fn draft_stopped_note_kept(stopped_before: u32) -> String {
+fn draft_stopped_note_kept(stopped_before: u32, require_call: bool) -> String {
     if stopped_before > 0 {
         return format!("{}You started on the code in your reasoning again. Your reasoning so far is above, and it is enough: write the code now, once, in the file it goes in, and put no code in your reasoning.", prompt::DRAFT_NOTE);
     }
-    format!("{}You are writing the program in your reasoning, and all of it would be typed again where it goes. Your reasoning so far is above: write the code now, from its first line, where your task needs it: in the file it goes in, under that file's own name, with create_file for a new file or one written anew whole, and apply_patch for part of one; in your answer if no file is to be changed. Decide the rest of the design in the file, and improve it afterwards.", prompt::DRAFT_NOTE)
+    let or_answer = if require_call { "" } else { "; in your answer if no file is to be changed" };
+    format!("{}You are writing the program in your reasoning, and all of it would be typed again where it goes. Your reasoning so far is above: write the code now, from its first line, where your task needs it: in the file it goes in, under that file's own name, with create_file for a new file or one written anew whole, and apply_patch for part of one{or_answer}. Decide the rest of the design in the file, and improve it afterwards.", prompt::DRAFT_NOTE)
 }
 
 /// `apply_patch` with the path beside the edits, for all of them, or one edit's fields with no list, is how it comes out of a model often enough, and the call failing means every edit typed again.
@@ -1506,41 +1508,33 @@ fn asks_not_to_run(text: &str) -> bool {
 /// Whether the person's message asks for something to be made or changed, by its words. A question that asks for neither (what to look at on a slow PC, what a
 /// thing is) is not checked by the app's word: a model that wrote a script of its own for one was told to check it, and answered with that check's report.
 fn asks_for_a_change(text: &str) -> bool {
-    const ENGLISH: [&str; 22] = ["make", "build", "create", "write", "add", "fix", "implement", "change", "update", "refactor", "remove", "delete", "rename", "port ",
-        "migrate", "install", "set up", "convert", "edit", "improve", "generate", "replace"];
+    static ENGLISH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     const JAPANESE: [&str; 26] = ["作って", "作る", "作成", "書いて", "書き換", "追加", "足して", "直して", "直す", "修正", "実装", "変更", "変えて", "改善", "更新",
         "削除", "消して", "入れて", "組んで", "対応して", "移して", "置き換", "リファクタ", "ビルド", "生成", "編集"];
-    let lower = text.to_lowercase();
-    ENGLISH.iter().any(|words| lower.contains(words)) || JAPANESE.iter().any(|words| text.contains(words))
-}
-
-/// The code files changed with no command since, after these calls in order (`still_unchecked`'s, by name).
-fn unchecked_files(mut files: Vec<String>, calls: &[crate::message::ToolCall]) -> Vec<String> {
-    for call in calls {
-        let arguments: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
-        match call.function.name.as_str() {
-            "execute_command" | "check_page" => files.clear(),
-            "create_file" | "edit" => files.extend(arguments.get("path").and_then(Value::as_str).filter(|path| is_code(path)).map(str::to_string)),
-            "apply_patch" => files.extend(arguments.get("edits").and_then(Value::as_array).into_iter().flatten().filter_map(|edit| edit.get("path")?.as_str()).filter(|path| is_code(path)).map(str::to_string)),
-            _ => {}
-        }
-    }
-    files
+    let english = ENGLISH.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(?:make|build|create|write|add|fix|implement|change|update|refactor|remove|delete|rename|port|migrate|install|set\s+up|convert|edit|improve|generate|replace)\b").expect("valid regex")
+    });
+    english.is_match(text) || JAPANESE.iter().any(|words| text.contains(words))
 }
 
 /// Whether a file is code, which the app's word about checking is about. A page or a stylesheet is not: nothing here can open one, and the model has been told so.
 fn is_code(path: &str) -> bool {
-    const NOT_CODE: [&str; 17] = ["md", "markdown", "txt", "rst", "log", "csv", "json", "toml", "html", "htm", "css", "svg", "xml", "yaml", "yml", "ini", "cfg"];
+    const NOT_CODE: [&str; 36] = [
+        "md", "markdown", "txt", "rst", "log", "csv", "json", "toml", "html", "htm", "css", "svg", "xml", "yaml", "yml", "ini", "cfg",
+        "lock", "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "zip", "bin", "exe", "dll", "wasm", "ttf", "woff", "woff2", "mp3", "wav", "mp4",
+    ];
     Path::new(path).extension().and_then(|extension| extension.to_str()).is_some_and(|extension| !NOT_CODE.contains(&extension.to_ascii_lowercase().as_str()))
 }
 
 /// Whether code has changed with no command since, after these calls in order.
+#[cfg(test)]
 fn still_unchecked(mut unchecked: bool, calls: &[crate::message::ToolCall]) -> bool {
     for call in calls {
         let arguments: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
         match call.function.name.as_str() {
             "execute_command" | "check_page" => unchecked = false,
-            "create_file" | "edit" => unchecked |= arguments.get("path").and_then(Value::as_str).is_some_and(is_code),
+            "create_file" => unchecked |= arguments.get("path").and_then(Value::as_str).is_some_and(is_code),
+            "edit" => unchecked |= tools::edit_path(&arguments).is_some_and(is_code),
             "apply_patch" => unchecked |= arguments.get("edits").and_then(Value::as_array).is_some_and(|edits| edits.iter().filter_map(|edit| edit.get("path")?.as_str()).any(is_code)),
             _ => {}
         }
@@ -1572,6 +1566,8 @@ struct Agent {
     /// turn, when that failed: the line and how it ended (`prompt::check_failed`).
     changed_code: bool,
     failed_check: Option<(String, String)>,
+    /// Code files modified by succeeded tool calls in this turn with no non-passive check command run since.
+    unchecked_code: Vec<String>,
     scratch_told: bool,
     /// The files put before the person this turn, by present or as a version in the making.
     put_before: Vec<String>,
@@ -1902,6 +1898,7 @@ impl Agent {
             made_this_turn: Vec::new(),
             changed_code: false,
             failed_check: None,
+            unchecked_code: Vec::new(),
             put_before: Vec::new(),
             in_the_making: None,
             scratch_told: false,
@@ -2279,11 +2276,25 @@ impl Agent {
         self.added_tools.iter().filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str)).any(|name| !told.iter().any(|text| text.contains(&format!("`{name}`"))))
     }
 
-    /// All the tools told of after the conversation began, told of again in a message of the app's: after a compaction, which may have left out where they were.
+    /// Re-injects context that a compaction may have dropped (added tools, session goal, active round goal, and mid-session web rules).
     fn tell_added_again(&mut self) {
+        let mut notes = Vec::new();
         if std::mem::take(&mut self.added_due) && !self.added_tools.is_empty() {
-            let note = prompt::tools_added(&self.added_tools, self.code_mode, self.offers(tools::CALL_ADDED_TOOL));
-            self.push(Message::text("user", prompt::app_facts(&now(), None, &[note])));
+            notes.push(prompt::tools_added(&self.added_tools, self.code_mode, self.offers(tools::CALL_ADDED_TOOL)));
+        }
+        if std::mem::take(&mut self.goal_due) {
+            if let Some(goal) = &self.goal {
+                notes.push(format!("## Session Goal\n{goal}\n(The user set it for this session. It holds across turns until it is met or cleared.)"));
+            }
+        }
+        if let Some(goal) = self.round_goal.as_ref().filter(|goal| goal.finished.is_none()) {
+            notes.push(format!("## Active Turn Goal\n- Objective: {}\n- Round {} of {}.", goal.objective, goal.round, goal.most));
+        }
+        if std::mem::take(&mut self.web_rules_due) && self.web.enabled {
+            notes.push(prompt::WEB_RULES.trim().to_string());
+        }
+        if !notes.is_empty() {
+            self.push(Message::text("user", prompt::app_facts(&now(), None, &notes)));
         }
     }
 
@@ -2344,6 +2355,9 @@ impl Agent {
         self.used = 0;
         self.counted = 0;
         self.web_rules_due = false;
+        self.changed_code = false;
+        self.failed_check = None;
+        self.unchecked_code.clear();
         self.emit(Event::SessionStarted { path: PathBuf::new(), workspace: self.workspace.clone(), transcript: Vec::new() });
         self.emit(Event::SessionUsage(self.traj.usage));
         self.report_usage(None);
@@ -2376,6 +2390,10 @@ impl Agent {
                 }
                 self.added_tools = remembered.added.and_then(|tools| tools.as_array().cloned()).unwrap_or_default();
                 self.messages = messages;
+                self.bench.restore_covered(&self.messages, &self.workspace);
+                self.changed_code = false;
+                self.failed_check = None;
+                self.unchecked_code.clear();
                 // (a fork keeps the tools told of in the one it came from, and maybe not where they were told of)
                 self.added_due = self.added_untold();
                 self.web_rules_due = false;
@@ -2437,8 +2455,13 @@ impl Agent {
         self.emit(Event::Todos(self.bench.todos.clone()));
     }
 
+    fn replays_reasoning(&self) -> bool {
+        self.provider.as_ref().map_or(true, |provider| provider.replays_reasoning())
+    }
+
     fn estimate(&self) -> u64 {
-        ((self.tool_schemas.to_string().len() + self.messages.iter().map(Message::chars).sum::<usize>()) / CHARS_A_TOKEN) as u64
+        let replay = self.replays_reasoning();
+        ((self.tool_schemas.to_string().len() + self.messages.iter().map(|m| m.chars_for(replay)).sum::<usize>()) / CHARS_A_TOKEN) as u64
     }
 
     fn use_estimate(&mut self) {
@@ -2449,8 +2472,9 @@ impl Agent {
     /// What the next request will come to: the server's count of the last one, and what has joined since. A big tool result must be seen before it is
     /// sent, not by a refusal after it. With a server that counts nothing, an estimate of it all.
     fn expected_use(&self) -> u64 {
+        let replay = self.replays_reasoning();
         let tools = if self.counted == 0 { self.tool_schemas.to_string().len() } else { 0 };
-        let since = self.messages.iter().skip(self.counted).map(Message::chars).sum::<usize>();
+        let since = self.messages.iter().skip(self.counted).map(|m| m.chars_for(replay)).sum::<usize>();
         self.used + ((tools + since) / CHARS_A_TOKEN) as u64
     }
 
@@ -2596,6 +2620,7 @@ impl Agent {
         self.traj.write("turn_start", None, json!({"chars": text.chars().count(), "images": pictures.len() + kept.len(), "first": new_session}));
         (self.made_this_turn, self.scratch_told, self.polish, self.put_before) = (Vec::new(), false, Polish::default(), Vec::new());
         self.failed_check = None;
+        self.unchecked_code.clear();
         // (in a new one too: a server that came between the list's making and the first message)
         let added = self.servers_caught_up();
         let mut images = kept;
@@ -3052,14 +3077,13 @@ impl Agent {
         // Whether the requests have their thinking closed, after a draft stop, until they have written the program; and the lines they have written since the stop.
         // (closed after a stop whose reasoning the conversation kept, for the next request alone: what it had worked out is there to go on from)
         let mut thinking_closed = false;
+        let mut require_call_next = false;
         let mut wrote = false;
         let mut repeats: HashMap<String, u32> = HashMap::new();
         // (the person asked for it not to be run: the word about checking is not said, as it was once against their word)
         let not_to_run = self.messages.iter().rev().filter(|message| message.role == "user").map(|message| message.content.as_deref().unwrap_or(""))
             .find(|text| !text.starts_with("[From the app")).is_some_and(asks_not_to_run);
-        let (mut unchecked, mut asked_to_check, mut told_of_failed_check) = (false, not_to_run, false);
-        // (the code files that are so, by name: whether they are only the model's own, for a question that asked for no change)
-        let mut unchecked_code: Vec<String> = Vec::new();
+        let (mut asked_to_check, mut told_of_failed_check) = (not_to_run, false);
         let (mut said, mut asked_about_slips) = (String::new(), false);
         // Whether the rest of a file whose write was cut, given as the answer's text, has been told of: once a turn.
         let mut cut_as_text_told = false;
@@ -3087,8 +3111,12 @@ impl Agent {
                 self.traj.write("wake", Some(&req_id), fields);
             }
             let folder = self.picture_folder();
+            // Arm one-shot provider flags AFTER any compaction/checkpoint request so checkpoint() never steals them.
             if thinking_closed {
                 provider.close_thinking_once();
+            }
+            if std::mem::take(&mut require_call_next) {
+                provider.require_call_once();
             }
             // (with its thinking closed, what it writes is held back until it is seen not to be its thinking: a DeepSeek model went on thinking in its answer, 37,248
             // characters with "</think>" at their end, and that was shown as its answer and kept as one. What comes before that mark is its thinking.)
@@ -3278,21 +3306,18 @@ impl Agent {
                 // it thinks as before (`thinking_closed` goes back after the answer). (Closed on until a file was written, while the reasoning was thrown away, a model
                 // went from patch to patch for 22 to 30 requests with no answer; in the 19 stops since, the first request after had no reasoning and the second had
                 // some in 18.)
-                let plain = provider.close_thinking_once();
+                // Query capabilities now and defer arming one-shot flags until right before the turn's stream() call
+                // (after any compaction/checkpoint request) so checkpoint() never receives tool_choice: "required".
+                let plain = provider.can_close_thinking();
                 thinking_closed = plain;
-                // (and the first request after it answers with a call: the note says to write)
-                let required = provider.require_call_once();
+                let required = provider.can_require_call();
+                require_call_next = required;
                 let fenced = watch.as_ref().map_or(0, DraftWatch::fenced);
-                // Where the server is sent back what its model reasoned (Straydog, whose DeepSeek template draws past reasoning in a conversation with tools), the
-                // reasoning stays in the conversation, as the stopped request's message: the next prompt is then what the server generated, to the cut, and it goes on
-                // from there with nothing read again, and what was worked out is not lost. Its thinking is closed for the next request alone. Thrown away, the four
-                // stops of four comparison runs lost 606 s of generation, and a model that then wrote patch after patch with its thinking closed (it never came to a
-                // draft's lines written) went on so for 22 to 30 requests, and gave no answer.
                 let kept = plain;
                 self.intervened("draft_stop", json!({"tokens_before": meter.tokens, "reasoning_chars": reasoned.chars().count(), "stops_before": drafts_stopped, "run": run, "fenced": fenced, "next_without_thinking": plain, "next_call_required": required, "reasoning_kept": kept}));
                 if kept {
                     self.push(Message { role: "assistant".into(), content: Some(written.clone()), reasoning_content: Some(reasoned.clone()), ..Message::default() });
-                    self.push(Message::text("user", draft_stopped_note_kept(drafts_stopped)));
+                    self.push(Message::text("user", draft_stopped_note_kept(drafts_stopped, required)));
                 } else {
                     // (what it had reasoned, which the conversation goes on without, is kept with it, under its encryption: for a later look at where it could have been stopped)
                     if let Some(session) = self.session.as_mut() {
@@ -3300,7 +3325,7 @@ impl Agent {
                     }
                     // (what is on the screen is in the conversation: it would otherwise be gone when the session is opened again, and unknown to the model)
                     self.keep_written(&written);
-                    self.push(Message::text("user", draft_stopped_note(&reasoned, drafts_stopped, watch.as_ref().map(DraftWatch::began_at))));
+                    self.push(Message::text("user", draft_stopped_note(&reasoned, drafts_stopped, watch.as_ref().map(DraftWatch::began_at), required)));
                 }
                 drafts_stopped += 1;
                 self.emit(Event::AssistantEnded);
@@ -3325,6 +3350,7 @@ impl Agent {
                         // (what the refusal said is more to the point than that nothing more could go)
                         return if self.cancelled() { Ended::Cancelled } else { Ended::Failed(if llm::sentence_of(&error) == llm::CONTEXT_FULL { message } else { error }) };
                     }
+                    self.tell_added_again();
                     if kept {
                         self.intervened("continue_nudge", json!({"why": "overflow"}));
                         self.push(Message::text("user", prompt::CONTINUE_NUDGE));
@@ -3521,8 +3547,6 @@ impl Agent {
                 if most >= REPEATS_STOPPED && !edited && !changed {
                     return Ended::Failed(format!("the model made the same call {most} times with nothing edited in between: stopped so that you can look"));
                 }
-                unchecked = still_unchecked(unchecked, &[calls.as_slice(), nested.as_slice()].concat());
-                unchecked_code = unchecked_files(unchecked_code, &[calls.as_slice(), nested.as_slice()].concat());
                 // (only once it has looked at the page as it is now: what it is told is to go through what was asked against that picture; a model that cannot be shown
                 // one goes by what the checks printed, and is told at the same point, or it never was: a lottery turn of a served DeepSeek, which reads no
                 // pictures, went on through 24 checks to its 30 minutes)
@@ -3575,12 +3599,12 @@ impl Agent {
             // Once a turn: a model that says it is done without having run what it wrote gets one word about it. Not for a question that asked for no change, where
             // what is unchecked is only files the model made itself in this turn: checking those is not what was asked (a model that wrote a script of its own to answer what
             // to look at on a slow PC was told to check it, and answered with that check's report); the word about the files it made follows, as for any.
-            if unchecked && !asked_to_check && self.mode != Mode::Plan {
+            if !self.unchecked_code.is_empty() && !asked_to_check && self.mode != Mode::Plan {
                 asked_to_check = true;
                 let asked = self.messages.iter().rev().find(|message| Self::of_the_person(message)).and_then(|message| message.content.as_deref()).map_or("", prompt::typed_text);
-                let its_own = !unchecked_code.is_empty() && unchecked_code.iter().all(|file| self.made_this_turn.iter().any(|made| same_file(made, file)));
+                let its_own = self.unchecked_code.iter().all(|file| self.made_this_turn.iter().any(|made| same_file(made, file)));
                 if its_own && !asks_for_a_change(asked) {
-                    self.intervened("check_nudge_held", json!({"files": unchecked_code.len()}));
+                    self.intervened("check_nudge_held", json!({"files": self.unchecked_code.len()}));
                 } else {
                     self.intervened("check_nudge", json!({}));
                     self.push(Message::text("user", prompt::CHECK_NUDGE));
@@ -3925,17 +3949,28 @@ impl Agent {
     /// What a call that ended says for the notes before an answer: the files it made, and how a page's checks have gone.
     /// A change to code, after which the checks count again; and a check that ended, which passed or failed (one still running in the background has not).
     fn note_check(&mut self, name: &str, arguments: &Value, said: &str) {
-        let code_changed = match name {
-            "create_file" => arguments.get("path").and_then(Value::as_str).is_some_and(is_code),
-            "apply_patch" => arguments.get("edits").and_then(Value::as_array).is_some_and(|edits| edits.iter().filter_map(|edit| edit.get("path")?.as_str()).any(is_code)),
-            "edit" => tools::edit_path(arguments).is_some_and(is_code),
-            _ => false,
+        let added: Vec<String> = match name {
+            "create_file" => arguments.get("path").and_then(Value::as_str).filter(|path| is_code(path)).map(str::to_string).into_iter().collect(),
+            "apply_patch" => arguments.get("edits").and_then(Value::as_array).into_iter().flatten().filter_map(|edit| edit.get("path")?.as_str()).filter(|path| is_code(path)).map(str::to_string).collect(),
+            "edit" => tools::edit_path(arguments).filter(|path| is_code(path)).map(str::to_string).into_iter().collect(),
+            _ => Vec::new(),
         };
-        if code_changed {
+        if !added.is_empty() {
+            self.unchecked_code.extend(added);
             (self.changed_code, self.failed_check) = (true, None);
             return;
         }
-        let Some(line) = arguments.get("command").and_then(Value::as_str).filter(|line| name == "execute_command" && is_check(line)) else { return };
+        if name == "check_page" {
+            self.unchecked_code.clear();
+            return;
+        }
+        let Some(line) = arguments.get("command").and_then(Value::as_str).filter(|_| name == "execute_command") else { return };
+        if !self.gate.is_look(line) {
+            self.unchecked_code.clear();
+        }
+        if !is_check(line) {
+            return;
+        }
         match tools::command_exit_status(said) {
             Some("0") => self.failed_check = None,
             Some(status) => self.failed_check = Some((line.to_string(), status.to_string())),
@@ -4967,6 +5002,9 @@ impl Agent {
         // (what a compaction leaves may not hold the goal, nor the tools told of: they are said again with the next message)
         self.goal_due |= self.goal.is_some();
         self.added_due |= !self.added_tools.is_empty();
+        if self.web.enabled && self.messages.first().is_some_and(|m| !m.content.as_deref().unwrap_or("").contains("web_search")) {
+            self.web_rules_due = true;
+        }
         let (before, began) = (self.expected_use(), Instant::now());
         // (as it was: the engine reads again everything from the first message that differs, and that is what a compaction costs it)
         let was = self.messages.clone();
@@ -4976,6 +5014,9 @@ impl Agent {
         let first_changed = compaction::first_difference(&was, &self.messages);
         if first_changed.is_some() {
             self.last_mcp_facts = None;
+            if result.is_ok() {
+                self.bench.forget_reads();
+            }
         }
         let unchanged = was.iter().take(first_changed.unwrap_or(was.len())).map(Message::chars).sum::<usize>();
         self.traj.write("compaction", req.as_deref(), json!({"forced": forced, "refused": refused, "stage": self.compaction_stage, "before_tokens": before, "after_tokens": after, "window": self.window, "ms": began.elapsed().as_millis() as u64, "outcome": if result.is_ok() { "ok" } else { "error" },
@@ -4986,7 +5027,6 @@ impl Agent {
     fn compact_conversation(&mut self, forced: bool, refused: bool) -> Result<(), String> {
         self.emit(Event::Compacting);
         let found = self.messages.clone();
-        self.bench.forget_reads();
         // (a middle is all it takes: how many turns it is made of says nothing of what it weighs, and a few big reads fill a window as well as many small turns)
         let worth = if forced { compaction::has_a_middle(&self.messages, FORCED_KEEP) } else { compaction::has_a_lean_middle(&self.messages) };
         let mut no_checkpoint = false;
@@ -7109,7 +7149,7 @@ mod tests {
 
     #[test]
     fn what_goes_back_after_a_draft_is_what_it_had_decided_and_to_write() {
-        let note = draft_stopped_note("A single page with sliders.\n```\nvoid main() {}\n```\nAnd then\n```\nmore", 0, None);
+        let note = draft_stopped_note("A single page with sliders.\n```\nvoid main() {}\n```\nAnd then\n```\nmore", 0, None, false);
         assert!(note.contains("A single page with sliders."), "{note}");
         assert!(!note.contains("void main"), "{note}");
         // (it is told to write from the first line, and where: a new file, a file that is there, or the answer where no file is to be changed. The watch is off where the
@@ -7118,18 +7158,18 @@ mod tests {
         assert!(note.contains("in your answer if no file is to be changed") && note.contains("Decide the rest of the design in the file"), "{note}");
         assert!(!note.contains("Decide nothing more"), "it may be in the middle of ranking what it found: {note}");
         assert!(prompt::is_nudge(&note), "not shown as something the person said");
-        assert!(draft_stopped_note(&"x".repeat(9000), 0, None).len() < 3000);
-        let again = draft_stopped_note("Sliders, then.\n```\nvoid", 1, None);
+        assert!(draft_stopped_note(&"x".repeat(9000), 0, None, false).len() < 3000);
+        let again = draft_stopped_note("Sliders, then.\n```\nvoid", 1, None, false);
         assert!(again.contains("Sliders, then.") && again.contains("Write the code now") && !again.contains("void") && !again.contains("tool call"), "{again}");
         assert!(prompt::is_nudge(&again));
-        let nothing_before = draft_stopped_note("```\nvoid", 1, None);
+        let nothing_before = draft_stopped_note("```\nvoid", 1, None, false);
         assert!(nothing_before.contains("Write the code now") && !nothing_before.contains("is here"), "{nothing_before}");
-        let unfenced = draft_stopped_note("Sum of four sines, with a buoy.\nLet me code:\nfloat wave(vec2 p) {\n  return 0.0;\n}\n", 0, None);
+        let unfenced = draft_stopped_note("Sum of four sines, with a buoy.\nLet me code:\nfloat wave(vec2 p) {\n  return 0.0;\n}\n", 0, None, false);
         assert!(unfenced.contains("with a buoy") && unfenced.contains("Let me code") && !unfenced.contains("float wave"), "{unfenced}");
         // (where the draft began is known: all it had thought before that goes back, whatever code-like lines it had in it, as a review has)
         let analysis = "First, `f()` returns early;\nSecond, the loop ends here {\nThird, ranked.\n```\nlet a = 1;\n";
         let began = analysis.find("```").unwrap();
-        let from_there = draft_stopped_note(analysis, 0, Some(began));
+        let from_there = draft_stopped_note(analysis, 0, Some(began), false);
         assert!(from_there.contains("Third, ranked.") && from_there.contains("the loop ends here {") && !from_there.contains("let a = 1;"), "{from_there}");
     }
 
@@ -7944,6 +7984,12 @@ mod tests {
         assert!(!still_unchecked(false, &[call("create_file", r#"{"path":"index.html"}"#), call("create_file", r#"{"path":"style.CSS"}"#)]), "nothing here can open a page, and the model has been told so");
         assert!(!still_unchecked(true, &[call("execute_command", r#"{"command":"cargo test"}"#)]));
         assert!(still_unchecked(false, &[call("execute_command", "{}"), call("create_file", r#"{"path":"a.rs"}"#)]), "run first, written after");
+        assert!(still_unchecked(false, &[call("edit", r#"{"file_path":"a.rs"}"#)]), "edit uses file_path");
+        assert!(!still_unchecked(false, &[call("create_file", r#"{"path":"Cargo.lock"}"#), call("create_file", r#"{"path":"icon.png"}"#)]));
+        assert!(!asks_for_a_change("What is the IP address of this machine?"));
+        assert!(!asks_for_a_change("Why did this stay unchanged?"));
+        assert!(!draft_stopped_note_kept(0, true).contains("if no file is to be changed"));
+        assert!(draft_stopped_note_kept(0, false).contains("if no file is to be changed"));
     }
 
     #[test]
