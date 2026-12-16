@@ -1561,6 +1561,7 @@ struct Parked {
     /// Its turn ended in a failure.
     failed: bool,
     todos: Vec<serde_json::Value>,
+    goal: Option<String>,
     web_seen: bool,
     /// The session is being made shorter, and nothing has been asked of the model since.
     compacting: bool,
@@ -12823,6 +12824,7 @@ impl App {
             notices: Vec::new(),
             failed: false,
             todos: std::mem::take(&mut self.todos),
+            goal: self.goal.take(),
             web_seen: self.web_seen,
             compacting: self.activity == t("Compacting the session…"),
             running: self.running,
@@ -12886,6 +12888,7 @@ impl App {
         self.waiting = parked.waiting;
         self.waiting_taken = parked.waiting_taken;
         self.todos = parked.todos;
+        self.goal = parked.goal;
         self.web_seen = parked.web_seen;
         self.changes.clear();
         self.refresh_changes();
@@ -14921,6 +14924,7 @@ impl App {
                 keep_server_line(&self.folder, &self.leaving, &text);
             }
             Event::Todos(items) => parked.todos = items,
+            Event::Goal(goal) => parked.goal = goal,
             Event::WebSeen(on) => parked.web_seen = on,
             Event::Question(question) => {
                 let words: String = question.question.lines().next().unwrap_or("").chars().take(120).collect();
