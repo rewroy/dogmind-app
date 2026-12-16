@@ -2859,6 +2859,8 @@ struct App {
     note_procedure: isize,
     /// The control whose thin scrollbar's thumb is being dragged, and where on the thumb it was taken.
     bar_grab: Option<(HWND, i32)>,
+    /// Last client size clipped by `SetWindowRgn` for each control using `with_thin_bar`.
+    thin_regions: HashMap<isize, (i32, i32)>,
     /// How fast the words of an answer are going in, in characters a second, and the part of one left over.
     reveal_rate: f32,
     reveal_carried: f32,
@@ -6919,7 +6921,14 @@ impl App {
         place(self.side_search, text_x, search_top + s(ds::size::FIELD_INSET), sidebar - text_x - inset - s(ds::space::XS), s(ds::size::FIELD_TEXT));
         show(self.side_search, !bare && !squeezed);
         let list_top = search_top + side_row + s(ds::space::M);
-        place(self.side, inset, list_top, side_width, height - list_top - s(48));
+        // Push the native scrollbar strip past the sidebar's visible edge so SetWindowRgn clips it off cleanly
+        // and the custom thin thumb sits flush beside the sidebar border (clear of SIDEBAR_EDGE).
+        let side_list_width = if sidebar > 0 {
+            (sidebar - inset - s(SIDEBAR_EDGE)).max(0) + GetSystemMetricsForDpi(SM_CXVSCROLL, dpi)
+        } else {
+            0
+        };
+        place(self.side, inset, list_top, side_list_width, height - list_top - s(48));
         let foot = height - s(40);
         place(self.settings_button, inset, foot, side_width - side_row - s(ds::space::XS), side_row);
         place(self.help_button, sidebar - inset - side_row, foot, side_row, side_row);
@@ -13415,28 +13424,37 @@ impl App {
             }
         }
         let visible = IsWindowVisible(self.side) != 0;
-        if visible {
+        let bulk = visible && rows.len() > 1;
+        if bulk {
             SendMessageW(self.side, WM_SETREDRAW, 0, 0);
         }
         self.side_rows = rows;
         SendMessageW(self.side, LB_RESETCONTENT, 0, 0);
-        for _ in &self.side_rows {
+        let prefix = self.side_rows.len().saturating_sub(usize::from(bulk));
+        for _ in 0..prefix {
+            SendMessageW(self.side, LB_ADDSTRING, 0, 0);
+        }
+        if bulk {
+            SendMessageW(self.side, WM_SETREDRAW, 1, 0);
+            // Insert the final item with redraw enabled so Win32 LISTBOX recalculates SCROLLINFO/SCROLLBARINFO
+            // even when the top index stays 0 (e.g. collapsing a workspace group).
             SendMessageW(self.side, LB_ADDSTRING, 0, 0);
         }
         SendMessageW(self.side, LB_SETTOPINDEX, top.max(0) as WPARAM, 0);
-        if visible {
-            SendMessageW(self.side, WM_SETREDRAW, 1, 0);
-        }
-        InvalidateRect(self.side, std::ptr::null(), 0);
+        InvalidateRect(self.side, std::ptr::null(), 1);
     }
 
     /// A click in the sidebar: a session opens, a workspace folds, and the plus at its end starts a new session there.
     unsafe fn on_side_click(&mut self, index: usize, x: i32) {
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(self.side, &mut client);
+        let right = side_content_right(client.right, self.dpi);
+        if x > right {
+            return;
+        }
         match self.side_rows.get(index).cloned() {
             Some(SideRow::Workspace { path, .. }) => {
-                if x > client.right - scale(self.dpi, 34) {
+                if x > right - scale(self.dpi, 34) {
                     if path.is_dir() {
                         self.start_session(path);
                     }
@@ -13449,7 +13467,7 @@ impl App {
                 }
             }
             // (the three dots a row shows under the pointer: what the right button offers)
-            Some(SideRow::Session { .. }) if x > client.right - scale(self.dpi, 34) => self.on_side_menu(index),
+            Some(SideRow::Session { .. }) if x > right - scale(self.dpi, 34) => self.on_side_menu(index),
             Some(SideRow::Session { path, .. }) => {
                 let hit = self.side_hits.as_ref().and_then(|hits| hits.iter().find(|hit| hit.path == path));
                 self.find_after_open = hit.and_then(|hit| hit.find_in_conversation.clone());
@@ -13615,17 +13633,18 @@ impl App {
         let area = item.rcItem;
         let dpi = self.dpi;
         let s = |value: i32| scale(dpi, value);
+        let right = side_content_right(area.right, dpi);
         let hover = self.side_hover == Some(item.itemID as usize);
         match row {
             SideRow::Workspace { name, collapsed, .. } => {
-                let across = text_width(self.fonts.small, name).min(area.right - area.left - s(72));
+                let across = text_width(self.fonts.small, name).min((right - area.left - s(72)).max(0));
                 let x = area.left + s(ds::space::M);
                 draw_text(device, name, RECT { left: x, right: x + across + s(ds::space::HAIR), ..area }, self.fonts.small, theme::muted(), ONE_LINE);
                 if *collapsed || hover {
                     icon::draw(device, if *collapsed { "chevron-right" } else { "chevron-down" }, RECT { left: x + across + s(ds::space::XS), right: x + across + s(20), ..area }, s(ds::size::ICON_SMALL), theme::faint());
                 }
                 if hover {
-                    let plus = RECT { left: area.right - s(ds::size::ROW_ACTION), right: area.right - s(ds::space::XS), top: area.top + s(ds::space::HAIR), bottom: area.bottom - s(ds::space::HAIR) };
+                    let plus = RECT { left: right - s(ds::size::ROW_ACTION), right: right - s(ds::space::XS), top: area.top + s(ds::space::HAIR), bottom: area.bottom - s(ds::space::HAIR) };
                     rounded(device, plus, s(ds::radius::SMALL), Some(theme::surface()), None);
                     icon::draw(device, "plus", plus, s(ds::size::ICON_SMALL), theme::text());
                 }
@@ -13633,7 +13652,7 @@ impl App {
             SideRow::Session { path, title, when } => {
                 let current = self.current_session.as_ref() == Some(path);
                 if current || hover {
-                    let shade = RECT { left: area.left, right: area.right, top: area.top + s(ds::space::PIXEL), bottom: area.bottom - s(ds::space::PIXEL) };
+                    let shade = RECT { left: area.left, right, top: area.top + s(ds::space::PIXEL), bottom: area.bottom - s(ds::space::PIXEL) };
                     rounded(device, shade, s(ds::radius::CONTROL), Some(if current { theme::raised() } else { theme::surface() }), None);
                 }
                 let parked = self.parked.iter().find(|parked| parked.path.as_ref() == Some(path));
@@ -13646,18 +13665,18 @@ impl App {
                 });
                 let left = area.left + s(ds::space::M);
                 let found = self.side_hits.is_some();
-                let mut text_right = area.right - s(ds::space::M);
+                let mut text_right = right - s(ds::space::M);
                 if hover {
-                    icon::draw(device, "ellipsis", RECT { left: area.right - s(ds::size::ROW_ACTION), right: area.right - s(ds::space::XS), ..area }, s(ds::size::ICON), theme::muted());
-                    text_right = area.right - s(ds::space::XXL);
+                    icon::draw(device, "ellipsis", RECT { left: right - s(ds::size::ROW_ACTION), right: right - s(ds::space::XS), ..area }, s(ds::size::ICON), theme::muted());
+                    text_right = right - s(ds::space::XXL);
                 } else if let Some((word, color)) = state {
                     let across = text_width(self.fonts.small, word);
-                    draw_text(device, word, RECT { left: area.right - s(ds::space::M) - across, right: area.right - s(ds::space::M), ..area }, self.fonts.small, color, DT_RIGHT | ONE_LINE);
-                    text_right = area.right - s(ds::space::M) - across - s(ds::space::S);
+                    draw_text(device, word, RECT { left: right - s(ds::space::M) - across, right: right - s(ds::space::M), ..area }, self.fonts.small, color, DT_RIGHT | ONE_LINE);
+                    text_right = right - s(ds::space::M) - across - s(ds::space::S);
                 } else if !found {
                     let across = text_width(self.fonts.small, when);
-                    draw_text(device, when, RECT { left: area.right - s(ds::space::M) - across, right: area.right - s(ds::space::M), ..area }, self.fonts.small, theme::faint(), DT_RIGHT | ONE_LINE);
-                    text_right = area.right - s(ds::space::M) - across - s(ds::space::S);
+                    draw_text(device, when, RECT { left: right - s(ds::space::M) - across, right: right - s(ds::space::M), ..area }, self.fonts.small, theme::faint(), DT_RIGHT | ONE_LINE);
+                    text_right = right - s(ds::space::M) - across - s(ds::space::S);
                 }
                 let color = if current { theme::text() } else { theme::soft() };
                 if found {
@@ -17028,6 +17047,22 @@ unsafe extern "system" fn note_subclass(window: HWND, message: u32, wparam: WPAR
     with_thin_bar(app, window, std::mem::transmute::<isize, WNDPROC>(app.note_procedure), message, wparam, lparam)
 }
 
+/// Where a sidebar row's content ends inside `self.side`'s client area: clear of the thin scrollbar track so rows never shift when the scrollbar appears or hides.
+fn side_content_right(client_right: i32, dpi: u32) -> i32 {
+    (client_right - scale(dpi, ds::size::THUMB + ds::space::S)).max(0)
+}
+
+/// Clips a control's window region to its current client area whenever that size changes (e.g. when a native scrollbar appears or hides without a WM_SIZE).
+unsafe fn sync_thin_region(app: &mut App, window: HWND) {
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(window, &mut client);
+    let size = (client.right, client.bottom);
+    if app.thin_regions.get(&(window as isize)).copied() != Some(size) {
+        app.thin_regions.insert(window as isize, size);
+        SetWindowRgn(window, CreateRectRgn(0, 0, size.0, size.1), 1);
+    }
+}
+
 /// Where a control's thin scrollbar has its thumb now. `None`: all of it is in view.
 unsafe fn thin_thumb(window: HWND, dpi: u32) -> Option<RECT> {
     // (with all of it in view a control hides or disables its bar, and what it says of the range is left from when there was more)
@@ -17064,7 +17099,7 @@ unsafe fn with_thin_bar(app: &mut App, window: HWND, base: WNDPROC, message: u32
     match message {
         WM_LBUTTONDOWN => {
             let x = (lparam & 0xFFFF) as i16 as i32;
-            if let Some(thumb) = thin_thumb(window, app.dpi).filter(|thumb| x >= thumb.left - scale(app.dpi, ds::space::S) && y >= thumb.top && y < thumb.bottom) {
+            if let Some(thumb) = thin_thumb(window, app.dpi).filter(|thumb| x >= thumb.left - scale(app.dpi, ds::space::XS) && y >= thumb.top && y < thumb.bottom) {
                 app.bar_grab = Some((window, y - thumb.top));
                 SetCapture(window);
                 return 0;
@@ -17107,12 +17142,11 @@ unsafe fn with_thin_bar(app: &mut App, window: HWND, base: WNDPROC, message: u32
         InvalidateRect(window, std::ptr::null(), 1);
     }
     match message {
-        WM_SIZE => {
-            let mut client: RECT = std::mem::zeroed();
-            GetClientRect(window, &mut client);
-            SetWindowRgn(window, CreateRectRgn(0, 0, client.right, client.bottom), 1);
-        }
+        WM_SIZE => sync_thin_region(app, window),
         WM_PAINT | WM_PRINT | WM_PRINTCLIENT => {
+            if message == WM_PAINT {
+                sync_thin_region(app, window);
+            }
             if let Some(thumb) = thin_thumb(window, app.dpi) {
                 let device = if message == WM_PAINT { GetDC(window) } else { wparam as HDC };
                 rounded(device, thumb, (thumb.right - thumb.left) / 2, Some(theme::line()), None);
@@ -20273,7 +20307,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         for reading in [transcript, doc] {
             crate::textview::fade_edges(reading, if test_no_fade() { 0 } else { ds::size::TEXT_FADE });
         }
-        let side = control(window, "LISTBOX", "", list_style, 0, ID_SIDE);
+        let side = control(window, "LISTBOX", "", list_style | LBS_DISABLENOSCROLL as u32, 0, ID_SIDE);
         let list = control(window, "LISTBOX", "", list_style, 0, ID_LIST);
         let fields = std::array::from_fn(|_| control(window, "EDIT", "", edit_style, 0, 0));
         let vram_slider = control(window, "DogSlider", "", WS_TABSTOP, 0, 0);
@@ -20753,6 +20787,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             doc_procedure: 0,
             note_procedure: 0,
             bar_grab: None,
+            thin_regions: HashMap::new(),
             reveal_rate: 0.0,
             reveal_carried: 0.0,
         });
@@ -22284,6 +22319,74 @@ mod tests {
         assert_eq!(thumb_offset(500, 1000, 2000), 250);
         assert_eq!(thumb_offset(500, 2000, 2000), 500);
         assert_eq!(thumb_offset(500, 9000, 2000), 500);
+    }
+
+    #[test]
+    fn sidebar_listbox_keeps_stable_width_and_updates_thumb_on_collapse_and_expand() {
+        unsafe {
+            let dpi = 96u32;
+            let sidebar = ds::size::SIDEBAR;
+            let inset = scale(dpi, ds::space::S);
+            let visible_width = sidebar - inset - scale(dpi, SIDEBAR_EDGE);
+            let vscroll = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
+            let parent_class = wide("STATIC");
+            let parent = CreateWindowExW(0, parent_class.as_ptr(), std::ptr::null(), WS_POPUP, -4000, -4000, sidebar + vscroll + 20, 400, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            assert!(!parent.is_null());
+            let list_class = wide("LISTBOX");
+            let style = WS_CHILD | WS_VISIBLE | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWVARIABLE | LBS_DISABLENOSCROLL) as u32;
+            let list = CreateWindowExW(0, list_class.as_ptr(), std::ptr::null(), style, inset, 0, visible_width + vscroll, 200, parent, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            assert!(!list.is_null());
+
+            let refill = |count: usize, top: usize| {
+                let bulk = count > 1;
+                if bulk {
+                    SendMessageW(list, WM_SETREDRAW, 0, 0);
+                }
+                SendMessageW(list, LB_RESETCONTENT, 0, 0);
+                let prefix = count.saturating_sub(usize::from(bulk));
+                for idx in 0..prefix {
+                    SendMessageW(list, LB_ADDSTRING, 0, 0);
+                    SendMessageW(list, LB_SETITEMHEIGHT, idx, 32);
+                }
+                if bulk {
+                    SendMessageW(list, WM_SETREDRAW, 1, 0);
+                    SendMessageW(list, LB_ADDSTRING, 0, 0);
+                    SendMessageW(list, LB_SETITEMHEIGHT, count - 1, 32);
+                }
+                SendMessageW(list, LB_SETTOPINDEX, top, 0);
+            };
+            let client_width = || {
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(list, &mut rc);
+                rc.right
+            };
+
+            // 1. Expanded & overflowing: client width matches visible_width and thumb sits clear of row content.
+            refill(30, 0);
+            let w_expanded = client_width();
+            assert_eq!(w_expanded, visible_width, "native scrollbar strip must sit outside visible_width");
+            let thumb1 = thin_thumb(list, dpi).expect("overflowing list must show thin thumb");
+            assert!(thumb1.left > side_content_right(w_expanded, dpi), "thumb must not overlap row content: ({}, {})", thumb1.left, thumb1.right);
+            assert_eq!(thumb1.right, w_expanded - scale(dpi, ds::space::HAIR));
+
+            // 2. Collapsed partially while still overflowing and top stays 0: thumb must remain visible and width unchanged.
+            refill(15, 0);
+            assert_eq!(client_width(), w_expanded, "client width must not shift on partial collapse");
+            let thumb2 = thin_thumb(list, dpi).expect("partially collapsed list that still overflows must keep thin thumb");
+            assert!(thumb2.bottom - thumb2.top > thumb1.bottom - thumb1.top, "thumb should grow as total rows shrink");
+
+            // 3. Collapsed to fit inside viewport: thumb hides while client width stays identical.
+            refill(3, 0);
+            assert_eq!(client_width(), w_expanded, "client width must not shift when scrollbar hides");
+            assert!(thin_thumb(list, dpi).is_none(), "non-overflowing list must hide thin thumb");
+
+            // 4. Expanded again: thumb returns cleanly and client width stays identical.
+            refill(25, 0);
+            assert_eq!(client_width(), w_expanded, "client width must not shift on re-expand");
+            assert!(thin_thumb(list, dpi).is_some(), "re-expanded overflowing list must show thin thumb again");
+
+            DestroyWindow(parent);
+        }
     }
 
     #[test]
