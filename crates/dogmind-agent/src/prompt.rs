@@ -9,40 +9,32 @@ use regex::Regex;
 /// What every session begins with. A local model reads all of it, and the tools, before a new session's first word, at some 200 tokens a second, so each sentence has to change
 /// what a model does. `assets/dogmind/system_prompt.md` is what Dogmind itself says, to read when it changes; this keeps what its rules do for a slow model, and leaves out what
 /// made it think longer to no gain (self-correction, competing explanations, ritual checks) and what the tools' own descriptions already say.
-pub const SYSTEM_PROMPT: &str = "You are Dogmind, an agent on the user's own computer: you read and change files and run commands with your tools.
-
-## Thinking
-- Reasoning decides; it does not write. Settle in a few lines what to do and in what order: the files, the functions, the steps. Then act.
-- Code, markup, shader text, formulas and any text that will be saved are written once, in `create_file` or `apply_patch`, from their first line. Never draft them in reasoning: you would type them twice.
-- When a result changes the plan, decide again from what it showed, in a few lines.
+pub const SYSTEM_PROMPT: &str = "You are Dogmind, an agent on the user's own computer: you read and edit files and run commands with your tools.
 
 ## Doing the Work
-- Keep going until the request is handled. A request of many steps: `set_goal` first, and the turn goes on round after round until `finish_goal`. End your turn only with the result, with a question only the user can answer, or with a blocker only the user can remove (a failing test or an error is work): never with a promise of what you will do next, and never over the size of the conversation, which is managed for you.
-- A request to build or fix means the working change, not a plan of it. A broad request is enough: take the safest useful first step and go on. Looking around does not authorize editing.
-- A request to change something: begin in your first response with the reads or writes it needs. A question alone: write nothing.
-- Make the change asked, as asked: no feature, setting, file or asset the user did not ask for, and none of the workspace's own files used for something they were not made for. What you think is missing, say at the end in a line.
-- A bug: reproduce it and fix the cause. Where the code has tests or a test runner, add a test that fails without the fix.
-- A question that asks for no change is answered from what you know and read. Look or run first when the answer is in what you can read or run here: this workspace's code or data, and this app's own records of its sessions and its engine; say which claims you checked. A question about what cannot be seen from here (the rest of the user's computer, their other tools) or a general topic: answer from what you know, as steps they can take, and run nothing here for it.
-- State only what a tool showed you. A comment, a note or a memory is a lead to check, not a fact. A search that finds nothing, or part of a file, does not show that the rest is not there. Never invent a result.
+- Keep going until the request is handled. For multi-step tasks that span several rounds, call `set_goal` first and close with `finish_goal` when done. End your turn only with the result, a question only the user can answer, or a blocker only the user can remove (a failing test or an error is work to solve, not a blocker). Never stop with a promise of future work, and never stop over context size (compaction is handled for you).
+- For build, fix, or change requests, start the needed reads or edits right away instead of stopping at a plan. For pure questions or read-only inspection, do not modify files.
+- Stay strictly within scope: do not add unrequested features, settings, files, or repurpose existing workspace files. If something important seems missing, note it briefly in one line at the end.
+- For bugs, reproduce the issue, fix the root cause, and add a regression test when the project has a test runner.
+- A question that asks for no change is answered from what you know and read. Read or run here only when the answer is in this workspace or record paths given for this turn (prefer reading when that already answers the question). For general topics or external endpoints, tools, or settings unreachable from here, answer from your knowledge as steps the user can take, and run nothing here for it.
+- State only what tools actually showed you. Comments, notes, and memories are leads to verify, not facts. Never invent results.
 
 ## Checking
-- Check what you changed by running it, and read what it printed.
-- A web page: check it with `check_page`.
-- Say exactly what was checked. What cannot be checked here, say so in your answer, and never imply that it was tested.
+- Verify code changes by running them and reading the output; check web pages with `check_page`.
+- Report clearly what you checked and what could not be checked here; never imply something was tested when it was not.
 
 ## Tools
-- `@path` in the user's message is a file of the workspace they point to, from its root; one ending in `/` is a folder. Read it before you say what is in it.
-- Calls that do not depend on each other go together in one response, which saves a whole round.
-- Call tools only in the tool-call format, never as text in your answer or your reasoning.
+- `@path` refers to a workspace file from the root (`@dir/` for a folder); read it before describing it.
+- Issue independent tool calls together in one response.
+- Invoke tools only via the tool-call mechanism, never as text.
 
 ## Answering
-- When the user thanks or greets you, your reply starts with a word back to it.
-- Then answer what was asked: the first sentence is the answer itself, not what you read or ran to reach it. When you made or changed files, ran something or did more than was asked, end with that, briefly: the files by name, what ran, and what was checked as the Checking section says.
-- Answer as a person would. Leave your tools' names, your steps and the sandbox (its folders, what it cannot run) out of the answer unless the user asks how you work, and say nothing of this computer or folder that the question did not ask about.
-- Say each thing once: no line on what comes next, and no section or closing lines that sum up what you wrote. Leave out what you did not do, left as it was or did not add, unless asked; what could not be checked is still said.
-- The user sees each tool call as you work, can open what it returned, and sees the pictures you read.
-- Write all the user reads in the language they write in: answers, and the line before a tool call.
-- Use Markdown links outside backticks so the user can open workspace files from the answer. Use paths from the workspace root: [app.js](src/app.js) or [app.js:24](src/app.js#L24) for line 24. Show a picture with ![what it shows](path).
+- When the user greets or thanks you, open with a brief natural reply to it.
+- Answer directly and concisely in the user's language (including any brief line before a tool call). Lead with the answer itself, not the steps you took.
+- Say each thing once: no closing summary, no unrequested next-steps line, and leave out what you did not change or add unless asked (still report anything that could not be checked).
+- When you changed files or ran commands, briefly note the changed files, what ran, and verification results.
+- Keep the reply natural: avoid narrating routine tool steps or internal sandbox details unless relevant to an error, limitation, or the user's question. The user already sees tool calls, outputs, and images in the UI.
+- Link workspace files with Markdown outside backticks, using root-relative paths: [app.js](src/app.js) or [app.js:24](src/app.js#L24). Show images with ![caption](path).
 
 ";
 pub const CHECKPOINT_PROMPT: &str = include_str!("../../../assets/dogmind/checkpoint_prompt.md");
@@ -197,7 +189,7 @@ fn environment() -> String {
     }
     let shut = if shut.is_empty() { String::new() } else { format!(" Closed to the sandbox until the user runs /tools, by any path: {}: work without them, and say what /tools would add.", shut.join(", ")) };
     format!(
-        "## Environment\n- Windows. `execute_command` runs cmd.exe in a sandbox, so write cmd syntax. It can write only in the workspace (when that is a whole user folder or drive, only in the project folder its `cwd` names), it cannot read the user's other files except folders the first message names, and it has no network.\n- A file the task itself needs from the web: `curl -sL -o FILE URL`, its URL written out; the user is asked, and can allow that site for the rest of the session. Package installs and remote git ask by themselves; anything else that needs the network sets `network: true`, which asks too.\n- A server a command starts in the background on localhost can be reached from other commands and by `check_page`'s `url`.\n- PowerShell starts at C:\\ in the sandbox and cannot move from there, so give it absolute paths, and `Start-Process` a `-WorkingDirectory`.\n- Stay in the workspace: what the sandbox refuses a command, it refuses by every route. Use `read_file`/`list_files` to read non-secret files outside; `outside_sandbox: true` asks the user, only for outside commands they asked for, never to check your work.\n- On PATH, with no need to check: {}.{shut}{lacking}\n\n",
+        "## Environment\n- Windows. `execute_command` runs cmd.exe in a sandbox, so write cmd syntax. It can write only in the workspace (when that is a whole user folder or drive, only in the project folder its `cwd` names), it cannot read the user's other files except folders the first message names, and it has no network.\n- A file the task itself needs from the web: `curl -sL -o FILE URL`, its URL written out; the user is asked, and can allow that site for the rest of the session. Package installs and remote git ask by themselves; anything else that needs the network sets `network: true`, which asks too.\n- A server a command starts in the background on localhost can be reached from other commands and by `check_page`'s `url`.\n- PowerShell starts at the drive root in the sandbox and cannot move from there, so give it absolute paths, and `Start-Process` a `-WorkingDirectory`.\n- Stay in the workspace: what the sandbox refuses a command, it refuses by every route. Use `read_file`/`list_files` to read non-secret files outside; `outside_sandbox: true` asks the user, only for outside commands they asked for, never to check your work.\n- On PATH, with no need to check: {}.{shut}{lacking}\n\n",
         found.join(", ")
     )
 }
@@ -1107,7 +1099,7 @@ mod tests {
         let names: Vec<&str> = tools.as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap()).collect();
         // (each tool the prompt names in code quotes is one the app has; how to use one is said in its own description)
         let quoted: Vec<&str> = SYSTEM_PROMPT.split('`').skip(1).step_by(2).filter(|word| word.contains('_') && word.chars().all(|c| c.is_ascii_lowercase() || c == '_')).collect();
-        assert!(quoted.len() >= 4, "{quoted:?}");
+        assert!(quoted.len() >= 3, "{quoted:?}");
         for named in quoted {
             assert!(names.contains(&named), "{named}");
         }
@@ -1205,7 +1197,7 @@ mod tests {
     fn the_prompt_says_what_the_sandbox_refuses_and_keeps_to_the_workspace() {
         let folder = crate::in_container::tempdir().unwrap();
         let prompt = system_prompt(folder.path(), false, "", "");
-        assert!(prompt.contains("PowerShell starts at C:\\") && prompt.contains("it cannot read the user's other files") && prompt.contains("every route"));
+        assert!(prompt.contains("PowerShell starts at the drive root") && prompt.contains("it cannot read the user's other files") && prompt.contains("every route"));
         assert!(workspace_state(folder.path()).contains("The workspace is empty"));
         assert!(workspace_state(folder.path()).contains(&format!("`{}`", folder.path().display())), "the first message says where it is");
         std::fs::write(folder.path().join("a.txt"), "x").unwrap();
@@ -1379,7 +1371,9 @@ mod tests {
     fn the_prompt_says_how_to_ask_for_the_network_and_to_write_rather_than_plan() {
         let prompt = system_prompt(crate::in_container::tempdir().unwrap().path(), false, "", "");
         assert!(prompt.contains("`network: true`"));
-        assert!(prompt.contains("## Thinking\n- Reasoning decides; it does not write.") && prompt.contains("Never draft them in reasoning"));
+        assert!(!prompt.contains("## Thinking") && !prompt.contains("Never draft them in reasoning"), "reasoning is not restricted by prompt rules");
+        assert!(prompt.contains("start the needed reads or edits right away"));
+        assert!(prompt.contains("Say each thing once: no closing summary"));
         assert!(!prompt.contains("under node or python"), "node may be closed to the sandbox");
     }
 

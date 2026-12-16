@@ -1,6 +1,6 @@
 //! The agent loop, on its own thread: stream, run the tools, repeat. A UI sends it [`Command`]s and shows its [`Event`]s.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -184,7 +184,7 @@ pub enum Command {
     SetMode(Mode),
     SetEffort(Option<String>),
     /// The model a Straydog server says it runs, where the connection's own name for it says nothing of it (one named "Straydog" serving
-    /// Inkling-2-Mini): what goes by the model, as whether its drafts are stopped ([`stops_drafts`]). None for a server that does not say.
+    /// Inkling-2-Mini): what the server says it is running. None for a server that does not say.
     ServedModel(Option<String>),
     SetSafeCommands(bool),
     SetWeb(WebSettings),
@@ -663,36 +663,6 @@ fn arguments_of(call: &crate::message::ToolCall) -> Option<Value> {
     parse_arguments(&call.function.arguments).ok()
 }
 
-/// `run`, with the person's Stop passed on to `halt` within 15 ms of it: a stream that the app stops too has a flag of its own, and the
-/// person's is never set by anything else.
-fn with_the_persons_stop<R>(person: &AtomicBool, halt: &AtomicBool, run: impl FnOnce() -> R) -> R {
-    while_watching(&|| person.load(Ordering::Relaxed), halt, run)
-}
-
-/// `run`, with `halt` set within 15 ms of `stopped` being true: for a request that more than the person's Stop on the turn can end.
-fn while_watching<R>(stopped: &(impl Fn() -> bool + Sync), halt: &AtomicBool, run: impl FnOnce() -> R) -> R {
-    struct Over<'a>(&'a AtomicBool);
-    impl Drop for Over<'_> {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::Relaxed);
-        }
-    }
-    let running = AtomicBool::new(true);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while running.load(Ordering::Relaxed) {
-                if stopped() {
-                    halt.store(true, Ordering::Relaxed);
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-        });
-        // (on the way out however it goes, a panic too, or the scope would wait for the watch for ever)
-        let _over = Over(&running);
-        run()
-    })
-}
-
 /// How long before asking again. A server that says it is busy or loading needs longer than one that dropped a connection.
 fn retry_pause(attempt: u32, said: &str) -> Duration {
     let first = if llm::sentence_of(said) == llm::SERVER_BUSY { 5.0 } else { 1.5 };
@@ -885,24 +855,6 @@ fn close_cut_write(raw: &str) -> Option<(String, String, String)> {
     }
 }
 
-/// In one turn of the person's, at most: after that it has its way, as it would have without this. A real model, asked what got in its way, said the same
-/// note three times in one turn only delayed its first stroke. Once a file is written (when code in its reasoning may be the plan of an edit), only a draft
-/// of more than `LONG_DRAFT_LINES` is stopped; after a stop, with its reasoning kept, one of `DRAFT_LINES_AFTER_STOP`. After the third, only a whole page
-/// (`WHOLE_PAGE_LINES`), once: unwatched, a real turn wrote a whole page of 101,903 characters in its reasoning (567 s) and then wrote it again with create_file.
-const MAX_DRAFTS_STOPPED: u32 = 3;
-
-/// Whether a draft in the reasoning of `model` (the one the server runs where it says) is stopped. Not Inkling-2-Mini's: stopped and asked again with no
-/// thinking and a call required, it took a tool its task had no use for, three times in a row (Blender's, for an HTML page it had decided to write as a file),
-/// and let go after the third stop it wrote that page whole and right; the code it had written in its reasoning was typed again at 106 tok/s, its drafts
-/// mostly taken (15,624 tokens, 68% of them).
-fn stops_drafts(model: &str) -> bool {
-    !model.to_ascii_lowercase().contains("inkling")
-}
-/// Past the third stop, one more draft is stopped, of a whole page alone: more than this many lines of code of its own. Over the 345 reasonings kept in 17 of
-/// the owner's sessions, replayed, a watch at this line stopped one, the 101,903 characters above, at 77,412 of them, whose create_file then wrote none of
-/// its 770 lines as they were; it stopped no reasoning that ended in an answer or another tool's call. (At 300 lines it stopped one more, of 59,196
-/// characters, whose file took 3% of its draft; at 500, the same one, later.)
-const WHOLE_PAGE_LINES: usize = 400;
 /// The rounds a goal has when the model does not say (set_goal's `rounds`), and the most it may ask for.
 const GOAL_ROUNDS: u32 = 12;
 const MOST_GOAL_ROUNDS: u32 = 30;
@@ -929,91 +881,10 @@ enum GoalEnd {
     Blocked,
     OutOfRounds,
 }
-/// Once a file is written, before any stop: a draft is stopped only when it is longer than this, a whole file and not the plan of an edit.
-const LONG_DRAFT_LINES: usize = 150;
-/// After a stop in the turn (its reasoning kept, its thinking open again): a draft is stopped at this many lines. Of the ten stops of four comparison
-/// runs, the first of each run's was mostly words (60 to 87%: design); the later six mostly code (42 to 92%), of which the file written next took 0 to 25%
-/// as it was (two took 35 and 67%), and the 441 s they ran before being stopped at 151 lines were mostly spent on that code. At this line they stop at
-/// 23 to 57% of the reasoning they had. Over 481 requests after a stop in the kept sessions, a watch at this line stopped none that wrote its code as it
-/// had it, and six others (three made the file anew, one patched, two read a file, using 0 to 32% of the code), where one at 151 stopped one of them.
-const DRAFT_LINES_AFTER_STOP: usize = 60;
-const MOST_DECIDED: usize = 2500;
-/// A draft is this many lines of code of its own in a row, in a fence or out of one, with no more than `PROSE_BETWEEN` lines of anything else between two of them. A review thinks with code
-/// as well (a signature it recalls, a fix it proposes, lines it re-types to trace): in 592 real reasonings none had more than 25 such lines together, and one stopped at 40, in a review
-/// of three files; the drafts of the files that were written next had 111 to 160 (and two small ones, of a patch, 67 and 11). The stop throws away the whole request, which costs minutes
-/// where a draft that is stopped saves tens of seconds, so it is for a file plainly being typed out twice: a draft is long.
-const DRAFT_LINES: usize = 100;
-/// Lines of words, or of what it was shown, that may stand between lines of code without the draft being over.
-const PROSE_BETWEEN: usize = 2;
 /// The long side of a picture a model reads back from its own work.
 const OWN_PICTURE_SIDE: u32 = 1024;
-/// Whether a line of reasoning is code, whichever language: sentences do not end in these, in English or in Japanese.
 /// What a turn in plan mode is told with its facts: what the mode is, as a fact.
 const PLAN_MODE_FACTS: &str = "## Plan Mode\nPlan mode is on: the user wants a plan first. The read-only tools work, and nothing can be changed. submit_plan puts a plan to the user; once they approve it, plan mode ends and the changes can be made.";
-
-fn is_code_line(line: &str) -> bool {
-    let line = line.trim();
-    line.ends_with([';', '{', '}']) || line.ends_with("*/") || line.starts_with("#define ") || line.starts_with("</")
-}
-
-/// A line shorter than this (in bytes) is not told as a quote or as new: `}`, `});` and `break;` are in every file there is, and say nothing of where they came from.
-const QUOTE_MIN: usize = 6;
-/// What is kept of the lines it has been shown, to tell its quotes by: the longest line, and the most lines. A conversation at its window holds some 10,000.
-const SHOWN_LINE_LONGEST: usize = 400;
-const SHOWN_LINES_MOST: usize = 100_000;
-
-/// The trimmed lines of what it has been shown: the tool results of the conversation, and what the person said. A model that reads a file and thinks about it says its lines over in its
-/// reasoning, as a person points at them, and that is a quote and not a draft. The app's own notes are not the person's, and are left out. A result with the line numbers `read_file` puts
-/// before its lines, or the `path:line:` of `search_files`, is kept with and without them.
-fn lines_shown(messages: &[Message]) -> BTreeSet<String> {
-    let mut shown = BTreeSet::new();
-    for message in messages {
-        let from_a_tool = match message.role.as_str() {
-            "tool" => true,
-            "user" => false,
-            _ => continue,
-        };
-        let Some(text) = message.content.as_deref().filter(|text| !prompt::is_nudge(text)) else { continue };
-        for line in text.lines() {
-            if shown.len() >= SHOWN_LINES_MOST {
-                return shown;
-            }
-            let mut keep = |line: &str| {
-                let line = line.trim();
-                if (QUOTE_MIN..=SHOWN_LINE_LONGEST).contains(&line.len()) {
-                    shown.insert(line.to_string());
-                }
-            };
-            keep(line);
-            if from_a_tool {
-                if let Some(code) = after_the_line_number(line) {
-                    keep(code);
-                }
-            }
-        }
-    }
-    shown
-}
-
-/// The code of a result's line that has its number before it: `12|    let a = 1;` of `read_file`, `src/a.rs:12:    let a = 1;` of `search_files`.
-fn after_the_line_number(line: &str) -> Option<&str> {
-    let line = line.trim_start();
-    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0 && line[digits..].starts_with('|') {
-        return Some(&line[digits + 1..]);
-    }
-    // (the first `:12:` in it: a drive letter's colon is not followed by digits)
-    let mut from = 0;
-    while let Some(colon) = line[from..].find(':') {
-        let start = from + colon + 1;
-        let digits = line[start..].bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 && line[start + digits..].starts_with(':') {
-            return Some(&line[start + digits + 1..]);
-        }
-        from = start;
-    }
-    None
-}
 
 /// A page that passed check_page with no error: which, whether it has been changed since its last such check, and how many more such checks have followed a change.
 #[derive(Default)]
@@ -1204,210 +1075,6 @@ fn records_note(records: &[PathBuf]) -> Option<String> {
     let log = records.get(1).filter(|file| file.is_file()).map_or(String::new(), |file| format!(", the engine's log is `{}`", file.display()));
     let installed = records.get(2).filter(|folder| folder.is_dir()).map_or(String::new(), |folder| format!(", and the app is installed in `{}`", folder.display()));
     Some(format!("- Dogmind's own conversations on this machine, each with its trajectory, are in `{}`{log}{installed}: commands and the tools can read only those exact paths (write in none of them). Their parent app-data folder holds settings and credentials; do not list or read other files in it.", sessions.display()))
-}
-
-/// Whether the reasoning, as it streams, has become a draft of what is to be written: a run of `DRAFT_LINES` lines of code of its own. What it was shown (`lines_shown`) and says again is
-/// not code of its own, in a fence or out of one, and neither breaks a run nor goes into it.
-struct DraftWatch {
-    shown: BTreeSet<String>,
-    /// How many lines of code of its own in a row make a draft here.
-    at_least: usize,
-    /// Where the line after the last whole one begins.
-    line_starts: usize,
-    /// Whether a fence is open.
-    fenced: bool,
-    /// Whether the currently open fence is a non-code block (e.g. text/markdown/mermaid/diagram/csv/diff).
-    fence_ignored: bool,
-    /// Where the fence that is open began.
-    fence_began: usize,
-    /// The lines of code of its own in the run that is going on, where it began, and the lines of anything else since its last.
-    run: usize,
-    run_began: usize,
-    prose: usize,
-    /// The longest run so far, and where it began.
-    longest: usize,
-    longest_began: usize,
-    /// The lines of its own inside fences, all of them, whether in a run or not, and where the first fence that held one began. A design worked out in many short
-    /// blocks is code all the same: DeepSeek wrote 126 blocks, 1,056 lines, none of them longer than 28 in a row, over 615 s and 35,000 tokens of a first
-    /// request, before it wrote the page it had put together in them.
-    fenced_lines: usize,
-    fenced_began: Option<usize>,
-    /// Whether the last line that could be told was a quote: a `}` that follows it ends a quote, and one that follows a line of its own ends that.
-    after_quote: bool,
-    /// Where the reasoning came to a mark (`DRAFT_MARKS`, and a line that `announces_code`): which, where in it (a byte of the reasoning, at a line's start), and,
-    /// once the stream has said when (`stamp`), the seconds into the request. For the trajectory alone: nothing is stopped by them.
-    marks: Vec<(&'static str, usize, Option<f64>)>,
-}
-
-/// The fenced lines of its own that the trajectory marks the reasoning at, with what each is called there.
-const DRAFT_MARKS: [(usize, &str); 3] = [(40, "fenced_40"), (60, "fenced_60"), (80, "fenced_80")];
-
-/// Whether a line of reasoning says that the code is to be written now ("Let me write the code", "Implementation details:"): in the four drafts stopped in the
-/// comparison runs, the line just before their first fenced block. A mark for the trajectory alone.
-fn announces_code(line: &str) -> bool {
-    let line = line.trim().to_lowercase();
-    const SAYS: [&str; 14] = ["let me write", "let's write", "let us write", "i'll write", "i will write", "now write", "now the code", "write the code", "write the full", "write the whole", "write the complete", "time to write", "let me implement", "let's implement"];
-    SAYS.iter().any(|words| line.contains(words)) || ["code:", "implementation:", "implementation details:", "structure:"].iter().any(|end| line.ends_with(end))
-}
-
-impl DraftWatch {
-    fn new(shown: BTreeSet<String>, at_least: usize) -> DraftWatch {
-        DraftWatch { shown, at_least, line_starts: 0, fenced: false, fence_ignored: false, fence_began: 0, run: 0, run_began: 0, prose: 0, longest: 0, longest_began: 0, fenced_lines: 0, fenced_began: None, after_quote: false, marks: Vec::new() }
-    }
-
-    /// What it had come to, for the trajectory: the longest run of lines of code of its own.
-    fn stats(&self) -> usize {
-        self.longest
-    }
-
-    /// The lines of its own inside fences, all of them.
-    fn fenced(&self) -> usize {
-        self.fenced_lines
-    }
-
-    /// The marks found since the last stamp are given the time: `elapsed` into the request.
-    fn stamp(&mut self, elapsed: Duration) {
-        for mark in self.marks.iter_mut().filter(|mark| mark.2.is_none()) {
-            mark.2 = Some(elapsed.as_secs_f64());
-        }
-    }
-
-    /// The marks as the trajectory has them: what, the characters of the reasoning before it, and the seconds. None where there are none.
-    fn marks_of(&self, reasoned: &str) -> Option<Value> {
-        let marks: Vec<Value> = self.marks.iter().map(|(what, at, seconds)| {
-            json!({"at": what, "chars": reasoned.get(..*at).map_or(0, |before| before.chars().count()), "s": seconds.map(|seconds| (seconds * 10.0).round() / 10.0)})
-        }).collect();
-        (!marks.is_empty()).then(|| json!(marks))
-    }
-
-    /// Where the draft that was found began: the line of its first code, or of the fence that held it; for one found by all its fenced lines, the first fence.
-    fn began_at(&self) -> usize {
-        if self.longest >= self.at_least { self.longest_began } else { self.fenced_began.unwrap_or(self.longest_began) }
-    }
-
-    /// Whether a line of the reasoning is one it was shown; none where it is too short to say.
-    fn quote(&self, line: &str) -> Option<bool> {
-        (line.len() >= QUOTE_MIN).then(|| self.shown.contains(line))
-    }
-
-    /// `at`: where the line begins in the reasoning.
-    fn whole_line(&mut self, line: &str, at: usize) {
-        let marks = line.matches("```").count();
-        if marks > 0 {
-            let info = line.trim().strip_prefix("```").unwrap_or("").trim().split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-            let non_code_fence = matches!(info.as_str(), "text" | "txt" | "md" | "markdown" | "mermaid" | "ascii" | "diagram" | "csv" | "diff");
-            for _ in 0..marks {
-                self.fenced = !self.fenced;
-                if self.fenced {
-                    self.fence_began = at;
-                    self.fence_ignored = non_code_fence;
-                } else {
-                    self.fence_ignored = false;
-                }
-            }
-            return;
-        }
-        let line = line.trim();
-        if line.is_empty() {
-            return;
-        }
-        let quote = self.quote(line);
-        // (a short line after a quote that looks like code is a part of it: the `}` that ends what it read)
-        let quoted = quote.unwrap_or(self.after_quote && is_code_line(line));
-        if let Some(quoted) = quote {
-            self.after_quote = quoted;
-        }
-        if quoted {
-            return;
-        }
-        let looks_like_table_or_diagram = line.starts_with('|') || line.chars().any(|c| matches!(c, '┌'..='╿'));
-        let active_code_fence = self.fenced && !self.fence_ignored && !looks_like_table_or_diagram;
-        if active_code_fence || (!self.fenced && is_code_line(line)) {
-            if active_code_fence {
-                self.fenced_lines += 1;
-                self.fenced_began.get_or_insert(self.fence_began);
-                if let Some((_, what)) = DRAFT_MARKS.iter().find(|(lines, _)| *lines == self.fenced_lines) {
-                    self.marks.push((what, at, None));
-                }
-            }
-            if self.run == 0 {
-                self.run_began = if self.fenced { self.fence_began } else { at };
-            }
-            self.run += 1;
-            self.prose = 0;
-            if self.run > self.longest {
-                (self.longest, self.longest_began) = (self.run, self.run_began);
-            }
-        } else {
-            self.prose += 1;
-            if self.prose > PROSE_BETWEEN {
-                self.run = 0;
-            }
-            if !self.marks.iter().any(|(what, ..)| *what == "announced") && announces_code(line) {
-                self.marks.push(("announced", at, None));
-            }
-        }
-    }
-
-    /// Looks at the reasoning as it is now, and says whether it is a draft. Each whole line once, as it ends.
-    fn is_a_draft(&mut self, reasoned: &str) -> bool {
-        if let Some(end) = reasoned.rfind('\n').filter(|end| *end >= self.line_starts) {
-            let mut at = self.line_starts;
-            for line in reasoned[self.line_starts..end].split('\n') {
-                self.whole_line(line, at);
-                at += line.len() + 1;
-            }
-            self.line_starts = end + 1;
-        }
-        self.reached_threshold(self.at_least)
-    }
-
-    fn reached_threshold(&self, lines: usize) -> bool {
-        self.longest >= lines || self.fenced_lines >= lines
-    }
-}
-
-/// What it had thought before the draft began: up to where `began` says if it is known, and else up to the first of the code, fenced or not.
-fn before_the_code(reasoned: &str, began: Option<usize>) -> &str {
-    if let Some(began) = began.filter(|began| *began <= reasoned.len() && reasoned.is_char_boundary(*began)) {
-        return &reasoned[..began];
-    }
-    let fence = reasoned.find("```").unwrap_or(reasoned.len());
-    let mut at = 0;
-    for line in reasoned[..fence].split_inclusive('\n') {
-        if is_code_line(line) {
-            return &reasoned[..at];
-        }
-        at += line.len();
-    }
-    &reasoned[..fence]
-}
-
-/// What goes back to it: what it had thought before the draft, in its own words, and to write. Not where: a person who asked for a review wrote no file, and a note that says
-/// to make one gets one made. But in the file it goes in, under its name: told that a file that is there is for apply_patch, a model that was making a page anew wrote
-/// kuji_new.html beside the person's kuji.html, and left theirs as it was.
-fn draft_stopped_note(reasoned: &str, stopped_before: u32, began: Option<usize>, require_call: bool) -> String {
-    let decided = before_the_code(reasoned, began).trim();
-    let start = decided.char_indices().rev().nth(MOST_DECIDED).map_or(0, |(at, _)| at);
-    // (told once and drafting again: what it has thought is here, so it has nothing left to work out before it writes)
-    if stopped_before > 0 {
-        // (a first word that was the code: there is nothing to give back, and saying that there is sends it looking)
-        if decided.is_empty() {
-            return format!("{}You started on the code in your reasoning again. Write the code now, once, in the file it goes in, and put no code in your reasoning.", prompt::DRAFT_NOTE);
-        }
-        return format!("{}You started on the code in your reasoning again. What you have thought so far is here, and it is enough:\n{}\nWrite the code now, once, in the file it goes in, and put no code in your reasoning.", prompt::DRAFT_NOTE, &decided[start..]);
-    }
-    let or_answer = if require_call { "" } else { "; in your answer if no file is to be changed" };
-    format!("{}You are writing the program in your reasoning, and all of it would be typed again where it goes. Your reasoning so far:\n{}\nWrite the code now, from its first line, where your task needs it: in the file it goes in, under that file's own name, with create_file for a new file or one written anew whole, and apply_patch for part of one{or_answer}. Decide the rest of the design in the file, and improve it afterwards.", prompt::DRAFT_NOTE, &decided[start..])
-}
-
-/// What goes back after a stop whose reasoning the conversation kept (the message before this one): to write, from what is there. No part of it is said again.
-fn draft_stopped_note_kept(stopped_before: u32, require_call: bool) -> String {
-    if stopped_before > 0 {
-        return format!("{}You started on the code in your reasoning again. Your reasoning so far is above, and it is enough: write the code now, once, in the file it goes in, and put no code in your reasoning.", prompt::DRAFT_NOTE);
-    }
-    let or_answer = if require_call { "" } else { "; in your answer if no file is to be changed" };
-    format!("{}You are writing the program in your reasoning, and all of it would be typed again where it goes. Your reasoning so far is above: write the code now, from its first line, where your task needs it: in the file it goes in, under that file's own name, with create_file for a new file or one written anew whole, and apply_patch for part of one{or_answer}. Decide the rest of the design in the file, and improve it afterwards.", prompt::DRAFT_NOTE)
 }
 
 /// `apply_patch` with the path beside the edits, for all of them, or one edit's fields with no list, is how it comes out of a model often enough, and the call failing means every edit typed again.
@@ -3092,12 +2759,6 @@ impl Agent {
         self.quiet_gave_up = false;
         let (mut transient, mut overflow, mut failed_calls) = (0u32, 0u32, 0usize);
         let (mut cut_off, mut empties) = (0u32, 0u32);
-        let mut drafts_stopped = 0u32;
-        // Whether the requests have their thinking closed, after a draft stop, until they have written the program; and the lines they have written since the stop.
-        // (closed after a stop whose reasoning the conversation kept, for the next request alone: what it had worked out is there to go on from)
-        let mut thinking_closed = false;
-        let mut require_call_next = false;
-        let mut wrote = false;
         let mut repeats: HashMap<String, u32> = HashMap::new();
         // (the person asked for it not to be run: the word about checking is not said, as it was once against their word)
         let not_to_run = self.messages.iter().rev().filter(|message| message.role == "user").map(|message| message.content.as_deref().unwrap_or(""))
@@ -3130,49 +2791,17 @@ impl Agent {
                 self.traj.write("wake", Some(&req_id), fields);
             }
             let folder = self.picture_folder();
-            // Arm one-shot provider flags AFTER any compaction/checkpoint request so checkpoint() never steals them.
-            if thinking_closed {
-                provider.close_thinking_once();
-            }
-            if std::mem::take(&mut require_call_next) {
-                provider.require_call_once();
-            }
-            // (with its thinking closed, what it writes is held back until it is seen not to be its thinking: a DeepSeek model went on thinking in its answer, 37,248
-            // characters with "</think>" at their end, and that was shown as its answer and kept as one. What comes before that mark is its thinking.)
-            let mut held_back = thinking_closed;
-            let mut thought_in_text = 0usize;
-            // (a server that leaves the model's thinking in its text, opened by "<think>": held back as a closed thinking is, its mark taken off; an answer that
+            // (a server that leaves the model's thinking in its text, opened by "<think>": held back until "</think>", its mark taken off; an answer that
             // begins as the mark could is not shown until it is seen not to be one, a few characters)
-            let (mut opening, mut opened_in_text) = (!held_back, false);
+            let mut held_back = false;
+            let mut thought_in_text = 0usize;
+            let (mut opening, mut opened_in_text) = (true, false);
             let request = Request { model: &self.model, messages: &self.messages, tools: Some(&self.tool_schemas), effort: self.effort.as_deref(), images: folder.as_deref(), japanese_letters: self.bench.in_japanese && self.needs_no_other_letters(), request_id: Some(&req_id) };
             let mut written = String::new();
             // (how much of what it has written is shown: a call written out as markup is held back, `showable_now`)
             let (hide_markup, mut shown_to) = (!markup_told, 0usize);
             let (mut reasoned, mut calling) = (String::new(), Vec::<crate::message::ToolCall>::new());
             let cuts = provider.keeps_cut_writes();
-            let mut drafting = false;
-            // Only where a file may change: a draft in a turn the person asked for no change in, or in plan mode, is the model thinking with code, whose answer will have it once.
-            // (Four such turns in the sessions were stopped, each thrown away at 4,900 to 22,800 tokens, and the model then reasoned 20,000 to 30,000 tokens over again.)
-            let files_may_change = self.mode != Mode::Plan && !self.turn_is_read_only();
-            let model_stops = stops_drafts(self.served.as_deref().unwrap_or(&self.model));
-            let may_stop_drafting = cuts && drafts_stopped <= MAX_DRAFTS_STOPPED && files_may_change && model_stops;
-            // (after a stop, a lower line; once a file is written with no stop yet, a higher one, for the plan of an edit; past the most, a whole page's)
-            let (line, watch_on) = if drafts_stopped >= MAX_DRAFTS_STOPPED {
-                (WHOLE_PAGE_LINES + 1, "on:whole_page")
-            } else if drafts_stopped > 0 {
-                (DRAFT_LINES_AFTER_STOP, "on:after_stop")
-            } else if wrote {
-                (LONG_DRAFT_LINES + 1, "on:long")
-            } else {
-                (DRAFT_LINES, "on")
-            };
-            let watch_is = if may_stop_drafting { watch_on } else if !files_may_change { "off:no_change_asked" } else if !model_stops { "off:model" } else if drafts_stopped > MAX_DRAFTS_STOPPED { "off:stopped_most" } else { "off" };
-            // (what it has been shown, once for the request: its code in its reasoning that is a line of that is a quote, and not a draft)
-            let mut watch = may_stop_drafting.then(|| DraftWatch::new(lines_shown(&self.messages), line));
-            // The app's own stop (of a draft) ends the stream through a flag of the stream's: on the person's,
-            // and taken back after, a Stop pressed as it fired was taken for it, and the turn went on. The person's is passed on to it.
-            let halt = AtomicBool::new(self.cancelled());
-            let cancel = &halt;
             let events = self.events.clone();
             let wake = &self.wake;
             // (from before its first word: reading a long conversation takes a while, and is what the context bar is for)
@@ -3182,13 +2811,7 @@ impl Agent {
             self.emit(Event::Usage { used: base, window, usage: Usage::default() });
             let mut meter = StreamMeter::new(base, Instant::now());
             let mut clock = Clock::start();
-            let streamed_from = Instant::now();
-            let person = &self.cancel;
-            let result = with_the_persons_stop(person, &halt, || provider.stream(&request, &halt, &mut |delta| {
-                // (at once while words come, as the stream looks at its flag after each: the watch is for the wait before them)
-                if person.load(Ordering::Relaxed) {
-                    cancel.store(true, Ordering::Relaxed);
-                }
+            let result = provider.stream(&request, &self.cancel, &mut |delta| {
                 // (the prompt being read: no word yet)
                 if let Delta::Prefill(done, total) = delta {
                     let _ = events.send(Event::Reading { done, total });
@@ -3201,13 +2824,6 @@ impl Agent {
                     Delta::Reasoning(text) => {
                         meter.count(text, now);
                         reasoned.push_str(text);
-                        if let (Some(watch), false) = (&mut watch, drafting) {
-                            if watch.is_a_draft(&reasoned) {
-                                drafting = true;
-                                cancel.store(true, Ordering::Relaxed);
-                            }
-                            watch.stamp(streamed_from.elapsed());
-                        }
                         vec![Event::Reasoning(text.to_string())]
                     }
                     Delta::Content(text) => {
@@ -3275,7 +2891,7 @@ impl Agent {
                     }
                     wake();
                 }
-            }));
+            });
             // Held back with no end mark, and cut before its end (the person's Stop, the length, the connection, a full context): what it had written is the thinking
             // it was in the middle of. Shown as its answer, it was kept as one, and the next request read its half thought as what it had said.
             let ended_of_itself = matches!(&result, Ok(completion) if completion.finish != "length");
@@ -3295,61 +2911,18 @@ impl Agent {
             if thought_in_text > 0 {
                 self.intervened("thinking_in_text", json!({"req": req_id, "chars": thought_in_text}));
             }
-            // (a Stop of the person's, whatever else stopped the stream, is the turn's end)
-            let stopped_by_the_app = drafting && !self.cancelled();
             // (an answer, or a part of one: the server answers in this conversation, and a refusal later is waited for as a restart's)
             if result.is_ok() || !reasoned.is_empty() || !written.is_empty() || !calling.is_empty() {
                 self.server_answered = true;
             }
-            // (how it ended, as the trajectory says it: what ended it from outside is not in what the provider returned)
-            let end = match &result {
-                Err(LlmError::Cancelled) if drafting && stopped_by_the_app => "stopped_app:draft_stop".to_string(),
-                other => trajectory::end_of(other),
-            };
+            let end = trajectory::end_of(&result);
             let (usage, timings) = result.as_ref().ok().map_or((None, None), |completion| (completion.usage.as_ref(), completion.timings.as_ref()));
             let named: Vec<String> = calling.iter().map(|call| call.function.name.clone()).filter(|name| !name.is_empty()).collect();
             let base = self.messages.len();
             let saved = if cuts { cut_answer(&written, &reasoned, &calling, base).filter(|(answer, path, _)| !answer.tool_calls.last().is_some_and(|call| cut_would_lose(&call.function.arguments, path, &self.workspace, &self.bench))) } else { None };
             // (its line waits for the message it makes, to say where that is in the session: a reader puts the step beside what the model said)
-            self.traj.request_waiting(RequestNote { id: &req_id, role: "main", clock: &clock, end, usage, timings, reasoning_chars: reasoned.chars().count(), content_chars: written.chars().count(), calls: named, tokens_est: Some(meter.tokens), retry: retry.take(), draft_watch: Some(watch_is), draft_marks: watch.as_ref().and_then(|watch| watch.marks_of(&reasoned)) });
+            self.traj.request_waiting(RequestNote { id: &req_id, role: "main", clock: &clock, end, usage, timings, reasoning_chars: reasoned.chars().count(), content_chars: written.chars().count(), calls: named, tokens_est: Some(meter.tokens), retry: retry.take(), draft_watch: None, draft_marks: None });
             self.emit(Event::SessionUsage(self.traj.usage));
-            // Writing a file out in its reasoning: every token of it is typed again in the call. It goes on from what it had decided, in a request of which all but the last few tokens are
-            // read already. Whatever it was thinking about before is left to it, however long: only this is stopped, and what it is told is to write. Its connection has closed by now, so
-            // the engine is not writing into nothing. (The tokens it wrote were spent all the same.)
-            if drafting && stopped_by_the_app && matches!(result, Err(LlmError::Cancelled)) {
-                // (what it had come to when it was stopped, and what the stop cost: the tokens that are thrown away)
-                let run = watch.as_ref().map_or(0, DraftWatch::stats);
-                // The request after the stop has its thinking closed, where the server can: it has decided already, and what it was told is to write. Left open, it
-                // thought again for 16,000 to 36,000 characters (97 to 256 s) in each of three stops, before writing what it had, with no better result than the two
-                // closed ones, which wrote at once (27 and 95 s). The one request alone: the reasoning it stopped stays in the conversation (below), and the request after
-                // it thinks as before (`thinking_closed` goes back after the answer). (Closed on until a file was written, while the reasoning was thrown away, a model
-                // went from patch to patch for 22 to 30 requests with no answer; in the 19 stops since, the first request after had no reasoning and the second had
-                // some in 18.)
-                // Query capabilities now and defer arming one-shot flags until right before the turn's stream() call
-                // (after any compaction/checkpoint request) so checkpoint() never receives tool_choice: "required".
-                let plain = provider.can_close_thinking();
-                thinking_closed = plain;
-                let required = provider.can_require_call();
-                require_call_next = required;
-                let fenced = watch.as_ref().map_or(0, DraftWatch::fenced);
-                let kept = plain;
-                self.intervened("draft_stop", json!({"tokens_before": meter.tokens, "reasoning_chars": reasoned.chars().count(), "stops_before": drafts_stopped, "run": run, "fenced": fenced, "next_without_thinking": plain, "next_call_required": required, "reasoning_kept": kept}));
-                if kept {
-                    self.push(Message { role: "assistant".into(), content: Some(written.clone()), reasoning_content: Some(reasoned.clone()), ..Message::default() });
-                    self.push(Message::text("user", draft_stopped_note_kept(drafts_stopped, required)));
-                } else {
-                    // (what it had reasoned, which the conversation goes on without, is kept with it, under its encryption: for a later look at where it could have been stopped)
-                    if let Some(session) = self.session.as_mut() {
-                        let _ = session.keep_stopped(&req_id, &reasoned);
-                    }
-                    // (what is on the screen is in the conversation: it would otherwise be gone when the session is opened again, and unknown to the model)
-                    self.keep_written(&written);
-                    self.push(Message::text("user", draft_stopped_note(&reasoned, drafts_stopped, watch.as_ref().map(DraftWatch::began_at), required)));
-                }
-                drafts_stopped += 1;
-                self.emit(Event::AssistantEnded);
-                continue;
-            }
             let mut completion = match result {
                 Ok(completion) => completion,
                 Err(LlmError::Cancelled) => {
@@ -3482,10 +3055,6 @@ impl Agent {
                     completion.reasoning.push_str(&thought);
                 }
             }
-            // (one request with its thinking closed after a stop: the reasoning it stopped is in the conversation, and a second whole draft is stopped again by
-            // LONG_DRAFT_LINES. Kept closed until a draft's lines were written, as when the reasoning was thrown away, a model writing patch after patch went on so
-            // for 22 to 30 requests and gave no answer.)
-            thinking_closed = false;
             // The model's own limit in the middle of a file: as with a broken connection, what it wrote stays and it goes on.
             if cuts && completion.finish == "length" {
                 if let Some((answer, path, tail)) = cut_answer(&completion.content, &completion.reasoning, &completion.tool_calls, base).filter(|(answer, path, _)| !answer.tool_calls.last().is_some_and(|call| cut_would_lose(&call.function.arguments, path, &self.workspace, &self.bench))) {
@@ -3549,13 +3118,10 @@ impl Agent {
                 }
                 failed_calls = if failures == calls.len() { failed_calls + failures } else { 0 };
                 let edited = std::mem::take(&mut self.edited);
-                // What a command wrote counts as an edit for the calls that look: what they would answer now is not what they did. (Not for what the model wrote: the draft watch is for that.)
+                // What a command wrote counts as an edit for the calls that look: what they would answer now is not what they did.
                 let changed = std::mem::take(&mut self.changed_by_commands);
                 if edited || changed {
                     repeats.clear();
-                }
-                if edited {
-                    wrote = true;
                 }
                 if self.cancelled() {
                     return Ended::Cancelled;
@@ -5326,9 +4892,6 @@ fn edited_paths(tool: &str, arguments: &Value, workspace: &Path) -> Vec<PathBuf>
     paths.retain(|path: &PathBuf| seen.insert(path.clone()));
     paths
 }
-
-#[cfg(test)]
-mod calibration;
 
 #[cfg(test)]
 mod tests {
@@ -7141,125 +6704,30 @@ mod tests {
         assert_eq!(last(2)["role"], "tool", "after 9,500 tokens the work goes on from the tool's result, with no word from the app to end the turn");
     }
 
-    /// A design worked out in many short fenced blocks is a draft once its fenced lines come to as many as a draft's, though no run of them is long; lines it read,
-    /// quoted in a fence, are not counted.
-    #[test]
-    fn many_short_fenced_blocks_are_a_draft_together() {
-        let mut watch = DraftWatch::new(BTreeSet::new(), DRAFT_LINES);
-        let mut reasoned = String::from("Plan the gacha: three tiers, then the reveal.\n");
-        let mut block = 0;
-        while !watch.is_a_draft(&reasoned) {
-            reasoned.push_str(&format!("Then part {block}:\n```js\n"));
-            for line in 0..9 {
-                reasoned.push_str(&format!("const part{block}_{line} = make({block}, {line});\n"));
-            }
-            // (more than PROSE_BETWEEN lines of thought between blocks: each block is a run of its own)
-            reasoned.push_str("```\nThat settles it.\nThe reveal comes after.\nNow the next piece.\n\n");
-            block += 1;
-            assert!(block < 40, "never a draft: {} fenced lines", watch.fenced());
-        }
-        assert!(watch.stats() < DRAFT_LINES, "no run is long: {}", watch.stats());
-        assert!(watch.fenced() >= DRAFT_LINES && watch.fenced() < DRAFT_LINES + 10, "{}", watch.fenced());
-        assert_eq!(&reasoned[watch.began_at()..watch.began_at() + 5], "```js", "the draft begins at the first fence");
-        // (what it was shown, quoted in fences, is not its own)
-        let read: String = (0..200).map(|at| format!("let shown_value_{at} = read_it({at});\n")).collect();
-        let shown = lines_shown(&[Message::tool_result("r", read.lines().enumerate().map(|(at, line)| format!("{}|{line}\n", at + 1)).collect::<String>())]);
-        let mut quoting = DraftWatch::new(shown, DRAFT_LINES);
-        let quoted = format!("It says:\n```\n{read}```\n");
-        assert!(!quoting.is_a_draft(&quoted), "{} fenced lines of its own", quoting.fenced());
-    }
-
-    #[test]
-    fn what_goes_back_after_a_draft_is_what_it_had_decided_and_to_write() {
-        let note = draft_stopped_note("A single page with sliders.\n```\nvoid main() {}\n```\nAnd then\n```\nmore", 0, None, false);
-        assert!(note.contains("A single page with sliders."), "{note}");
-        assert!(!note.contains("void main"), "{note}");
-        // (it is told to write from the first line, and where: a new file, a file that is there, or the answer where no file is to be changed. The watch is off where the
-        // person asked for nothing to be changed, so a review is not told to make a file.)
-        assert!(note.contains("Write the code now, from its first line") && note.contains("create_file") && note.contains("apply_patch"), "{note}");
-        assert!(note.contains("in your answer if no file is to be changed") && note.contains("Decide the rest of the design in the file"), "{note}");
-        assert!(!note.contains("Decide nothing more"), "it may be in the middle of ranking what it found: {note}");
-        assert!(prompt::is_nudge(&note), "not shown as something the person said");
-        assert!(draft_stopped_note(&"x".repeat(9000), 0, None, false).len() < 3000);
-        let again = draft_stopped_note("Sliders, then.\n```\nvoid", 1, None, false);
-        assert!(again.contains("Sliders, then.") && again.contains("Write the code now") && !again.contains("void") && !again.contains("tool call"), "{again}");
-        assert!(prompt::is_nudge(&again));
-        let nothing_before = draft_stopped_note("```\nvoid", 1, None, false);
-        assert!(nothing_before.contains("Write the code now") && !nothing_before.contains("is here"), "{nothing_before}");
-        let unfenced = draft_stopped_note("Sum of four sines, with a buoy.\nLet me code:\nfloat wave(vec2 p) {\n  return 0.0;\n}\n", 0, None, false);
-        assert!(unfenced.contains("with a buoy") && unfenced.contains("Let me code") && !unfenced.contains("float wave"), "{unfenced}");
-        // (where the draft began is known: all it had thought before that goes back, whatever code-like lines it had in it, as a review has)
-        let analysis = "First, `f()` returns early;\nSecond, the loop ends here {\nThird, ranked.\n```\nlet a = 1;\n";
-        let began = analysis.find("```").unwrap();
-        let from_there = draft_stopped_note(analysis, 0, Some(began), false);
-        assert!(from_there.contains("Third, ranked.") && from_there.contains("the loop ends here {") && !from_there.contains("let a = 1;"), "{from_there}");
-    }
-
-    #[test]
-    fn code_in_reasoning_is_told_from_sentences_in_either_language() {
-        for code in ["float h = 0.0;", "  if (x) {", "}", "}, 100);", "#define WAVE(a) a", "</div>", "/* note */"] {
-            assert!(is_code_line(code), "{code}");
-        }
-        for sentence in ["Let me write the file.", "波の高さを変えられるようにする。", "Fragment: base water color, fresnel, specular", "", "uses a Map (id -> item)"] {
-            assert!(!is_code_line(sentence), "{sentence}");
-        }
-    }
-
-    /// A shader drafted with no fence: a real wave job thought on for 3,600 characters more after what is stopped here.
-    #[test]
-    fn a_draft_with_no_fence_is_stopped_too_and_goes_on_from_what_was_decided() {
-        // (a server that is sent its reasoning back keeps it in the conversation; one that is not is given what was decided in the note, the code left out)
-        for replays in [true, false] {
-            let dir = crate::in_container::tempdir().unwrap();
-            let (mut client, bodies, _, _went) = thinking_server(0, vec![text_answer("written")]);
-            client.replay_reasoning = replays;
-            let run = run_agent(dir.path(), client, Mode::Default);
-            run.handle.commands.send(Command::Send("write it".into())).unwrap();
-            let (log, cancelled) = until_end(&run, Decision::Reject);
-            assert!(!cancelled && log.last().unwrap() == "content:written", "{log:?}");
-            let bodies = bodies.lock().unwrap();
-            let messages = bodies[1]["messages"].as_array().unwrap();
-            let last = messages.last().unwrap()["content"].as_str().unwrap().to_string();
-            if replays {
-                assert!(messages[messages.len() - 2]["reasoning_content"].as_str().unwrap().contains("float h") && last.contains("Your reasoning so far is above"), "{last}");
-            } else {
-                assert!(last.contains("A page with sliders.") && !last.contains("float h"), "{last}");
-                assert!(!messages.iter().any(|message| message["role"] == "assistant"), "what was cut is not in what goes back");
-            }
-        }
-    }
-
     /// One piece of an answer's stream, as a chunk of SSE.
     fn chunk(delta: Value) -> Vec<u8> {
         let event = format!("data: {}\n\n", serde_json::json!({"choices": [{"delta": delta}]}));
         format!("{:x}\r\n{event}\r\n", event.len()).into_bytes()
     }
 
-    /// A server that streams thinking until its client has gone, with `fences` of them at its start, and says when that was; each next request is told `then`. Keeps the bodies it was sent, and when each came.
-    fn thinking_server(fences: usize, then: Vec<String>) -> (Client, Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<Instant>>>, Receiver<Instant>) {
+    /// A server that streams thinking until its client closes the connection, and says when that was.
+    fn thinking_server() -> (Client, Receiver<Instant>) {
         let listener = crate::http::tests::scripted_listener();
         let port = listener.local_addr().unwrap().port();
-        let (bodies, arrived) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
-        let (kept, came) = (bodies.clone(), arrived.clone());
         let (gone, went) = channel();
         std::thread::spawn(move || {
-            let read_body = |stream: &mut std::net::TcpStream| {
-                let (mut request, mut block) = (Vec::new(), [0u8; 65536]);
-                loop {
-                    let count = stream.read(&mut block).unwrap();
-                    request.extend_from_slice(&block[..count]);
-                    let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
-                    let head = String::from_utf8_lossy(&request[..at]).to_lowercase();
-                    let length: usize = head.lines().find_map(|line| line.strip_prefix("content-length: ")?.parse().ok()).unwrap_or(0);
-                    if request.len() >= at + 4 + length {
-                        return serde_json::from_slice::<Value>(&request[at + 4..at + 4 + length]).unwrap();
-                    }
-                }
-            };
             let (mut first, _) = listener.accept().unwrap();
-            let body = read_body(&mut first);
-            kept.lock().unwrap().push(body);
-            came.lock().unwrap().push(Instant::now());
+            let (mut request, mut block) = (Vec::new(), [0u8; 65536]);
+            loop {
+                let count = first.read(&mut block).unwrap();
+                request.extend_from_slice(&block[..count]);
+                let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&request[..at]).to_lowercase();
+                let length: usize = head.lines().find_map(|line| line.strip_prefix("content-length: ")?.parse().ok()).unwrap_or(0);
+                if request.len() >= at + 4 + length {
+                    break;
+                }
+            }
             let _ = first.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
             let mut reader = first.try_clone().unwrap();
             let told = gone.clone();
@@ -7269,99 +6737,18 @@ mod tests {
                 let _ = told.send(Instant::now());
             });
             let _ = first.write_all(&chunk(serde_json::json!({"reasoning_content": "A page with sliders.\n"})));
-            // (the draft, DRAFT_LINES lines and a few more, in as many blocks as there are `fences`, with a line of words between)
-            for block in 0..fences {
-                let _ = first.write_all(&chunk(serde_json::json!({"reasoning_content": if block == 0 { "```\n" } else { "Then:\n```\n" }})));
-                for _ in 0..DRAFT_LINES / fences + 1 {
-                    let _ = first.write_all(&chunk(serde_json::json!({"reasoning_content": "float h = 0.0;\n"})));
-                }
-                let _ = first.write_all(&chunk(serde_json::json!({"reasoning_content": "```\n"})));
-            }
-            // (with no fences, and something to answer when it asks again: it drafts all the same, in lines)
-            if fences == 0 && !then.is_empty() {
-                for _ in 0..DRAFT_LINES {
-                    let _ = first.write_all(&chunk(serde_json::json!({"reasoning_content": "float h = 0.0;\n"})));
-                }
-            }
-            // As a model goes on at some 40 tokens a second, into a socket no one has told it has gone.
             while first.write_all(&chunk(serde_json::json!({"reasoning_content": " word"}))).is_ok() {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let _ = gone.send(Instant::now());
-            for script in then {
-                let (mut stream, _) = listener.accept().unwrap();
-                let body = read_body(&mut stream);
-                kept.lock().unwrap().push(body);
-                came.lock().unwrap().push(Instant::now());
-                stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{script}", script.len()).as_bytes()).unwrap();
-                let mut block = [0u8; 4096];
-                while matches!(stream.read(&mut block), Ok(count) if count > 0) {}
-            }
         });
-        (Client::new(&format!("http://127.0.0.1:{port}/v1"), None).unwrap(), bodies, arrived, went)
-    }
-
-    /// The real run: the engine went on for 30 s into a connection the app had stopped reading, and its next request waited behind that.
-    #[test]
-    fn a_stopped_draft_closes_its_connection_before_it_asks_again() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let (client, bodies, arrived, went) = thinking_server(3, vec![text_answer("written")]);
-        let run = run_agent(dir.path(), client, Mode::Default);
-        run.handle.commands.send(Command::Send("write it".into())).unwrap();
-        let (log, cancelled) = until_end(&run, Decision::Reject);
-        assert!(!cancelled && log.last().unwrap() == "content:written", "{log:?}");
-        let closed = went.recv_timeout(Duration::from_secs(5)).expect("the server hears of it");
-        let next = arrived.lock().unwrap()[1];
-        let late = closed.saturating_duration_since(next);
-        eprintln!("the first connection was heard to close {} ms after the next request came", late.as_millis());
-        assert!(late < Duration::from_millis(100), "{late:?}");
-        let bodies = bodies.lock().unwrap();
-        let (first, second) = (bodies[0]["messages"].as_array().unwrap(), bodies[1]["messages"].as_array().unwrap());
-        assert_eq!(second[..first.len()], first[..], "the same prefix to the byte");
-        assert!(second[first.len()]["reasoning_content"].as_str().unwrap().contains("A page with sliders."));
-        assert_eq!(bodies[1].get("reasoning_effort"), bodies[0].get("reasoning_effort"));
-        // What it had reasoned is in the conversation (and so needs no line of its own), and the stopped request's line says where its fenced lines came to each mark.
-        let files: Vec<PathBuf> = std::fs::read_dir(run._sessions.path()).unwrap().flatten().map(|entry| entry.path()).collect();
-        let session = files.iter().find(|path| path.to_string_lossy().ends_with(".jsonl") && !path.to_string_lossy().ends_with(".trajectory.jsonl")).unwrap();
-        assert!(crate::session::stopped_of(session).is_empty());
-        assert!(crate::session::read(session).unwrap().iter().any(|message| message.reasoning_content.as_deref().is_some_and(|said| said.starts_with("A page with sliders.\n```\nfloat h = 0.0;"))));
-        let trajectory = std::fs::read_to_string(files.iter().find(|path| path.to_string_lossy().ends_with(".trajectory.jsonl")).unwrap()).unwrap();
-        let line: Value = trajectory.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).find(|line| line["end"] == "stopped_app:draft_stop").unwrap();
-        let marks: Vec<&str> = line["draft_marks"].as_array().unwrap().iter().map(|mark| mark["at"].as_str().unwrap()).collect();
-        assert_eq!(marks, ["fenced_40", "fenced_60", "fenced_80"], "{line}");
-        assert!(line["draft_marks"][0]["chars"].as_u64().unwrap() > 0 && line["draft_marks"][0]["s"].is_number(), "{line}");
-    }
-
-    /// The marks of a reasoning: where its fenced lines of its own came to 40, 60 and 80, and the first line that says the code is written now, each where its line
-    /// begins; the lines it quotes are none of them.
-    #[test]
-    fn a_reasoning_is_marked_where_it_says_it_writes_and_where_its_fenced_lines_come_to() {
-        let mut watch = DraftWatch::new(lines_shown(&[Message::tool_result("r", "1|let shown = 1;\n".to_string())]), DRAFT_LINES);
-        let mut reasoned = String::from("The page needs a grid.\nLet me write the code now.\n```\n");
-        let announced = "The page needs a grid.\n".len();
-        reasoned.push_str("let shown = 1;\n");
-        let fence = reasoned.len();
-        for line in 0..85 {
-            reasoned.push_str(&format!("let x{line} = {line};\n"));
-        }
-        reasoned.push_str("```\n");
-        assert!(!watch.is_a_draft(&reasoned));
-        watch.stamp(Duration::from_millis(1500));
-        let marks = watch.marks_of(&reasoned).unwrap();
-        let at = |which: usize| (marks[which]["at"].as_str().unwrap().to_string(), marks[which]["chars"].as_u64().unwrap() as usize);
-        assert_eq!(at(0), ("announced".to_string(), announced));
-        let fortieth = fence + (0..39).map(|line| format!("let x{line} = {line};\n").len()).sum::<usize>();
-        assert_eq!(at(1), ("fenced_40".to_string(), fortieth), "the quoted line is not counted");
-        assert_eq!(marks.as_array().unwrap().len(), 4);
-        assert_eq!(marks[3]["at"], "fenced_80");
-        assert_eq!(marks[0]["s"], 1.5);
-        assert!(DraftWatch::new(BTreeSet::new(), DRAFT_LINES).marks_of("no code here\n").is_none());
+        (Client::new(&format!("http://127.0.0.1:{port}/v1"), None).unwrap(), went)
     }
 
     #[test]
     fn the_persons_stop_closes_the_connection_at_once() {
         let dir = crate::in_container::tempdir().unwrap();
-        let (client, _, _, went) = thinking_server(0, Vec::new());
+        let (client, went) = thinking_server();
         let run = run_agent(dir.path(), client, Mode::Default);
         run.handle.commands.send(Command::Send("go on".into())).unwrap();
         loop {
@@ -7458,29 +6845,6 @@ mod tests {
         assert_eq!(bodies.lock().unwrap().len(), 1, "not a Japanese conversation");
     }
 
-    /// The person's Stop reaches a stream's own flag while it runs; what the app sets on that flag never reaches the person's, so a Stop
-    /// pressed as the app stopped a draft is still there after.
-    #[test]
-    fn the_persons_stop_reaches_the_stream_and_the_apps_does_not_reach_the_person() {
-        let (person, halt) = (AtomicBool::new(false), AtomicBool::new(false));
-        let seen = with_the_persons_stop(&person, &halt, || {
-            halt.store(true, Ordering::Relaxed);
-            std::thread::sleep(Duration::from_millis(60));
-            person.load(Ordering::Relaxed)
-        });
-        assert!(!seen && !person.load(Ordering::Relaxed));
-        let halt = AtomicBool::new(false);
-        let began = Instant::now();
-        with_the_persons_stop(&person, &halt, || {
-            person.store(true, Ordering::Relaxed);
-            while !halt.load(Ordering::Relaxed) && began.elapsed() < Duration::from_secs(2) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        });
-        assert!(halt.load(Ordering::Relaxed) && began.elapsed() < Duration::from_millis(500), "{:?}", began.elapsed());
-        assert!(person.load(Ordering::Relaxed), "the person's stays");
-    }
-
     /// A connection that broke while the model was making a call: what it wrote stays, and it is told the call was not made.
     #[test]
     fn calls_begun_when_the_connection_broke_are_said_not_to_have_been_made() {
@@ -7499,20 +6863,6 @@ mod tests {
         let said = bodies[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
         assert!(said.contains("(create_file) were not made") && prompt::is_nudge(&said), "{said}");
         assert!(!dir.path().join("a.txt").exists());
-    }
-
-    /// A stop that met a failure on the way must not read as the person's: the turn goes on as after any failure.
-    #[test]
-    fn a_draft_stopped_as_the_server_fails_does_not_end_the_turn_as_stopped() {
-        let dir = crate::in_container::tempdir().unwrap();
-        // (a body that ends with no end to the answer: a server gone, which is asked again)
-        let script = format!("data: {}\n\n", serde_json::json!({"choices": [{"delta": {"reasoning_content": "```\na\n```\n```"}}]}));
-        let (client, bodies) = server(vec![script, text_answer("whole")]);
-        let run = run_agent(dir.path(), client, Mode::Default);
-        run.handle.commands.send(Command::Send("go".into())).unwrap();
-        let (log, cancelled) = until_end(&run, Decision::Reject);
-        assert!(!cancelled && log.last().unwrap() == "content:whole", "{log:?}");
-        assert_eq!(bodies.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -8017,14 +7367,6 @@ mod tests {
         assert!(!still_unchecked(false, &[call("create_file", r#"{"path":"Cargo.lock"}"#), call("create_file", r#"{"path":"icon.png"}"#)]));
         assert!(!asks_for_a_change("What is the IP address of this machine?"));
         assert!(!asks_for_a_change("Why did this stay unchanged?"));
-        assert!(!draft_stopped_note_kept(0, true).contains("if no file is to be changed"));
-        assert!(draft_stopped_note_kept(0, false).contains("if no file is to be changed"));
-
-        // DraftWatch ignores non-code fences (mermaid/markdown/tables/diagrams).
-        let mut watch = DraftWatch::new(BTreeSet::new(), 5);
-        let non_code = "```mermaid\ngraph TD\nA --> B\nB --> C\nC --> D\nD --> E\nE --> F\n```\n```\n| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n| 7 | 8 |\n```\n";
-        assert!(!watch.is_a_draft(non_code), "tables and mermaid diagrams must not trigger draft_stop");
-        assert_eq!(watch.fenced(), 0);
 
         // note_repeats allows polling a live URL with check_page.
         let mut repeats = HashMap::new();
@@ -9963,406 +9305,26 @@ Body").unwrap();
         vec![piece_of_call(&arguments.to_string(), Some("tool_calls"))]
     }
 
+    /// Long code in reasoning is never interrupted by the harness: the model finishes its own request and issues its tool call.
     #[test]
-    fn code_being_written_in_reasoning_is_stopped_and_it_goes_on_from_what_it_had_decided() {
+    fn long_code_in_reasoning_is_never_stopped() {
         let dir = crate::in_container::tempdir().unwrap();
-        let think = |text: &str| serde_json::json!({"choices": [{"delta": {"reasoning_content": text}}]});
-        let first: Vec<Value> = ["A page with sliders.\n", &fenced(&code_lines(DRAFT_LINES + 5)), "So then."].iter().map(|text| think(text)).chain((0..400).map(|_| think(" more of it"))).collect();
-        let (client, bodies) = trickling_server(vec![first, whole_call(serde_json::json!({"path": "index.html", "content": "x\n"})), vec![serde_json::json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]})]]);
+        let code: String = (1..=260).map(|at| format!("let step_{at} = compute({at}, rate);\n")).collect();
+        let think = serde_json::json!({"choices": [{"delta": {"reasoning_content": format!("Design.\n```js\n{code}```\n{code}")}}]});
+        let mut first = vec![think];
+        first.extend(whole_call(serde_json::json!({"path": "index.html", "content": "x\n"})));
+        let (client, bodies) = trickling_server(vec![
+            first,
+            vec![serde_json::json!({"choices": [{"delta": {"content": "made index.html"}, "finish_reason": "stop"}]})],
+        ]);
         let run = run_agent(dir.path(), client, Mode::AcceptEdits);
         run.handle.commands.send(Command::Send("make a page".into())).unwrap();
         let (log, cancelled) = until_end(&run, Decision::Reject);
-        assert!(!cancelled, "not a stop of the person's: {log:?}");
-        let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 3, "{log:?}");
-        let messages = bodies[1]["messages"].as_array().unwrap();
-        let note = messages.last().unwrap();
-        assert_eq!(note["role"], "user");
-        let said = note["content"].as_str().unwrap();
-        assert!(said.contains("Your reasoning so far is above") && said.contains("write the code now") && !said.contains("let step_"), "{said}");
-        let kept = &messages[messages.len() - 2];
-        assert!(kept["role"] == "assistant" && kept["reasoning_content"].as_str().unwrap().starts_with("A page with sliders."), "what was cut goes back as it was: {kept}");
-        assert!(bodies.iter().all(|body| body["reasoning_effort"] != "none"), "the person's effort stays theirs");
+        assert!(!cancelled, "{log:?}");
+        assert_eq!(bodies.lock().unwrap().len(), 2, "no draft_stop retry request: {log:?}");
         assert!(dir.path().join("index.html").is_file());
-    }
-
-    /// After a first stop, a draft is stopped again at a lower line (`DRAFT_LINES_AFTER_STOP`: shorter than the first stop's, and than a whole file's once
-    /// one is written), and three times in a turn at most: then a draft shorter than a whole page (`WHOLE_PAGE_LINES`) goes through with its call.
-    #[test]
-    fn after_the_first_stop_a_draft_is_stopped_at_a_lower_line_and_three_at_most() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let think = |text: &str| serde_json::json!({"choices": [{"delta": {"reasoning_content": text}}]});
-        let long = |text: String| -> Vec<Value> { std::iter::once(think(&text)).chain((0..400).map(|_| think(" more of it"))).collect() };
-        let mut last = vec![think(&format!("Once more.\n{}", fenced(&code_lines(LONG_DRAFT_LINES + 10))))];
-        last.extend(whole_call(serde_json::json!({"path": "index.html", "content": "x\n"})));
-        // (the second and third: longer than the line after a stop and shorter than a draft the first stop or a written file's is stopped at)
-        let between = DRAFT_LINES_AFTER_STOP + 5;
-        // (the lower of the first stop's two lines is DRAFT_LINES: shorter than it is shorter than a written file's too)
-        const _: () = assert!(DRAFT_LINES < LONG_DRAFT_LINES);
-        assert!(between > DRAFT_LINES_AFTER_STOP && between < DRAFT_LINES);
-        let (client, bodies) = trickling_server(vec![
-            long(format!("Plan.\n{}", fenced(&code_lines(DRAFT_LINES + 2)))),
-            long(format!("Again.\n{}", fenced(&code_lines(between)))),
-            long(format!("And again.\n{}", fenced(&code_lines(between)))),
-            last,
-            vec![serde_json::json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]})],
-        ]);
-        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
-        run.handle.commands.send(Command::Send("make a page".into())).unwrap();
-        let (log, cancelled) = until_end(&run, Decision::Reject);
-        assert!(!cancelled, "{log:?}");
-        let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 5, "three stops, then its call: {log:?}");
-        let notes = bodies[4]["messages"].as_array().unwrap().iter().filter(|message| message["role"] == "user" && message["content"].as_str().is_some_and(|text| text.starts_with(prompt::DRAFT_NOTE))).count();
-        assert_eq!(notes, 3);
-        assert!(dir.path().join("index.html").is_file());
-        let watched: Vec<String> = of_kind(&trajectory_of(&run), "request").iter().map(|line| line["draft_watch"].as_str().unwrap_or("").to_string()).collect();
-        assert_eq!(watched[..4], ["on", "on:after_stop", "on:after_stop", "on:whole_page"], "{watched:?}");
-    }
-
-    /// Past the third stop, a whole page in its reasoning is stopped once more (a real turn's 101,903 characters, 567 s, went unwatched there and were typed
-    /// again with create_file); then nothing is.
-    #[test]
-    fn past_the_third_stop_a_whole_page_is_stopped_once_more_and_then_nothing() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let think = |text: &str| serde_json::json!({"choices": [{"delta": {"reasoning_content": text}}]});
-        let long = |text: String| -> Vec<Value> { std::iter::once(think(&text)).chain((0..400).map(|_| think(" more of it"))).collect() };
-        let between = DRAFT_LINES_AFTER_STOP + 5;
-        const _: () = assert!(WHOLE_PAGE_LINES > LONG_DRAFT_LINES);
-        let mut last = vec![think(&format!("The page again.\n{}", fenced(&code_lines(WHOLE_PAGE_LINES + 10))))];
-        last.extend(whole_call(serde_json::json!({"path": "index.html", "content": "x\n"})));
-        let (client, bodies) = trickling_server(vec![
-            long(format!("Plan.\n{}", fenced(&code_lines(DRAFT_LINES + 2)))),
-            long(format!("Again.\n{}", fenced(&code_lines(between)))),
-            long(format!("And again.\n{}", fenced(&code_lines(between)))),
-            long(format!("The whole page.\n{}", fenced(&code_lines(WHOLE_PAGE_LINES + 10)))),
-            last,
-            vec![serde_json::json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]})],
-        ]);
-        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
-        run.handle.commands.send(Command::Send("make a page".into())).unwrap();
-        let (log, cancelled) = until_end(&run, Decision::Reject);
-        assert!(!cancelled, "{log:?}");
-        let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 6, "four stops, then its call: {log:?}");
-        let notes = bodies[5]["messages"].as_array().unwrap().iter()
-            .filter(|message| message["role"] == "user" && message["content"].as_str().is_some_and(|text| text.starts_with(prompt::DRAFT_NOTE))).count();
-        assert_eq!(notes, 4);
-        assert!(dir.path().join("index.html").is_file());
-        let watched: Vec<String> = of_kind(&trajectory_of(&run), "request").iter().map(|line| line["draft_watch"].as_str().unwrap_or("").to_string()).collect();
-        assert_eq!(watched[..5], ["on", "on:after_stop", "on:after_stop", "on:whole_page", "off:stopped_most"], "{watched:?}");
-    }
-
-    /// Once a file is written, a whole file in its reasoning is still stopped (a real one, 101,903 characters and 567 s, was written again with create_file);
-    /// the plan of an edit, shorter, is left alone (`code_in_its_reasoning_after_a_file_is_written_is_planning_an_edit_and_left_alone`).
-    #[test]
-    fn a_whole_file_in_its_reasoning_after_a_file_is_written_is_stopped() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let think = |text: &str| serde_json::json!({"choices": [{"delta": {"reasoning_content": text}}]});
-        let draft: Vec<Value> = std::iter::once(think(&format!("The second page.\n{}", fenced(&code_lines(LONG_DRAFT_LINES + 10))))).chain((0..400).map(|_| think(" more of it"))).collect();
-        let (client, bodies) = trickling_server(vec![
-            whole_call(serde_json::json!({"path": "index.html", "content": "x\n"})),
-            draft,
-            whole_call(serde_json::json!({"path": "second.html", "content": "y\n"})),
-            // (an answer that names the files it made: one that does not is asked about them, in a request this server has no answer for)
-            vec![serde_json::json!({"choices": [{"delta": {"content": "made index.html and second.html"}, "finish_reason": "stop"}]})],
-        ]);
-        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
-        run.handle.commands.send(Command::Send("make two pages".into())).unwrap();
-        let (log, cancelled) = until_end(&run, Decision::Reject);
-        assert!(!cancelled, "{log:?}");
-        let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 4, "{log:?}");
-        assert!(bodies[2]["messages"].as_array().unwrap().iter().any(|message| message["content"].as_str().is_some_and(|text| text.starts_with(prompt::DRAFT_NOTE))));
-        assert!(dir.path().join("second.html").is_file());
-    }
-
-    /// After a stop, a draft shorter than the line after a stop (`DRAFT_LINES_AFTER_STOP`) is left to go on, and its call goes through.
-    #[test]
-    fn after_a_stop_a_draft_below_its_line_is_left_to_write() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let think = |text: &str| serde_json::json!({"choices": [{"delta": {"reasoning_content": text}}]});
-        let long = |start: Vec<String>| -> Vec<Value> { start.iter().map(|text| think(text)).chain((0..400).map(|_| think(" more of it"))).collect() };
-        // (drafting again, a few lines short of the line after a stop, and then its call)
-        let mut again = vec![think(&format!("Again.\n{}", fenced(&code_lines(DRAFT_LINES_AFTER_STOP - 5))))];
-        again.extend(whole_call(serde_json::json!({"path": "index.html", "content": "x\n"})));
-        let (client, bodies) = trickling_server(vec![
-            long(vec!["Plan.\n".to_string(), fenced(&code_lines(DRAFT_LINES + 2))]),
-            again,
-            vec![serde_json::json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]})],
-        ]);
-        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
-        run.handle.commands.send(Command::Send("make a page".into())).unwrap();
-        let (log, cancelled) = until_end(&run, Decision::Reject);
-        assert!(!cancelled, "{log:?}");
-        let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 3, "one note, then its call goes through: {log:?}");
-        let notes = bodies[2]["messages"].as_array().unwrap().iter().filter(|message| message["role"] == "user" && message["content"].as_str().is_some_and(|text| text.starts_with(prompt::DRAFT_NOTE))).count();
-        assert_eq!(notes, 1);
-        assert!(dir.path().join("index.html").is_file());
-        assert!(bodies.iter().all(|body| body.get("reasoning_effort") == bodies[0].get("reasoning_effort")));
-    }
-
-    #[test]
-    fn code_in_its_reasoning_after_a_file_is_written_is_planning_an_edit_and_left_alone() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let think = |text: &str| serde_json::json!({"choices": [{"delta": {"reasoning_content": text}}]});
-        let mut edit = vec![think(&format!("Now the colour.\n{}", fenced(&code_lines(DRAFT_LINES + 10))))];
-        edit.extend(whole_call(serde_json::json!({"path": "second.html", "content": "y\n"})));
-        let (client, bodies) = trickling_server(vec![
-            whole_call(serde_json::json!({"path": "index.html", "content": "x\n"})),
-            edit,
-            // (an answer that names the files it made: one that does not is asked about them, in a request this server has no answer for)
-            vec![serde_json::json!({"choices": [{"delta": {"content": "made index.html and second.html"}, "finish_reason": "stop"}]})],
-        ]);
-        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
-        run.handle.commands.send(Command::Send("make a page".into())).unwrap();
-        let (log, cancelled) = until_end(&run, Decision::Reject);
-        assert!(!cancelled, "{log:?}");
-        let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 3, "{log:?}");
-        assert!(!bodies[2]["messages"].as_array().unwrap().iter().any(|message| message["content"].as_str().is_some_and(|text| text.starts_with(prompt::DRAFT_NOTE))));
-        assert!(dir.path().join("second.html").is_file());
-    }
-
-    /// A turn whose reasoning is a draft as long as a draft is: how many requests it took, and whether the app's note was in the last.
-    fn drafts_for(asked: &str, mode: Mode) -> (usize, bool, Vec<Value>) {
-        drafts_served(asked, mode, None)
-    }
-
-    /// [`drafts_for`], the server saying it runs `served`.
-    fn drafts_served(asked: &str, mode: Mode, served: Option<&str>) -> (usize, bool, Vec<Value>) {
-        let dir = crate::in_container::tempdir().unwrap();
-        let think = |text: &str| serde_json::json!({"choices": [{"delta": {"reasoning_content": text}}]});
-        let draft = format!("Tracing it.\n{}", fenced(&code_lines(DRAFT_LINES + 20)));
-        let first: Vec<Value> = std::iter::once(think(&draft)).chain((0..60).map(|_| think(" more of it"))).chain([serde_json::json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]})]).collect();
-        let (client, bodies) = trickling_server(vec![first, vec![serde_json::json!({"choices": [{"delta": {"content": "written"}, "finish_reason": "stop"}]})]]);
-        let run = run_agent(dir.path(), client, mode);
-        if let Some(served) = served {
-            run.handle.commands.send(Command::ServedModel(Some(served.into()))).unwrap();
-        }
-        run.handle.commands.send(Command::Send(asked.into())).unwrap();
-        let (log, cancelled) = until_end(&run, Decision::Reject);
-        assert!(!cancelled, "{log:?}");
-        let bodies = bodies.lock().unwrap();
-        let noted = bodies.last().unwrap()["messages"].as_array().unwrap().iter().any(|message| message["role"] == "user" && message["content"].as_str().is_some_and(|text| text.starts_with(prompt::DRAFT_NOTE)));
         let lines = trajectory_of(&run);
-        (bodies.len(), noted, lines)
-    }
-
-    /// The real finds: a review of three files, where the person wrote 「ファイルは変更しないでください」, was stopped four times in the sessions, at 4,900 to 22,800 tokens each, and reasoned
-    /// 20,000 to 30,000 tokens again after each; the stop is for a file typed twice, and there is no file.
-    #[test]
-    fn a_draft_in_a_turn_where_the_person_said_to_change_no_file_is_not_stopped() {
-        let (requests, noted, lines) = drafts_for("crates/dogmind-app/src/rtf.rs を調べて、重要な問題を報告してください。ファイルは変更しないでください。", Mode::AcceptEdits);
-        assert_eq!((requests, noted), (1, false), "one request, to its end");
-        assert!(of_kind(&lines, "intervention").iter().all(|line| line["what"] == "turn_read_only"), "the turn is read-only, and nothing else stepped in");
-        assert_eq!(of_kind(&lines, "request")[0]["draft_watch"], "off:no_change_asked", "and the record says why it was not watched");
-        let (requests, noted, _) = drafts_for("Review this and report. Do not change any files.", Mode::AcceptEdits);
-        assert_eq!((requests, noted), (1, false));
-        // Plan mode changes nothing either.
-        let (requests, noted, lines) = drafts_for("work out how to add a page", Mode::Plan);
-        assert_eq!((requests, noted), (1, false));
-        assert_eq!(of_kind(&lines, "request")[0]["draft_watch"], "off:no_change_asked");
-        // And one that may change a file is watched, and stopped, as it was.
-        let (requests, noted, lines) = drafts_for("ToDo のページを index.html に作って", Mode::AcceptEdits);
-        assert_eq!((requests, noted), (2, true));
-        assert_eq!(of_kind(&lines, "request")[0]["draft_watch"], "on");
-        assert_eq!(of_kind(&lines, "intervention")[0]["kind"], "draft_stop");
-    }
-
-    /// The owner's session with Inkling-2-Mini on a server named "Straydog": stopped three times, each followed by a Blender tool for an HTML page; left alone
-    /// the fourth time, it wrote the page whole and right.
-    #[test]
-    fn inkling_writing_its_program_in_its_reasoning_is_left_to_write_it() {
-        let (requests, noted, lines) = drafts_served("ToDo のページを index.html に作って", Mode::AcceptEdits, Some("Inkling-2-Mini"));
-        assert_eq!((requests, noted), (1, false), "one request, to its end, and no note");
         assert!(of_kind(&lines, "intervention").iter().all(|line| line["kind"] != "draft_stop"), "{lines:?}");
-        assert_eq!(of_kind(&lines, "request")[0]["draft_watch"], "off:model", "and the record says why it was not watched");
-        // Another model the same server runs is watched as before, and so is the connection's own name with nothing served said.
-        let (requests, noted, lines) = drafts_served("ToDo のページを index.html に作って", Mode::AcceptEdits, Some("Qwen4-35B-A3B"));
-        assert_eq!((requests, noted), (2, true));
-        assert_eq!(of_kind(&lines, "intervention")[0]["kind"], "draft_stop");
-        assert!(stops_drafts("Straydog") && stops_drafts("Qwen3.8-Flash-Next") && !stops_drafts("Inkling-2-Mini-Unsloth-UD-Q8_K_XL"));
-    }
-
-    #[test]
-    fn a_draft_a_little_short_of_a_draft_is_left_to_go_on_where_a_file_may_change() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let think = |text: &str| serde_json::json!({"choices": [{"delta": {"reasoning_content": text}}]});
-        // (what the review that was stopped at 40 had: code it re-types to trace it, in a run, and then its words)
-        let first = vec![think(&format!("Tracing it.\n{}", code_lines(DRAFT_LINES - 1))), think("\nSo the loop ends."), serde_json::json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]})];
-        let (client, bodies) = trickling_server(vec![first]);
-        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
-        run.handle.commands.send(Command::Send("make a page".into())).unwrap();
-        until_end(&run, Decision::Reject);
-        assert_eq!(bodies.lock().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn one_small_snippet_in_reasoning_is_left_alone() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let think = serde_json::json!({"choices": [{"delta": {"reasoning_content": "Is it this?\n```\nlet a = 1;\n```\nYes."}}]});
-        let (client, bodies) = trickling_server(vec![vec![think, serde_json::json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]})]]);
-        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
-        run.handle.commands.send(Command::Send("a question".into())).unwrap();
-        let (log, cancelled) = until_end(&run, Decision::Reject);
-        assert!(!cancelled, "{log:?}");
-        assert_eq!(bodies.lock().unwrap().len(), 1, "{log:?}");
-    }
-
-    /// `lines` lines of code of its own, one after the other, as a draft is.
-    fn code_lines(lines: usize) -> String {
-        (1..=lines).map(|at| format!("let step_{at} = compute({at}, rate);\n")).collect()
-    }
-
-    fn fenced(inside: &str) -> String {
-        format!("```\n{inside}```\n")
-    }
-
-    fn thought(text: &str) -> Value {
-        serde_json::json!({"choices": [{"delta": {"reasoning_content": text}}]})
-    }
-
-    /// `totals.rs` as `read_file` shows it: a function of as many lines of code as a draft is, and a few more.
-    fn totals_rs() -> String {
-        let lines: String = (1..=DRAFT_LINES + 4).map(|at| format!("    let total_{at} = prices.iter().map(|price| price * {at}.0).sum::<f64>();\n")).collect();
-        format!("fn totals(prices: &[f64]) {{\n{lines}}}\n")
-    }
-
-    /// Lines `from` to `to` of that function, as a model says them over: not indented as they are.
-    fn lines_of_totals(from: usize, to: usize) -> String {
-        (from..=to).map(|at| format!("  let total_{at} = prices.iter().map(|price| price * {at}.0).sum::<f64>();\n")).collect()
-    }
-
-    /// Lines of code that are in no file it read.
-    fn lines_of_its_own(from: usize, to: usize) -> String {
-        (from..=to).map(|at| format!("  let doubled_{at} = prices.iter().map(|price| price * {at}.0 + 1.0).sum::<f64>();\n")).collect()
-    }
-
-    /// A model reads `totals.rs`, and its next answer says `thinking`, goes on a while as a model does, and ends. A third answer is there for the note if it is stopped.
-    /// Gives the number of requests it made, and the number of draft notes in the last.
-    fn after_reading_it_thinks(thinking: Vec<Value>) -> (usize, usize) {
-        let dir = crate::in_container::tempdir().unwrap();
-        std::fs::write(dir.path().join("totals.rs"), totals_rs()).unwrap();
-        let done = serde_json::json!({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]});
-        let read = vec![serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "r", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"totals.rs\"}"}}]}, "finish_reason": "tool_calls"}]})];
-        let said: Vec<Value> = thinking.into_iter().chain((0..100).map(|_| thought(" more of it"))).chain([done.clone()]).collect();
-        let (client, bodies) = trickling_server(vec![read, said, vec![done]]);
-        let run = run_agent(dir.path(), client, Mode::Default);
-        run.handle.commands.send(Command::Send("what does totals do".into())).unwrap();
-        let (log, cancelled) = until_end(&run, Decision::Reject);
-        assert!(!cancelled, "{log:?}");
-        let bodies = bodies.lock().unwrap();
-        let notes = bodies.last().unwrap()["messages"].as_array().unwrap().iter().filter(|message| message["role"] == "user" && message["content"].as_str().is_some_and(|text| text.starts_with(prompt::DRAFT_NOTE))).count();
-        (bodies.len(), notes)
-    }
-
-    /// The real run: Dogmind read Rust, was asked to change nothing, and quoted lines of it in its reasoning. The app took that for drafting, cut it and told it to write the file.
-    #[test]
-    fn reasoning_that_says_again_lines_it_read_is_not_a_draft() {
-        let quoted = lines_of_totals(1, DRAFT_LINES + 4);
-        assert_eq!(after_reading_it_thinks(vec![thought("The totals are these.\n"), thought(&quoted), thought("}\nSo they add up.")]), (2, 0));
-    }
-
-    #[test]
-    fn as_many_lines_of_its_own_are_still_a_draft() {
-        let own = lines_of_its_own(1, DRAFT_LINES + 4);
-        assert_eq!(after_reading_it_thinks(vec![thought("A function of its own.\n"), thought(&own), thought("}\nSo they add up.")]), (3, 1));
-    }
-
-    #[test]
-    fn a_fenced_block_of_lines_it_read_is_not_counted_and_one_of_code_of_its_own_is() {
-        let third = DRAFT_LINES / 2;
-        let quoted = format!("Here:\n{}And here:\n{}And here:\n{}", fenced(&lines_of_totals(1, third)), fenced(&lines_of_totals(third + 1, 2 * third)), fenced(&lines_of_totals(2 * third + 1, 3 * third)));
-        assert_eq!(after_reading_it_thinks(vec![thought(&quoted)]), (2, 0), "three blocks of what it read");
-        // (a draft in two blocks, with a line of words between them: it is one run)
-        let own = format!("Here:\n{}And here:\n{}", fenced(&lines_of_its_own(1, third)), fenced(&lines_of_its_own(third + 1, 2 * third)));
-        assert_eq!(after_reading_it_thinks(vec![thought(&own)]), (3, 1), "two blocks of its own that make a draft together");
-    }
-
-    /// The text as a stream brings it, in pieces; whether the watch took it for a draft at any point.
-    fn streamed(watch: &mut DraftWatch, text: &str) -> bool {
-        let mut so_far = String::new();
-        for piece in text.as_bytes().chunks(7) {
-            so_far.push_str(std::str::from_utf8(piece).unwrap());
-            if watch.is_a_draft(&so_far) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn watching_totals() -> DraftWatch {
-        DraftWatch::new(lines_shown(&[Message::tool_result("r", totals_rs().lines().enumerate().map(|(at, line)| format!("{}|{line}\n", at + 1)).collect::<String>())]), DRAFT_LINES)
-    }
-
-    #[test]
-    fn what_it_was_shown_is_the_lines_of_results_and_of_the_persons_words_with_and_without_their_numbers() {
-        let messages = [
-            Message::text("user", "[Now: 2026-11-04 13:02]\nmake it return the sum;\nplease"),
-            Message::tool_result("1", "12|    let a = compute(1);\n13|\n14|}\nsrc/a.rs:20:    fn parse(&self) -> Result<Config, Error> {\nC:\\w\\a.rs:5:        let c = compute(3);\n"),
-            Message::text("assistant", "let from_the_model = compute(4);"),
-            Message::text("user", format!("{}You began writing code in your reasoning:\nlet from_a_note = compute(5);", prompt::DRAFT_NOTE)),
-        ];
-        let shown = lines_shown(&messages);
-        for line in ["make it return the sum;", "12|    let a = compute(1);", "let a = compute(1);", "fn parse(&self) -> Result<Config, Error> {", "let c = compute(3);"] {
-            assert!(shown.contains(line), "{line}: {shown:?}");
-        }
-        assert!(!shown.contains("let from_the_model = compute(4);") && !shown.contains("let from_a_note = compute(5);"), "{shown:?}");
-        assert!(shown.iter().all(|line| line.len() >= QUOTE_MIN), "a line too short to say where it came from is not kept: {shown:?}");
-        assert_eq!(after_the_line_number("  7|    x = 1;"), Some("    x = 1;"));
-        assert_eq!(after_the_line_number("C:\\a\\b.rs:12:    x = 1;"), Some("    x = 1;"));
-        assert_eq!(after_the_line_number("let x: u8 = 3;"), None);
-    }
-
-    #[test]
-    fn only_lines_of_code_of_its_own_count_toward_a_draft() {
-        let half = DRAFT_LINES / 2;
-        assert!(streamed(&mut watching_totals(), &format!("A function of its own.\n{}", lines_of_its_own(1, DRAFT_LINES))));
-        assert!(!streamed(&mut watching_totals(), &format!("A function of its own.\n{}", lines_of_its_own(1, DRAFT_LINES - 1))));
-        // (what it read, and says again, is not)
-        assert!(!streamed(&mut watching_totals(), &format!("It reads:\n{}\n", lines_of_totals(1, DRAFT_LINES + 4))));
-        assert!(!streamed(&mut watching_totals(), &format!("{}{}", lines_of_totals(1, half), lines_of_its_own(1, DRAFT_LINES - 1))), "one short of a draft of its own among those it read");
-        assert!(streamed(&mut watching_totals(), &format!("{}{}", lines_of_totals(1, half), lines_of_its_own(1, DRAFT_LINES))));
-        // (a `}` after a line it read is the end of that, and after a line of its own is the end of that)
-        let closed = |lines: String| lines.lines().map(|line| format!("{line}\n}}\n")).collect::<String>();
-        assert!(!streamed(&mut watching_totals(), &closed(lines_of_totals(1, DRAFT_LINES + 2))));
-        assert!(streamed(&mut watching_totals(), &closed(lines_of_its_own(1, half))));
-        assert!(streamed(&mut watching_totals(), &"}\n".repeat(DRAFT_LINES)), "closing braces and nothing else are told from nothing");
-    }
-
-    #[test]
-    fn only_fenced_blocks_with_code_of_its_own_count_toward_a_draft() {
-        let half = DRAFT_LINES / 2;
-        // (what it read, in blocks: no run of its own, whatever the fences)
-        assert!(!streamed(&mut watching_totals(), &format!("{}{}{}", fenced(&lines_of_totals(1, half)), fenced(&lines_of_totals(half + 1, 2 * half)), fenced(&lines_of_totals(2 * half + 1, 3 * half)))));
-        // (a block that is mostly quotes is mostly nothing: what is its own among them is counted, and is a few lines)
-        let mixed = |read: usize, own: usize| fenced(&format!("{}{}", lines_of_totals(1, read), lines_of_its_own(1, own)));
-        assert!(!streamed(&mut watching_totals(), &format!("{}{}{}", mixed(half, 3), mixed(half, 3), mixed(half, 3))));
-        // (inside a fence every line of its own is code, whatever it ends with, and a block half the length of a draft and another that goes on from it make one)
-        assert!(streamed(&mut watching_totals(), &format!("{}And so:\n{}", fenced(&"<li>an item</li>\n".repeat(half)), fenced(&"<li>an item</li>\n".repeat(half)))));
-        assert!(!streamed(&mut watching_totals(), &format!("{}", fenced(&"<li>an item</li>\n".repeat(DRAFT_LINES - 1)))), "one short");
-        // (three lines of words between two parts are the end of a run, and two are not)
-        let part = lines_of_its_own(1, DRAFT_LINES / 2);
-        assert!(streamed(&mut watching_totals(), &format!("{part}One.\nTwo.\n{part}")));
-        assert!(!streamed(&mut watching_totals(), &format!("{part}One.\nTwo.\nThree.\n{part}")));
-        // (blocks with lines too short to tell, as `d`, are code in a fence like the rest)
-        assert!(streamed(&mut watching_totals(), &fenced(&"d\n".repeat(DRAFT_LINES))));
-    }
-
-    #[test]
-    fn a_review_that_thinks_in_code_is_not_a_draft() {
-        // The real runs, written out for the test: code fragments among the sentences, two small fenced one-liners, a signature it recalls, a fix it proposes. Many lines in all, never
-        // a run of a draft's length.
-        let review = "The first problem is in `parse`, which does `let n = line.len();` and then indexes past it.\n\
-            Let me check the other branch:\nif (x) {\n  return;\n}\nThat one is fine; it returns early.\n\
-            A proposed fix:\n```\nlet n = line.len().min(MAX);\n```\nand for the second:\n```\nlet m = list.first()?;\n```\n\
-            What does the signature say? Something like:\nvoid draw(HDC dc, RECT *rc);\nvoid redraw(HDC dc);\nint size(void);\nand it returns zero;\n\
-            Ranking them, the third is the least bad. The second matters more, since `m` is read later {\nwhere it is used,\n}\nso the order is 1, 2, 3.\n";
-        assert!(!streamed(&mut watching_totals(), review));
-        let long: String = std::iter::repeat(review).take(40).collect();
-        assert!(!streamed(&mut watching_totals(), &long), "forty times as much of the same is still not a run");
     }
 
     /// A long `create_file` is written whole, in one call: the app cuts no write that is going on as it should, however long it is.
@@ -11425,10 +10387,9 @@ Body").unwrap();
     }
 
     #[test]
-    fn a_stop_of_the_persons_and_a_stop_of_the_apps_are_recorded_as_each() {
-        // The person's.
+    fn a_stop_of_the_persons_is_recorded() {
         let dir = crate::in_container::tempdir().unwrap();
-        let (client, _, _, _) = thinking_server(0, Vec::new());
+        let (client, _) = thinking_server();
         let run = run_agent(dir.path(), client, Mode::Default);
         run.handle.commands.send(Command::Send("go on".into())).unwrap();
         loop {
@@ -11445,82 +10406,21 @@ Body").unwrap();
         assert!(requests[0]["first_ms"].is_u64() && requests[0]["reasoning_chars"].as_u64().unwrap() > 0);
         assert_eq!(of_kind(&lines, "turn_end")[0]["cancelled"], true);
         assert!(of_kind(&lines, "intervention").is_empty());
-        // The app's: a draft stopped, which goes on in a request that ends as any does, with its thinking closed.
-        let dir = crate::in_container::tempdir().unwrap();
-        let (client, bodies, _, _) = thinking_server(3, vec![text_answer("written")]);
-        let run = run_agent(dir.path(), client, Mode::Default);
-        run.handle.commands.send(Command::Send("write it".into())).unwrap();
-        let (_, cancelled) = until_end(&run, Decision::Reject);
-        assert!(!cancelled);
-        let lines = trajectory_of(&run);
-        let kinds: Vec<&str> = lines.iter().map(|line| line["ev"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["turn_start", "request", "intervention", "request", "turn_end"], "{lines:?}");
-        assert_eq!(lines[1]["end"], "stopped_app:draft_stop");
-        let stop = &lines[2];
-        assert_eq!(stop["kind"], "draft_stop");
-        assert_eq!(stop["req"], lines[1]["req"], "the request it ended");
-        assert!(stop["tokens_before"].as_u64().unwrap() > 0 && stop["run"].as_u64().unwrap() >= DRAFT_LINES as u64, "{stop}");
-        assert_eq!(lines[3]["end"], "stop");
-        assert_eq!(of_kind(&lines, "turn_end")[0]["cancelled"], false);
-        // The draft stopped made no message (nothing was said); the request that went on from it did.
-        assert!(lines[1].get("message").is_none() && lines[3]["message"].is_u64(), "{lines:?}");
-        // That request alone is asked to write without thinking first, and it is recorded so.
-        assert_eq!(stop["next_without_thinking"], true, "{stop}");
-        let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 2);
-        assert!(bodies[0].pointer("/straydog/reasoning").is_none(), "{}", bodies[0]);
-        assert_eq!(bodies[1].pointer("/straydog/reasoning"), Some(&serde_json::json!(false)), "{}", bodies[1]);
     }
 
-    /// A stop whose reasoning the conversation keeps closes the thinking for the next request alone, which is asked to answer with a call; the reasoning stands
-    /// before the note, as the stopped request's message, so that the prompt after it is what the server generated, to the cut.
-    #[test]
-    fn a_stop_keeps_its_reasoning_and_closes_the_thinking_for_one_request() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let program: String = (0..DRAFT_LINES).map(|line| format!("line {line}\n")).collect();
-        let (client, bodies, _, _) = thinking_server(3, vec![
-            call_answer("list_files", serde_json::json!({"path": "."})),
-            call_answer("create_file", serde_json::json!({"path": "b.txt", "content": "b\n"})),
-            call_answer("create_file", serde_json::json!({"path": "c.txt", "content": program})),
-            // (an answer that names the files it made: one that does not is asked about them, in a request this server has no answer for, and the turn then
-            // ended only as fast as that request failed)
-            text_answer("wrote b.txt and c.txt"),
-        ]);
-        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
-        run.handle.commands.send(Command::Send("write it".into())).unwrap();
-        let (log, cancelled) = until_end(&run, Decision::Approve);
-        assert!(!cancelled);
-        assert_eq!(log.last().map(String::as_str), Some("content:wrote b.txt and c.txt"), "the answer ends the turn");
-        assert_eq!(std::fs::read_to_string(dir.path().join("b.txt")).unwrap(), "b\n");
-        let bodies = bodies.lock().unwrap();
-        let closed: Vec<bool> = bodies.iter().map(|body| body.pointer("/straydog/reasoning") == Some(&serde_json::json!(false))).collect();
-        assert_eq!(closed, [false, true, false, false, false], "the draft that was stopped, the one after it, and the rest thinking as any does");
-        // (the first after the stop is to answer with a call, and only it)
-        let required: Vec<bool> = bodies.iter().map(|body| body.get("tool_choice") == Some(&serde_json::json!("required"))).collect();
-        assert_eq!(required, [false, true, false, false, false], "{}", bodies[1]);
-        let (first, second) = (bodies[0]["messages"].as_array().unwrap(), bodies[1]["messages"].as_array().unwrap());
-        assert_eq!(second[..first.len()], first[..], "the same prefix to the byte");
-        let kept = &second[first.len()];
-        assert_eq!(kept["role"], "assistant");
-        assert!(kept["reasoning_content"].as_str().unwrap().starts_with("A page with sliders.\n```\nfloat h = 0.0;"), "{kept}");
-        let note = second.last().unwrap()["content"].as_str().unwrap();
-        assert!(note.contains("Your reasoning so far is above") && !note.contains("A page with sliders."), "{note}");
-    }
-
-    /// With its thinking closed, a model that thinks in its answer and is cut before "</think>" (here by the length) was in the middle of its thinking: what it
-    /// wrote is shown and kept as thinking, never as its answer, and the request after it reads none of it as said.
+    /// Thinking opened in the answer's text and cut before "</think>" (here by the length) stays thinking: never shown or kept as the answer.
     #[test]
     fn thinking_in_the_answer_cut_before_its_mark_is_thinking() {
         let dir = crate::in_container::tempdir().unwrap();
-        let cut = sse(&[serde_json::json!({"choices": [{"delta": {"content": "the layout, the colours, the cards"}, "finish_reason": "length"}]})]);
-        let (client, bodies, _, _) = thinking_server(3, vec![cut, text_answer("on it")]);
+        let cut = sse(&[serde_json::json!({"choices": [{"delta": {"content": "<think>the layout, the colours, the cards"}, "finish_reason": "length"}]})]);
+        let (client, bodies) = server(vec![cut, text_answer("on it")]);
         let run = run_agent(dir.path(), client, Mode::AcceptEdits);
         run.handle.commands.send(Command::Send("write it".into())).unwrap();
         let (log, _) = until_end(&run, Decision::Approve);
         assert!(!log.iter().any(|line| line.starts_with("content:") && line.contains("the layout")), "{log:?}");
         assert!(log.iter().any(|line| line == "reasoning:the layout, the colours, the cards"), "{log:?}");
         let bodies = bodies.lock().unwrap();
-        let after = serde_json::to_string(&bodies[2]["messages"]).unwrap();
+        let after = serde_json::to_string(&bodies[1]["messages"]).unwrap();
         assert!(!after.contains("\"content\":\"the layout"), "{after}");
         let lines = trajectory_of(&run);
         assert!(of_kind(&lines, "intervention").iter().any(|line| line["kind"] == "thinking_in_text" && line["chars"] == 34), "{lines:?}");
@@ -11550,28 +10450,6 @@ Body").unwrap();
         let bodies = bodies.lock().unwrap();
         let kept = serde_json::to_string(&bodies[1]["messages"]).unwrap();
         assert!(kept.contains("\"content\":\"Done.\"") && !kept.contains("<think>") && !kept.contains("</think>"), "{kept}");
-    }
-
-    /// With its thinking closed, what a model writes before "</think>" in its answer is its thinking: shown as thinking, kept as thinking, and not as its answer;
-    /// an answer with no such mark is shown whole, as it is. A server that refuses `tool_choice: "required"` is sent the same request without it.
-    #[test]
-    fn thinking_written_in_the_answer_before_its_mark_is_thinking() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let (client, bodies, _, _) = thinking_server(3, vec![text_answer("the layout, the colours, the cards</think>The page is ready to write."), text_answer("on it")]);
-        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
-        run.handle.commands.send(Command::Send("write it".into())).unwrap();
-        let (log, _) = until_end(&run, Decision::Approve);
-        let shown: Vec<&String> = log.iter().filter(|line| line.starts_with("content:")).collect();
-        assert_eq!(shown, ["content:The page is ready to write."], "{log:?}");
-        assert!(log.iter().any(|line| line == "reasoning:the layout, the colours, the cards"), "{log:?}");
-        run.handle.commands.send(Command::Send("go on".into())).unwrap();
-        until_end(&run, Decision::Approve);
-        let bodies = bodies.lock().unwrap();
-        let kept = serde_json::to_string(&bodies[2]["messages"]).unwrap();
-        assert!(kept.contains("The page is ready to write.") && !kept.contains("</think>") && !kept.contains("\"content\":\"the layout"), "{kept}");
-        let lines = trajectory_of(&run);
-        assert!(of_kind(&lines, "intervention").iter().any(|line| line["kind"] == "thinking_in_text" && line["chars"] == 34), "{lines:?}");
-        assert_eq!(of_kind(&lines, "intervention").iter().find(|line| line["kind"] == "draft_stop").unwrap()["next_call_required"], true);
     }
 
     /// Files the turn made that its answer does not name are told of once before it ends, to delete those that were only for checking; a file it names is not.
@@ -12087,11 +10965,11 @@ Body").unwrap();
         assert!(sent.iter().all(|name| name.len() <= 64 && name.bytes().all(|byte| (0x21..=0x7e).contains(&byte))));
     }
 
-    /// The reader, on a session this agent has written: a draft stopped, a file approved and a command turned down.
+    /// The reader, on a session this agent has written: a file approved and a command turned down.
     #[test]
     fn the_reader_reads_a_session_the_agent_wrote() {
         let dir = crate::in_container::tempdir().unwrap();
-        let (client, _, _, _) = thinking_server(3, vec![
+        let (client, _) = server(vec![
             sse(&[serde_json::json!({"choices": [{"delta": {"tool_calls": [
                 {"index": 0, "id": "c0", "function": {"name": "create_file", "arguments": serde_json::json!({"path": "page.html", "content": "<p>hi</p>\n"}).to_string()}},
                 {"index": 1, "id": "c1", "function": {"name": "execute_command", "arguments": serde_json::json!({"command": "python page.py"}).to_string()}},
@@ -12104,8 +10982,6 @@ Body").unwrap();
         let session = std::fs::read_dir(run._sessions.path()).unwrap().flatten().map(|entry| entry.path()).find(|path| path.extension().is_some_and(|ext| ext == "jsonl") && !trajectory::is_trajectory(path)).unwrap();
         let said = crate::trajectory_report::report_files(&trajectory::file_of(&session), None).unwrap();
         assert!(said.contains("turn 1: 8 characters, 0 pictures") && said.contains("wall "), "{said}");
-        assert!(said.contains("stopped_app:draft_stop") && said.contains("draft_stop at /1:") && said.contains("before the stop"), "{said}");
-        assert!(said.contains("next: /2 wrote") && said.contains("called create_file, execute_command"), "{said}");
         assert!(said.contains("create_file") && said.contains("page.html") && said.contains("declined_person") && said.contains("python"), "{said}");
         assert!(said.contains("waiting for the person 0.1 s") || said.contains("waiting for the person 0.0 s"), "{said}");
         assert!(said.contains("signs of going round in circles\n  none"), "{said}");
