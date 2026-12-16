@@ -197,7 +197,7 @@ fn environment() -> String {
     }
     let shut = if shut.is_empty() { String::new() } else { format!(" Closed to the sandbox until the user runs /tools, by any path: {}: work without them, and say what /tools would add.", shut.join(", ")) };
     format!(
-        "## Environment\n- Windows. `execute_command` runs cmd.exe in a sandbox, so write cmd syntax. It can write only in the workspace (when that is a whole user folder or drive, only in the project folder its `cwd` names), it cannot read the user's other files except folders the first message names, and it has no network.\n- A file the task itself needs from the web: `curl -sL -o FILE URL`, its URL written out; the user is asked, and can allow that site for the rest of the session. Package installs and remote git ask by themselves; anything else that needs the network sets `network: true`, which asks too.\n- A server a command starts in the background on localhost can be reached from other commands and by `check_page`'s `url`.\n- PowerShell starts at C:\\ in the sandbox and cannot move from there, so give it absolute paths, and `Start-Process` a `-WorkingDirectory`.\n- Stay in the workspace: what the sandbox refuses, it refuses by every route. `outside_sandbox: true` runs a command as the user, and asks them: only for what the user asked to be read or changed outside the workspace, never to check your own work.\n- On PATH, with no need to check: {}.{shut}{lacking}\n\n",
+        "## Environment\n- Windows. `execute_command` runs cmd.exe in a sandbox, so write cmd syntax. It can write only in the workspace (when that is a whole user folder or drive, only in the project folder its `cwd` names), it cannot read the user's other files except folders the first message names, and it has no network.\n- A file the task itself needs from the web: `curl -sL -o FILE URL`, its URL written out; the user is asked, and can allow that site for the rest of the session. Package installs and remote git ask by themselves; anything else that needs the network sets `network: true`, which asks too.\n- A server a command starts in the background on localhost can be reached from other commands and by `check_page`'s `url`.\n- PowerShell starts at C:\\ in the sandbox and cannot move from there, so give it absolute paths, and `Start-Process` a `-WorkingDirectory`.\n- Stay in the workspace: what the sandbox refuses a command, it refuses by every route. Use `read_file`/`list_files` to read non-secret files outside; `outside_sandbox: true` asks the user, only for outside commands they asked for, never to check your work.\n- On PATH, with no need to check: {}.{shut}{lacking}\n\n",
         found.join(", ")
     )
 }
@@ -352,6 +352,8 @@ pub const TOOLS_ADDED: &str = "## Tools Added";
 /// `describe_tools` gives the rest of one when it is used: a game editor's server, its 196 tools told in full twice over, put 44,000 tokens in one message,
 /// and a served DeepSeek took 28 seconds to its first token.
 pub const SERVER_TOOLS_BUDGET: usize = 24_000;
+/// Total character budget across all MCP servers combined before the largest servers fall back to name-only listing (`describe_tools`).
+pub const TOTAL_SERVER_TOOLS_BUDGET: usize = 30_000;
 
 /// The tool that gives what a tool told by name only is, and its arguments.
 pub const DESCRIBE_TOOLS: &str = "describe_tools";
@@ -367,15 +369,28 @@ fn server_named(tool: &serde_json::Value) -> Option<&str> {
     tool.pointer("/function/description")?.as_str()?.strip_prefix("From the MCP server ")?.split_once(". ").map(|(server, _)| server)
 }
 
-/// The tools of these to tell of by name only: all those of each MCP server whose tools, told in full, would pass [`SERVER_TOOLS_BUDGET`].
+/// The tools of these to tell of by name only: all those of each MCP server whose tools, told in full, would pass [`SERVER_TOOLS_BUDGET`],
+/// plus the largest remaining servers whenever the combined size across servers exceeds [`TOTAL_SERVER_TOOLS_BUDGET`].
 pub fn told_by_name(tools: &[serde_json::Value]) -> std::collections::HashSet<String> {
-    let mut sizes: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut sizes: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for tool in tools {
         if let Some(server) = server_named(tool) {
             *sizes.entry(server).or_default() += told_in_full(tool).chars().count();
         }
     }
-    tools.iter().filter(|tool| server_named(tool).is_some_and(|server| sizes[server] > SERVER_TOOLS_BUDGET)).filter_map(|tool| tool.pointer("/function/name")?.as_str().map(str::to_string)).collect()
+    let mut named_servers: std::collections::HashSet<&str> = sizes.iter().filter(|(_, size)| **size > SERVER_TOOLS_BUDGET).map(|(&server, _)| server).collect();
+    let mut kept: Vec<(&str, usize)> = sizes.iter().filter(|(server, _)| !named_servers.contains(*server)).map(|(&s, &n)| (s, n)).collect();
+    // Largest first (deterministic tie-break by server name descending).
+    kept.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut total: usize = kept.iter().map(|(_, n)| *n).sum();
+    for (server, size) in kept {
+        if total <= TOTAL_SERVER_TOOLS_BUDGET {
+            break;
+        }
+        named_servers.insert(server);
+        total = total.saturating_sub(size);
+    }
+    tools.iter().filter(|tool| server_named(tool).is_some_and(|server| named_servers.contains(server))).filter_map(|tool| tool.pointer("/function/name")?.as_str().map(str::to_string)).collect()
 }
 
 /// A tool told of by name: its name and the first sentence of what its server says it is.
@@ -1442,5 +1457,22 @@ mod tests {
         let facts = app_facts("2026-10-31 12:00:00", Some("English"), &["## Files Restored\n- a.txt\n".to_string(), String::new(), "## Plan Mode\nPlan mode is on.".to_string()]);
         assert_eq!(facts, format!("{APP_FACTS}\n- Now: 2026-10-31 12:00:00\n- The user writes in English.\n## Files Restored\n- a.txt\n## Plan Mode\nPlan mode is on."));
         assert_eq!(typed_text("x\ny"), "x\ny");
+    }
+
+    #[test]
+    fn told_by_name_enforces_total_budget_across_multiple_mcp_servers() {
+        let make = |server: &str, name: &str, pad: usize| serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": format!("mcp__{server}__{name}"),
+                "description": format!("From the MCP server {server}. {}", "x".repeat(pad)),
+                "parameters": {"type": "object", "properties": {}}
+            }
+        });
+        // Two servers each under SERVER_TOOLS_BUDGET (24_000), but combined over TOTAL_SERVER_TOOLS_BUDGET (30_000).
+        let tools = vec![make("big", "a", 20_000), make("small", "b", 15_000)];
+        let by_name = told_by_name(&tools);
+        assert!(by_name.contains("mcp__big__a"), "largest server falls back to name-only first");
+        assert!(!by_name.contains("mcp__small__b"), "remaining server now fits under TOTAL_SERVER_TOOLS_BUDGET");
     }
 }

@@ -796,7 +796,10 @@ fn note_repeats(calls: &[crate::message::ToolCall], workspace: &Path, repeats: &
     for call in calls {
         let name = call.function.name.as_str();
         // (an edit that worked clears the count when it has: one that fails, again and again, is the loop to catch)
-        if matches!(name, "command_status" | "todo") {
+        // Polling a background job, updating todos, or checking a live URL (whose served page/state may change) is meant to repeat.
+        let polls_url = name == "check_page"
+            && serde_json::from_str::<Value>(&call.function.arguments).ok().and_then(|v| v.get("url").and_then(Value::as_str).map(|s| !s.trim().is_empty())).unwrap_or(false);
+        if matches!(name, "command_status" | "todo") || polls_url {
             continue;
         }
         let times = repeats.entry(format!("{name}\n{}\n{}", call.function.arguments, file_stamp(call, workspace))).or_insert(0);
@@ -1213,6 +1216,8 @@ struct DraftWatch {
     line_starts: usize,
     /// Whether a fence is open.
     fenced: bool,
+    /// Whether the currently open fence is a non-code block (e.g. text/markdown/mermaid/diagram/csv/diff).
+    fence_ignored: bool,
     /// Where the fence that is open began.
     fence_began: usize,
     /// The lines of code of its own in the run that is going on, where it began, and the lines of anything else since its last.
@@ -1247,7 +1252,7 @@ fn announces_code(line: &str) -> bool {
 
 impl DraftWatch {
     fn new(shown: BTreeSet<String>, at_least: usize) -> DraftWatch {
-        DraftWatch { shown, at_least, line_starts: 0, fenced: false, fence_began: 0, run: 0, run_began: 0, prose: 0, longest: 0, longest_began: 0, fenced_lines: 0, fenced_began: None, after_quote: false, marks: Vec::new() }
+        DraftWatch { shown, at_least, line_starts: 0, fenced: false, fence_ignored: false, fence_began: 0, run: 0, run_began: 0, prose: 0, longest: 0, longest_began: 0, fenced_lines: 0, fenced_began: None, after_quote: false, marks: Vec::new() }
     }
 
     /// What it had come to, for the trajectory: the longest run of lines of code of its own.
@@ -1289,10 +1294,15 @@ impl DraftWatch {
     fn whole_line(&mut self, line: &str, at: usize) {
         let marks = line.matches("```").count();
         if marks > 0 {
+            let info = line.trim().strip_prefix("```").unwrap_or("").trim().split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            let non_code_fence = matches!(info.as_str(), "text" | "txt" | "md" | "markdown" | "mermaid" | "ascii" | "diagram" | "csv" | "diff");
             for _ in 0..marks {
                 self.fenced = !self.fenced;
                 if self.fenced {
                     self.fence_began = at;
+                    self.fence_ignored = non_code_fence;
+                } else {
+                    self.fence_ignored = false;
                 }
             }
             return;
@@ -1310,8 +1320,10 @@ impl DraftWatch {
         if quoted {
             return;
         }
-        if self.fenced || is_code_line(line) {
-            if self.fenced {
+        let looks_like_table_or_diagram = line.starts_with('|') || line.chars().any(|c| matches!(c, '┌'..='╿'));
+        let active_code_fence = self.fenced && !self.fence_ignored && !looks_like_table_or_diagram;
+        if active_code_fence || (!self.fenced && is_code_line(line)) {
+            if active_code_fence {
                 self.fenced_lines += 1;
                 self.fenced_began.get_or_insert(self.fence_began);
                 if let Some((_, what)) = DRAFT_MARKS.iter().find(|(lines, _)| *lines == self.fenced_lines) {
@@ -2203,12 +2215,19 @@ impl Agent {
         if !self.code_mode && self.mcp.as_ref().is_some_and(|hub| !hub.trust().is_empty()) {
             servers.push(tools::call_added_tool_schema());
         }
-        self.tool_schemas = tools::schemas_for(self.web.enabled, found.iter().any(|skill| skill.for_the_model), self.memory.is_some(), servers, self.code_mode);
+        // Build base tools first, add DeepSeek's `edit` BEFORE `run_code` so `run_code` declares `tools.edit(...)` as well.
+        self.tool_schemas = tools::schemas_for(self.web.enabled, found.iter().any(|skill| skill.for_the_model), self.memory.is_some(), servers, false);
         // (DeepSeek was taught to change a file with one exact replacement, by these names: offered it beside apply_patch, it wrote its edits as a list in a
         // string twice in one conversation, each refused and sent again)
         if self.served.as_deref().unwrap_or(&self.model).to_ascii_lowercase().contains("deepseek") {
             if let Some(list) = self.tool_schemas.as_array_mut() {
                 list.push(tools::edit_schema());
+            }
+        }
+        if self.code_mode {
+            let run_code = crate::code_mode::schema(&self.tool_schemas);
+            if let Some(list) = self.tool_schemas.as_array_mut() {
+                list.push(run_code);
             }
         }
         if self.provider.as_ref().is_some_and(|provider| provider.shows_calls_as_written()) {
@@ -4042,7 +4061,10 @@ impl Agent {
             let text = dependency_text(&resolve(&self.workspace, &kept[at])).unwrap_or_default().to_lowercase();
             for path in &self.made_this_turn {
                 let file = file_of(path);
-                if !file.is_empty() && text.contains(&file) && !kept.iter().any(|known| same_file(known, path)) {
+                let stem = Path::new(&file).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let rust_mod = file.ends_with(".rs") && !stem.is_empty() && (text.contains(&format!("mod {stem}")) || text.contains(&format!("crate::{stem}")) || text.contains(&format!("super::{stem}")));
+                let py_import = file.ends_with(".py") && !stem.is_empty() && (text.contains(&format!("import {stem}")) || text.contains(&format!("from {stem} ")) || text.contains(&format!("from .{stem} ")));
+                if !file.is_empty() && (text.contains(&file) || rust_mod || py_import) && !kept.iter().any(|known| same_file(known, path)) {
                     kept.push(path.clone());
                 }
             }
@@ -7990,6 +8012,20 @@ mod tests {
         assert!(!asks_for_a_change("Why did this stay unchanged?"));
         assert!(!draft_stopped_note_kept(0, true).contains("if no file is to be changed"));
         assert!(draft_stopped_note_kept(0, false).contains("if no file is to be changed"));
+
+        // DraftWatch ignores non-code fences (mermaid/markdown/tables/diagrams).
+        let mut watch = DraftWatch::new(BTreeSet::new(), 5);
+        let non_code = "```mermaid\ngraph TD\nA --> B\nB --> C\nC --> D\nD --> E\nE --> F\n```\n```\n| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n| 7 | 8 |\n```\n";
+        assert!(!watch.is_a_draft(non_code), "tables and mermaid diagrams must not trigger draft_stop");
+        assert_eq!(watch.fenced(), 0);
+
+        // note_repeats allows polling a live URL with check_page.
+        let mut repeats = HashMap::new();
+        let mut repeated = HashSet::new();
+        for id in ["1", "2", "3", "4", "5", "6"] {
+            let poll = crate::message::ToolCall { id: id.into(), kind: "function".into(), function: crate::message::FunctionCall { name: "check_page".into(), arguments: r#"{"url":"http://127.0.0.1:8000"}"#.into() } };
+            assert_eq!(note_repeats(&[poll], Path::new("."), &mut repeats, &mut repeated), 0);
+        }
     }
 
     #[test]
