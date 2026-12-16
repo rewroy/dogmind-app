@@ -592,7 +592,7 @@ Keys you paste go to Windows Credential Manager, and nowhere else.
 Pictures: the paperclip, /attach, a paste or a drop. PNG, JPEG, WebP and GIF.
 Skills: .claude/skills, .agents/skills, .codex/skills and .dogmind/skills, in the project and in your home. /name starts one.
 MCP servers: Settings > Tools adds, changes and removes them (a program, or a server's URL). What a program you added returns is trusted, unless you turn that off there; what a server at a URL returns, only when you turn it on. Each call asks, and Always covers that tool for the session.
-Web: what comes back is marked as data, and once it is in a conversation every command asks.
+Web: what comes back is marked as data, and once it is in a conversation commands that use the network, MCP tools, and memory notes ask.
 Your instructions (Settings) go for every session; a DOGMIND.md for its project. /init has the model write one.
 Terminal: the panel below the conversation has your own shell. Its commands run with your rights, apart from the agent's, and what it shows is not sent to the model. Every key goes to the shell: Ctrl+C copies when something is selected and otherwise stops what runs, and Ctrl+V pastes.
 ";
@@ -691,6 +691,7 @@ fn always_places(scope: &Option<AlwaysScope>) -> String {
         Some(AlwaysScope::Network(reach)) => reach.clone(),
         Some(AlwaysScope::Parts(parts)) => parts.join(", "),
         Some(AlwaysScope::Servers(servers)) => servers.join(", "),
+        Some(AlwaysScope::Cargo(folder)) => folder.display().to_string(),
         None => String::new(),
     }
 }
@@ -15335,6 +15336,7 @@ impl App {
                     (_, true) if matches!(approval.scope, Some(AlwaysScope::Parts(_))) => tf("Always allows each part of this line (sites for this session): {0}", &[&always_places(&approval.scope)]),
                     // (what such a server returned is why it asks: Always takes that away, where the person can see it and turn it back)
                     (_, true) if matches!(approval.scope, Some(AlwaysScope::Servers(_))) => tf("Always trusts what {0} returns, from now on. Settings > Tools turns it off.", &[&always_places(&approval.scope)]),
+                    (_, true) if matches!(approval.scope, Some(AlwaysScope::Cargo(_))) => tf("Always allows cargo in this workspace, for this session: {0}", &[&always_places(&approval.scope)]),
                     (None, true) if approval.tool.starts_with("mcp__") => t("Always allows this tool, whatever it is given, for this session.").to_string(),
                     (Some(rule), true) => tf("Always saves: {0}", &[&t(&rule.label())]),
                     // (in its place, why there is none)

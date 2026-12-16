@@ -3218,16 +3218,21 @@ fn run_limited_in(line: &str, cwd: &Path, workspace: &Path, start_in: Option<&Pa
     crate::msvc::look_ahead();
     no_error_boxes();
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    let root = writable_root(cwd, workspace, home.as_deref())?;
-    if let Some(reason) = volume_of(&root).and_then(|volume| drive_refusal(&volume, &root)) {
-        return Err(reason);
-    }
+    let root = if token == Token::Person {
+        cwd.to_path_buf()
+    } else {
+        let root = writable_root(cwd, workspace, home.as_deref())?;
+        if let Some(reason) = volume_of(&root).and_then(|volume| drive_refusal(&volume, &root)) {
+            return Err(reason);
+        }
+        root
+    };
     // (in the sandbox already, nothing is granted, made or looked after, and the command is started as this process is: see `in_the_sandbox`. It then has
     // this process's own token, a container's or a restricted one, and can reach no more than this process can: no grant is written and no folder's list
     // changed for it, which that token could not do anyway.)
     let nested = in_the_sandbox();
     // It counts as in use from before it is granted to when all it started has ended.
-    let _in_use = (!nested).then(|| crate::workspace_grants::Use::new(&root));
+    let _in_use = (!nested && token != Token::Person).then(|| crate::workspace_grants::Use::new(&root));
     // SAFETY: every pointer below lives until the call that takes it returns, and the attribute list's buffers until the process is started.
     unsafe {
         let sid = profile_sid()?;

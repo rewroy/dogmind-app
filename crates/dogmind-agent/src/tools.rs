@@ -1297,6 +1297,47 @@ impl Workbench {
         self.seen_untold.clear();
     }
 
+    /// Reconstruct contiguous line coverage (`covered`) for previously seen files from the reopened conversation's tool history
+    /// so `create_file` overwrites and ranged edits do not force redundant re-reads right after resume.
+    pub fn restore_covered(&mut self, messages: &[crate::message::Message], workspace: &Path) {
+        let mut calls: HashMap<&str, (&str, Value)> = HashMap::new();
+        for message in messages {
+            for call in message.tool_calls.iter().flatten() {
+                if matches!(call.function.name.as_str(), "read_file" | "create_file") {
+                    if let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) {
+                        calls.insert(call.id.as_str(), (call.function.name.as_str(), args));
+                    }
+                }
+            }
+            if message.role == "tool" {
+                let Some(id) = message.tool_call_id.as_deref() else { continue };
+                let Some((name, args)) = calls.get(id) else { continue };
+                let Some(text) = message.content.as_deref() else { continue };
+                let Some(raw_path) = args.get("path").and_then(Value::as_str) else { continue };
+                let path = resolve(workspace, raw_path);
+                if !self.seen.contains_key(&path) {
+                    continue;
+                }
+                if *name == "read_file" {
+                    let mut covered = self.covered.get(&path).copied().unwrap_or(0);
+                    for number in text.lines().filter_map(|line| line.split_once('|')?.0.parse::<usize>().ok()) {
+                        if number > covered + 1 {
+                            break;
+                        }
+                        covered = covered.max(number);
+                    }
+                    if covered > 0 {
+                        self.covered.insert(path, covered);
+                    }
+                } else if *name == "create_file" && !text.starts_with("error:") {
+                    if let Some(content) = args.get("content").and_then(Value::as_str) {
+                        self.covered.insert(path, content.lines().count());
+                    }
+                }
+            }
+        }
+    }
+
     /// Files went back: a patch must read them again first.
     pub fn forget_seen(&mut self) {
         self.seen.clear();
@@ -4339,8 +4380,12 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
     // Under the user folder `git init` cannot work in the sandbox: it looks at every folder on the way, and a container cannot be let look at C:\\Users. It makes only `.git` in a folder
     // the command may write in, with no hooks to bring, so the app does that much and the rest of the line runs as ever.
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    // First: all that follows here looks in that folder as the person, and it may be anywhere, a share on another machine included.
-    crate::sandbox::writable_root(&cwd, &resolve(workspace, "."), home.as_deref()).map_err(|error| format!("{error}. The command was not started; changing its spelling cannot repair this"))?;
+    // As the person, allowed by them: `dir` and `del` work there as they are, and the line runs as it was written and shown, including in an approved folder outside the workspace.
+    let as_person = crate::safety::outside_sandbox(arguments);
+    // First: for sandboxed runs, all that follows looks in that folder as the person, so reject anything outside the writable workspace root before touching it.
+    if !as_person {
+        crate::sandbox::writable_root(&cwd, &resolve(workspace, "."), home.as_deref()).map_err(|error| format!("{error}. The command was not started; changing its spelling cannot repair this"))?;
+    }
     // (else the system's own words, "the directory name is invalid", read as a misspelling: the folder a command would make cannot be the one it starts in)
     if !cwd.is_dir() {
         return Err(format!("not run: {} does not exist yet, and a command starts in its cwd. Nothing was started. Run it from a folder that is there (with no cwd: the workspace) \
@@ -4348,11 +4393,15 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
     }
     // `cd <the folder it runs in> && …`, a habit from shells that start elsewhere: in the sandbox `cd` to a full path under the user folder is refused ("Access is denied"),
     // as cmd looks at every folder on the way, so that part is left out and said to be.
-    let (line, cd_left_out) = match after_cd_to(line, &cwd) {
-        Some((cd, rest)) => (rest, Some(cd)),
-        None => (line, None),
+    let (line, cd_left_out) = if !as_person {
+        match after_cd_to(line, &cwd) {
+            Some((cd, rest)) => (rest, Some(cd)),
+            None => (line, None),
+        }
+    } else {
+        (line, None)
     };
-    let started_with_init = git_init_first(line);
+    let started_with_init = if as_person { None } else { git_init_first(line) };
     // What would be refused is refused before the app makes anything: a refusal says nothing was started, and `.git` would have been.
     let after_init: &str = started_with_init.as_ref().map_or(line, |(_, rest)| rest);
     if let Some(word) = opened_on_the_desktop(after_init, &cwd) {
@@ -4396,8 +4445,6 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
     let network = crate::safety::wants_network(arguments);
     let started = Instant::now();
     let before = file_states(&cwd);
-    // As the person, allowed by them: `dir` and `del` work there as they are, and the line runs as it was written and shown.
-    let as_person = crate::safety::outside_sandbox(arguments);
     // (as line_that_runs_at makes it, which is what the person was shown: the folder here is the one after a leading `cd` was left out)
     let runs = if as_person { line.to_string() } else { in_sandbox_form(line, &cwd) };
     // The CLI of the skill that comes with the app runs with no one asked, and with the network: from a folder of the app's and with npm's settings the app's, and none of the workspace's.

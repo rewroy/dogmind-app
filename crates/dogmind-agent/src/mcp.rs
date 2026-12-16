@@ -1584,7 +1584,9 @@ fn start_server_within(config: &ServerConfig, limit: Duration, job: bool) -> Res
 fn schema_of(server: &str, part: &str, tool: &Value) -> Option<(String, String, Value)> {
     let real = tool.get("name")?.as_str()?.to_string();
     let name = tool_name(part, &real);
-    let description: String = tool.get("description").and_then(Value::as_str).unwrap_or("").chars().take(MAX_DESCRIPTION).collect();
+    let raw_desc = tool.get("description").and_then(Value::as_str).unwrap_or("");
+    let compact_desc: String = raw_desc.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" ");
+    let description: String = compact_desc.chars().take(MAX_DESCRIPTION).collect();
     let mut parameters = tool.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}}));
     // (the services refuse the whole request over a tool without this)
     if let Some(fields) = parameters.as_object_mut().filter(|fields| !fields.contains_key("type")) {
@@ -1764,15 +1766,24 @@ impl Hub {
 
     /// A call, and with `pictures` the pictures its result holds, said where they were in its text.
     pub fn call_with_pictures(&self, tool: &str, arguments: &Value, cancel: &AtomicBool, pictures: bool) -> Result<(String, Vec<Picture>), String> {
-        let running = {
-            let slots = self.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let up = slots.iter().filter_map(|slot| slot.running.clone()).find(|running| running.names.contains_key(tool));
-            up.ok_or_else(|| match slots.iter().find(|slot| slot.had.iter().any(|had| had == tool)) {
-                Some(slot) if slot.restarting => format!("{tool}: its server is starting again"),
-                Some(Slot { failed: Some(reason), .. }) => format!("{tool}: its server did not start again: {reason}"),
-                _ if slots.iter().any(|slot| slot.running.is_some() && slot.dropped.iter().any(|name| name == tool)) => format!("{tool}: its server no longer has this tool"),
-                _ => format!("{tool}: its server is not running"),
-            })?
+        let wait_until = Instant::now() + Duration::from_millis(1500);
+        let running = loop {
+            let restart_wait = {
+                let slots = self.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(up) = slots.iter().filter_map(|slot| slot.running.clone()).find(|running| running.names.contains_key(tool)) {
+                    break up;
+                }
+                match slots.iter().find(|slot| slot.had.iter().any(|had| had == tool)) {
+                    Some(slot) if slot.restarting && Instant::now() < wait_until && !cancel.load(Ordering::Relaxed) => true,
+                    Some(slot) if slot.restarting => return Err(format!("{tool}: its server is starting again")),
+                    Some(Slot { failed: Some(reason), .. }) => return Err(format!("{tool}: its server did not start again: {reason}")),
+                    _ if slots.iter().any(|slot| slot.running.is_some() && slot.dropped.iter().any(|name| name == tool)) => return Err(format!("{tool}: its server no longer has this tool")),
+                    _ => return Err(format!("{tool}: its server is not running")),
+                }
+            };
+            if restart_wait {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         };
         let real = running.names.get(tool).cloned().unwrap_or_default();
         let schema = running.schemas.iter().find(|schema| schema.pointer("/function/name").and_then(Value::as_str) == Some(tool));

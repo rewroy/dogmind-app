@@ -121,6 +121,11 @@ impl Message {
 
     /// The characters a message puts in the prompt, as an estimate of its tokens where the server has not counted them.
     pub fn chars(&self) -> usize {
+        self.chars_for(true)
+    }
+
+    /// Like [`Message::chars`], omitting `reasoning_content` when the provider does not replay it on later requests.
+    pub fn chars_for(&self, replay_reasoning: bool) -> usize {
         let calls = self.tool_calls.iter().flatten().map(|call| call.function.name.len() + call.function.arguments.len()).sum::<usize>();
         // (a picture by what it takes of the context, at the three characters a token this estimate counts: not by its bytes, which are not here)
         let pictures = self.images.iter().map(ImageRef::tokens).sum::<usize>() * 3;
@@ -129,7 +134,8 @@ impl Message {
             .filter_map(|block| block.get("thinking").or_else(|| block.get("data")).and_then(serde_json::Value::as_str))
             .map(str::len)
             .sum::<usize>();
-        self.content.as_deref().map_or(0, str::len) + self.reasoning_content.as_deref().map_or(0, str::len) + calls + pictures + thinking
+        let reasoning = if replay_reasoning { self.reasoning_content.as_deref().map_or(0, str::len) } else { 0 };
+        self.content.as_deref().map_or(0, str::len) + reasoning + calls + pictures + thinking
     }
 
     /// As an OpenAI-compatible server or Codex reads it: without Claude's own form, nor when it was written.
