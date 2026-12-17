@@ -2889,15 +2889,41 @@ fn described_changes(before: &BTreeMap<String, (u64, Option<std::time::SystemTim
     format!("{CHANGED_BY_COMMAND}{}{tail}\n", lines.join("\n"))
 }
 
+/// Whether `haystack` holds `token` as a standalone ASCII token (neither preceded nor followed by an ASCII letter, digit or `_`).
+#[cfg(windows)]
+fn contains_ascii_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut from = 0;
+    while let Some(offset) = haystack[from..].find(token) {
+        let start = from + offset;
+        let end = start + token.len();
+        let left_ok = start == 0 || !is_word(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_word(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
 /// A command with no network that failed at reaching it says so where it is read first, as what it prints is a long way to get to one line.
 #[cfg(windows)]
 fn no_network_note(network: bool, status: Option<i32>, out: &str, err: &str) -> Option<&'static str> {
-    const SIGNS: [&str; 14] = ["getaddrinfo", "name or service not known", "could not resolve", "name resolution", "enotfound", "eai_again", "network is unreachable", "no such host", "forbidden by its access permissions", "10013", "11001", "名前解決", "リモート名を解決できません", "アクセス許可で禁じられた"];
+    const PHRASES: [&str; 11] = [
+        "getaddrinfo", "name or service not known", "could not resolve", "name resolution", "eai_again", "network is unreachable",
+        "no such host", "forbidden by its access permissions", "名前解決", "リモート名を解決できません", "アクセス許可で禁じられた",
+    ];
+    // Short codes need token boundaries: bare substring matching hit `TypeNotFound` / `FileNotFound` on `enotfound` and larger numbers on `10013` / `11001`.
+    const TOKENS: [&str; 3] = ["enotfound", "10013", "11001"];
     if network || status == Some(0) {
         return None;
     }
     let (out, err) = (out.to_lowercase(), err.to_lowercase());
-    SIGNS.iter().any(|sign| out.contains(sign) || err.contains(sign)).then_some("note: this command failed because it ran with no network, and nothing about the site or the code is known from it. If it needs the network, make the same call with network=true, and the user is asked to approve it.\n")
+    let matched = PHRASES.iter().any(|sign| out.contains(sign) || err.contains(sign))
+        || TOKENS.iter().any(|token| contains_ascii_token(&out, token) || contains_ascii_token(&err, token));
+    matched.then_some("note: this command failed because it ran with no network, and nothing about the site or the code is known from it. If it needs the network, make the same call with network=true, and the user is asked to approve it.\n")
 }
 
 /// Whether `dir` or a command like it in this line was refused, as either stream says: a line that sends its errors on with `2>&1` says it with its output.
@@ -5148,6 +5174,12 @@ mod change_tests {
         assert!(no_network_note(true, Some(1), "", traceback).is_none(), "it had the network");
         assert!(no_network_note(false, Some(0), "", traceback).is_none(), "it did not fail");
         assert!(no_network_note(false, Some(1), "", "TypeError: nothing to do with it").is_none());
+        // Token-bounded codes must not match inside identifiers (`TypeNotFound`, `FileNotFound`) or larger numbers (`100130`).
+        assert!(no_network_note(false, Some(1), "", "FullyQualifiedErrorId : TypeNotFound").is_none());
+        assert!(no_network_note(false, Some(1), "", "FileNotFoundError: missing.txt").is_none());
+        assert!(no_network_note(false, Some(1), "", "code 100130 at line 110012").is_none());
+        assert!(no_network_note(false, Some(1), "", "Error: ENOTFOUND example.com").is_some());
+        assert!(no_network_note(false, Some(1), "", "OSError: [WinError 10013]").is_some());
     }
 
     #[cfg(windows)]

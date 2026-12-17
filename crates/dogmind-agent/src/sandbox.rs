@@ -3027,12 +3027,20 @@ fn put_python_shim() -> Option<String> {
 /// is given the time the command has and the person's Stop (see `crate::msvc::found_before`).
 fn environment(temp: Option<&Path>, workspace: &Path, offline: bool, as_person: bool, build_tools: impl FnOnce() -> Option<crate::msvc::BuildTools>) -> Vec<u16> {
     let block: Vec<(String, String)> = VARIABLES.iter().filter_map(|name| std::env::var(name).ok().map(|value| (name.to_string(), value))).collect();
+    let inherited_appdata = std::env::var("APPDATA").ok();
     let temp = temp.map(|path| path.display().to_string()).or_else(|| std::env::var("TEMP").ok()).unwrap_or_default();
+    if !as_person && !temp.is_empty() {
+        let _ = std::fs::create_dir_all(Path::new(&temp).join("appdata"));
+    }
     let shim = if as_person { None } else { put_python_shim() };
     let mut block = environment_block(block, crate::bundled::root().as_deref(), shim, temp, workspace, build_tools);
-    // (as the person, git reads their own settings and Python starts as it does for them: what stands in for those in the sandbox is not for them)
+    // (as the person, git reads their own settings and Python/dotnet start as they do for them: what stands in for those in the sandbox is not for them)
     if as_person {
-        block.retain(|(name, _)| !["XDG_CONFIG_HOME", "PYTHONPATH", "GIT_CONFIG_GLOBAL", POWERSHELL_POLICY.0, NO_ZONE_CHECKS.0].iter().any(|kept_out| name.eq_ignore_ascii_case(kept_out)));
+        block.retain(|(name, _)| !SANDBOX_ONLY_ENV.iter().any(|kept_out| name.eq_ignore_ascii_case(kept_out)));
+        block.retain(|(name, _)| !name.eq_ignore_ascii_case("APPDATA"));
+        if let Some(appdata) = inherited_appdata {
+            block.push(("APPDATA".to_string(), appdata));
+        }
         their_git_first(&mut block, &std::env::var("PATH").unwrap_or_default(), crate::bundled::root().as_deref());
         // (their credential helper may not ask anything on a desktop nobody sees: what it has stored is used, and without it the push fails at once and says so)
         block.push(("GCM_INTERACTIVE".to_string(), "never".to_string()));
@@ -3087,7 +3095,27 @@ fn environment_block(mut block: Vec<(String, String)>, bundled: Option<&Path>, s
         block.push(("PYTHONPATH".to_string(), shim));
     }
     block.push(("TEMP".to_string(), temp.clone()));
-    block.push(("TMP".to_string(), temp));
+    block.push(("TMP".to_string(), temp.clone()));
+    // In a container, the user's AppData\Roaming is closed (`TOOLCHAIN_TOO_WIDE`), which makes dotnet/NuGet fail reading NuGet.Config;
+    // pointing APPDATA, DOTNET_CLI_HOME and NUGET_PACKAGES into the container temp folder gives them a writable home. Disabling dotnet
+    // telemetry also avoids a SecurityException from DeviceIdGetter opening the registry, and disabling MSBuild servers avoids named-pipe timeouts.
+    if !temp.is_empty() {
+        let sandbox_appdata = format!("{temp}\\appdata");
+        let dotnet_home = format!("{temp}\\dotnet");
+        let nuget_packages = format!("{temp}\\nuget\\packages");
+        for (name, value) in [
+            ("APPDATA", sandbox_appdata),
+            ("DOTNET_CLI_HOME", dotnet_home),
+            ("NUGET_PACKAGES", nuget_packages),
+        ] {
+            block.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+            block.push((name.to_string(), value));
+        }
+    }
+    for (name, value) in DOTNET_SANDBOX_FLAGS {
+        block.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+        block.push((name.to_string(), value.to_string()));
+    }
     // (the CLI of the skill that comes with the app sends usage reports to its makers otherwise, and it runs with no one asked: see `safety::the_guidance_cli`. Other programs that read it send none either)
     block.retain(|(name, _)| !name.eq_ignore_ascii_case("DISABLE_TELEMETRY"));
     block.push(("DISABLE_TELEMETRY".to_string(), "1".to_string()));
@@ -3109,6 +3137,21 @@ fn environment_block(mut block: Vec<(String, String)>, bundled: Option<&Path>, s
 const POWERSHELL_POLICY: (&str, &str) = ("PSExecutionPolicyPreference", "Bypass");
 /// No question of where a program came from, when a command starts one through the shell: see `environment_block`.
 const NO_ZONE_CHECKS: (&str, &str) = ("SEE_MASK_NOZONECHECKS", "1");
+/// .NET / MSBuild flags needed inside an AppContainer sandbox: no telemetry registry access, no persistent build/compiler servers.
+const DOTNET_SANDBOX_FLAGS: [(&str, &str); 5] = [
+    ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"),
+    ("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1"),
+    ("DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER", "1"),
+    ("MSBUILDDISABLENODEREUSE", "1"),
+    ("UseSharedCompilation", "false"),
+];
+/// Environment variables added only for sandboxed runs and stripped when running as the person.
+const SANDBOX_ONLY_ENV: [&str; 12] = [
+    "XDG_CONFIG_HOME", "PYTHONPATH", "GIT_CONFIG_GLOBAL", POWERSHELL_POLICY.0, NO_ZONE_CHECKS.0,
+    "DOTNET_CLI_HOME", "NUGET_PACKAGES",
+    "DOTNET_CLI_TELEMETRY_OPTOUT", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE",
+    "DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER", "MSBUILDDISABLENODEREUSE", "UseSharedCompilation",
+];
 
 /// The folders on the PATH a command starts with, in order, made as `environment_block` makes it: the bundled tools, the machine's without a person's own Python, Node or Git and without MSYS
 /// or Cygwin folders, and then Visual Studio's. Only the PATH is made: `environment_block` goes on to ask git for a name and to write a config file, which a question about a name in a command
@@ -5616,6 +5659,48 @@ mod tests {
         assert!(block.iter().any(|(name, value)| name == NO_ZONE_CHECKS.0 && value == "1"), "no question nobody can answer: {block:?}");
         let theirs = String::from_utf16_lossy(&environment(Some(place.path()), place.path(), false, true, || None)).to_ascii_lowercase();
         assert!(!theirs.contains("psexecutionpolicypreference") && !theirs.contains("see_mask_nozonechecks"), "{theirs}");
+        // Sandboxed runs redirect APPDATA / dotnet homes into the container temp folder and disable dotnet telemetry and build servers;
+        // running as the person restores their own APPDATA and drops the sandbox-only dotnet overrides.
+        let temp_str = place.path().display().to_string();
+        assert!(block.iter().any(|(name, value)| name == "APPDATA" && value == &format!("{temp_str}\\appdata")), "{block:?}");
+        assert!(block.iter().any(|(name, value)| name == "DOTNET_CLI_HOME" && value == &format!("{temp_str}\\dotnet")), "{block:?}");
+        assert!(block.iter().any(|(name, value)| name == "NUGET_PACKAGES" && value == &format!("{temp_str}\\nuget\\packages")), "{block:?}");
+        for (flag, expected) in DOTNET_SANDBOX_FLAGS {
+            assert!(block.iter().any(|(name, value)| name == flag && value == expected), "missing {flag}: {block:?}");
+            assert!(!theirs.contains(&flag.to_ascii_lowercase()), "leaked {flag} as_person: {theirs}");
+        }
+        assert!(!theirs.contains("dotnet_cli_home=") && !theirs.contains("nuget_packages="), "{theirs}");
+        if let Ok(real_appdata) = std::env::var("APPDATA") {
+            assert!(theirs.contains(&format!("appdata={}", real_appdata.to_ascii_lowercase())), "{theirs}");
+        }
+    }
+
+    #[test]
+    fn dotnet_cli_and_build_run_inside_the_container() {
+        let Some(dotnet) = command_path().into_iter().find(|dir| dir.join("dotnet.exe").is_file()) else {
+            return;
+        };
+        let _ = dotnet;
+        let holder = crate::in_container::tempdir().unwrap();
+        let place = holder.path().join("dotnet-probe");
+        std::fs::create_dir_all(&place).unwrap();
+        let version = run_limited("dotnet --version", &place, &place, false, Duration::from_secs(30), &AtomicBool::new(false), UI_LIMITS, None, false, None, Token::Container).unwrap();
+        let ver_out = decode(&version.stdout);
+        let Some(major) = ver_out.trim().split('.').next().and_then(|s| s.parse::<u32>().ok()) else {
+            return;
+        };
+        let list = run_limited("dotnet new list", &place, &place, false, Duration::from_secs(60), &AtomicBool::new(false), UI_LIMITS, None, false, None, Token::Container).unwrap();
+        let (list_out, list_err) = (decode(&list.stdout), decode(&list.stderr));
+        assert_eq!(list.status, Some(0), "dotnet new list failed in container:\nstdout:\n{list_out}\nstderr:\n{list_err}");
+        // Build a minimal SDK project with no manual APPDATA / --disable-build-servers workarounds.
+        std::fs::write(
+            place.join("probe.csproj"),
+            format!("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net{major}.0</TargetFramework></PropertyGroup></Project>\n"),
+        ).unwrap();
+        std::fs::write(place.join("Program.cs"), "System.Console.WriteLine(\"container-dotnet-ok\");\n").unwrap();
+        let built = run_limited("dotnet build -c Release -v q", &place, &place, false, Duration::from_secs(120), &AtomicBool::new(false), UI_LIMITS, None, false, None, Token::Container).unwrap();
+        let (build_out, build_err) = (decode(&built.stdout), decode(&built.stderr));
+        assert_eq!(built.status, Some(0), "dotnet build failed in container:\nstdout:\n{build_out}\nstderr:\n{build_err}");
     }
 
     #[test]
