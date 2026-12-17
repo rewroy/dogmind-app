@@ -18413,8 +18413,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             0
         }
         WM_FRAME => {
-            app.frames.posted.store(false, Ordering::Relaxed);
             app.reveal_tick();
+            // Only now may the next one be posted. Asked for as this one began, a frame that takes longer than the screen's refresh (25 ms on a
+            // maximized 4K window, 8.3 ms at 120 Hz) finds the next waiting as it ends: the thread is never free, and nothing else has a turn.
+            app.frames.posted.store(false, Ordering::Relaxed);
             0
         }
         WM_TIMER if wparam == TIMER_COPIED => {
@@ -19200,6 +19202,19 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         _ => DefWindowProcW(window, message, wparam, lparam),
     }
+}
+
+/// The thread's next message, input before what has been posted; false at WM_QUIT. GetMessage alone hands out every posted message before any
+/// input, and an answer coming in on a large window posts a frame, and a wake for each piece of text, faster than they are handled: a click on
+/// Stop waited behind them for as long as the answer went on (a loop of 15,203 tokens, 112 s, on a maximized 3840x2160 window). A character a
+/// key has made (TranslateMessage posts it) goes first, so that the key after it does not overtake it: Enter would send the line without it.
+unsafe fn next_message(message: &mut MSG) -> bool {
+    let typed_waits = PeekMessageW(message, std::ptr::null_mut(), WM_CHAR, WM_UNICHAR, PM_NOREMOVE | PM_QS_POSTMESSAGE) != 0
+        || PeekMessageW(message, std::ptr::null_mut(), WM_IME_CHAR, WM_IME_CHAR, PM_NOREMOVE | PM_QS_POSTMESSAGE) != 0;
+    if !typed_waits && PeekMessageW(message, std::ptr::null_mut(), 0, 0, PM_REMOVE | PM_QS_INPUT) != 0 {
+        return message.message != WM_QUIT;
+    }
+    GetMessageW(message, std::ptr::null_mut(), 0, 0) > 0
 }
 
 /// Keys that belong to the window whichever control has the focus. `true`: taken.
@@ -20905,7 +20920,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         // A window that answers is little work, and the engine loses none of its speed to it: it should not have to wait for a core behind threads that would take them all.
         windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL);
         let mut message: MSG = std::mem::zeroed();
-        while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+        while next_message(&mut message) {
             if take_key(&mut *APP.load(Ordering::Relaxed), &message) {
                 continue;
             }
@@ -21227,6 +21242,27 @@ fn apply_server_info(mut client: Client, info: &llm::ServerInfo) -> Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no input waiting, the loop takes what was posted in the order it was posted, a character among it too, and ends at WM_QUIT after it.
+    #[test]
+    fn the_message_loop_takes_posted_messages_in_order_and_ends_at_quit() {
+        unsafe {
+            let mut message: MSG = std::mem::zeroed();
+            // (a thread has a queue once it asks after one)
+            PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+            let thread = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+            for (kind, value) in [(WM_APP + 40, 1), (WM_CHAR, 'a' as usize), (WM_APP + 40, 2)] {
+                assert_ne!(PostThreadMessageW(thread, kind, value, 0), 0);
+            }
+            PostQuitMessage(0);
+            let mut seen = Vec::new();
+            while next_message(&mut message) {
+                seen.push((message.message, message.wParam));
+            }
+            assert_eq!(message.message, WM_QUIT);
+            assert_eq!(seen, [(WM_APP + 40, 1), (WM_CHAR, 'a' as usize), (WM_APP + 40, 2)]);
+        }
+    }
 
     /// Choices side by side fill the frame: each as wide as its words, with what is left shared out evenly, and narrower in proportion where they do not fit.
     #[test]
