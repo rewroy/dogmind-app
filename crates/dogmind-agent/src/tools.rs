@@ -3282,12 +3282,210 @@ pub fn line_that_runs_at(line: &str, arguments: &Value, workspace: &Path) -> Str
     in_sandbox_form(line, &cwd)
 }
 
-/// What the sandbox is given for a line run in `cwd`: its stand-ins, PowerShell put in the folder, a `git init` made whole and a venv made in two steps.
+/// What the sandbox is given for a line run in `cwd`: its stand-ins, workspace-relative `cd`, PowerShell put in the folder, a `git init` made whole and a venv made in two steps.
 fn in_sandbox_form(line: &str, cwd: &Path) -> String {
     let users = users_folder();
-    let made = powershell_in_place(&line_that_runs(line), cwd, users.as_deref());
+    let made = relative_cd_in_cwd(&line_that_runs(line), cwd);
+    let made = powershell_in_place(&made, cwd, users.as_deref());
     let made = git_init_whole(&made, cwd, users.as_deref(), crate::bundled::default_branch);
     venv_in_two_steps(&made, bundled_python().as_deref())
+}
+
+/// Resolves `path` to its canonical form when it exists, or canonicalizes its deepest existing ancestor and appends
+/// the remaining normal components (rejecting `..` in the non-existent tail so symlinks/traversals cannot escape).
+#[cfg(windows)]
+fn canonical_under_root(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(mut base) = std::fs::canonicalize(cursor) {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return Some(base);
+        }
+        let name = cursor.file_name()?;
+        if name == ".." {
+            return None;
+        }
+        tail.push(name.to_os_string());
+        cursor = cursor.parent()?;
+    }
+}
+
+/// Computes the Windows relative path from `from` to `to` when both share the same root/prefix.
+#[cfg(windows)]
+fn relative_path_between(from: &Path, to: &Path) -> Option<String> {
+    let from_parts: Vec<std::path::Component<'_>> = from.components().collect();
+    let to_parts: Vec<std::path::Component<'_>> = to.components().collect();
+    let same_component = |a: &std::path::Component<'_>, b: &std::path::Component<'_>| {
+        a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    };
+    let mut common = 0;
+    while common < from_parts.len() && common < to_parts.len() && same_component(&from_parts[common], &to_parts[common]) {
+        common += 1;
+    }
+    // Must share at least prefix + root (e.g. `\\?\C:` and `\`) so we never cross drives.
+    if common < 2 {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for _ in common..from_parts.len() {
+        rel.push("..");
+    }
+    for part in &to_parts[common..] {
+        rel.push(part.as_os_str());
+    }
+    let text = rel.display().to_string();
+    Some(if text.is_empty() { ".".to_string() } else { text })
+}
+
+/// Rewrites absolute `cd` / `chdir` / `pushd` targets that stay inside `cwd` into relative paths so `cmd.exe` in an
+/// AppContainer sandbox does not traverse parent directories from the drive root (which fails with Access Denied).
+/// Targets outside `cwd`, non-absolute paths, and commands after unknown directory changes are left untouched.
+#[cfg(windows)]
+fn relative_cd_in_cwd(line: &str, cwd: &Path) -> String {
+    if line.contains(['\n', '\r']) {
+        return line.to_string();
+    }
+    let Some(cwd_canon) = canonical_under_root(cwd) else {
+        return line.to_string();
+    };
+    let cwd_key = cwd_canon.to_string_lossy().to_lowercase();
+    let cwd_prefix = format!("{}\\", cwd_key.trim_end_matches('\\'));
+    let within_cwd = |candidate: &Path| {
+        let key = candidate.to_string_lossy().to_lowercase();
+        key == cwd_key.trim_end_matches('\\') || key.starts_with(&cwd_prefix)
+    };
+
+    let mut out = String::with_capacity(line.len());
+    let mut cur_dir = cwd_canon.clone();
+    let mut track_cd = true;
+    let mut changed = false;
+    let mut start = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    let bytes = line.as_bytes();
+    let mut at = 0usize;
+
+    let flush_segment = |seg: &str, out: &mut String, cur_dir: &mut PathBuf, track_cd: &mut bool, changed: &mut bool| {
+        if !*track_cd {
+            out.push_str(seg);
+            return;
+        }
+        let lead_len = seg.len() - seg.trim_start_matches([' ', '\t']).len();
+        let trail_len = seg.len() - seg.trim_end_matches([' ', '\t']).len();
+        let body = seg.trim();
+        let lower = body.to_ascii_lowercase();
+        if lower == "popd" || lower.starts_with("popd ") || lower.starts_with("popd\t") {
+            *track_cd = false;
+            out.push_str(seg);
+            return;
+        }
+        let Some(cmd_word) = ["cd", "chdir", "pushd"].into_iter().find(|word| {
+            lower.starts_with(word) && body[word.len()..].chars().next().is_some_and(|c| c == ' ' || c == '\t')
+        }) else {
+            out.push_str(seg);
+            return;
+        };
+        let orig_cmd = &body[..cmd_word.len()];
+        let after_cmd = body[cmd_word.len()..].trim_start();
+        let after_switch = if cmd_word != "pushd"
+            && after_cmd.get(..2).is_some_and(|sw| sw.eq_ignore_ascii_case("/d"))
+            && after_cmd[2..].chars().next().is_some_and(|c| c == ' ' || c == '\t')
+        {
+            after_cmd[2..].trim_start()
+        } else {
+            after_cmd
+        };
+        let raw_target = after_switch.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(after_switch);
+        if raw_target.is_empty()
+            || raw_target.contains(['"', '%', '!', '<', '>'])
+            || !Path::new(raw_target).is_absolute()
+        {
+            // Relative or dynamic `cd` moves `cur_dir` to an unknown location.
+            *track_cd = false;
+            out.push_str(seg);
+            return;
+        }
+        let Some(target_canon) = canonical_under_root(Path::new(raw_target)) else {
+            *track_cd = false;
+            out.push_str(seg);
+            return;
+        };
+        if !within_cwd(&target_canon) {
+            *track_cd = false;
+            out.push_str(seg);
+            return;
+        }
+        let Some(rel) = relative_path_between(cur_dir, &target_canon) else {
+            *track_cd = false;
+            out.push_str(seg);
+            return;
+        };
+        let needs_quotes = rel.chars().any(|c| c.is_whitespace() || matches!(c, '&' | '|' | '(' | ')' | '^' | ';'));
+        out.push_str(&seg[..lead_len]);
+        out.push_str(orig_cmd);
+        out.push(' ');
+        if needs_quotes {
+            out.push('"');
+            out.push_str(&rel);
+            out.push('"');
+        } else {
+            out.push_str(&rel);
+        }
+        out.push_str(&seg[seg.len() - trail_len..]);
+        *cur_dir = target_canon;
+        *changed = true;
+    };
+
+    while at < bytes.len() {
+        let ch = line[at..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if escaped {
+            escaped = false;
+            at += ch_len;
+            continue;
+        }
+        if ch == '^' && !quoted {
+            escaped = true;
+            at += ch_len;
+            continue;
+        }
+        if ch == '"' {
+            quoted = !quoted;
+            at += ch_len;
+            continue;
+        }
+        if !quoted && matches!(ch, '&' | '|' | '(' | ')') {
+            flush_segment(&line[start..at], &mut out, &mut cur_dir, &mut track_cd, &mut changed);
+            let sep_len = if (ch == '&' || ch == '|') && line[at + ch_len..].starts_with(ch) {
+                ch_len * 2
+            } else {
+                ch_len
+            };
+            let sep = &line[at..at + sep_len];
+            out.push_str(sep);
+            // Only sequential `&` / `&&` reliably preserve `cur_dir`; stop tracking across pipes/branches/groups once moved.
+            if !matches!(sep, "&" | "&&") && cur_dir != cwd_canon {
+                track_cd = false;
+            }
+            at += sep_len;
+            start = at;
+            continue;
+        }
+        at += ch_len;
+    }
+    flush_segment(&line[start..], &mut out, &mut cur_dir, &mut track_cd, &mut changed);
+    if changed { out } else { line.to_string() }
+}
+
+#[cfg(not(windows))]
+fn relative_cd_in_cwd(line: &str, _cwd: &Path) -> String {
+    line.to_string()
 }
 
 /// What a `git init` made whole has in it, by which a line already made so is known.
@@ -4552,6 +4750,17 @@ fn guidance_cli_line(runs: &str) -> Result<(String, PathBuf), String> {
     Ok((format!("set \"npm_config_registry=https://registry.npmjs.org/\"&& set \"npm_config_userconfig={}\"&& {runs}", config.display()), from))
 }
 
+/// Whether to attach the "opened a window that nobody can see" note: skip it when a headless/self-test command
+/// exited cleanly on its own (`exit_code: 0`) and produced stdout or file changes (e.g. `--snapshot` / `--selftest`),
+/// while still reporting dialogs, timeouts, failures, or silent GUI launches.
+fn should_report_unseen_window(shown: &[String], ended: &str, status: Option<i32>, stdout: &str, changed: &str) -> bool {
+    if shown.is_empty() {
+        return false;
+    }
+    let headless_ok = ended.is_empty() && status == Some(0) && (!stdout.trim().is_empty() || !changed.is_empty());
+    !headless_ok
+}
+
 #[cfg(windows)]
 fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, live: Option<Arc<Live>>) -> Result<String, String> {
     let line = on_one_line(text_arg(arguments, "command")?)?;
@@ -4673,7 +4882,8 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
     if runs != line {
         report.push_str(&format!("note: this ran as `{runs}`: in the sandbox `dir`, `del` and `| head` are replaced by what does the same there, cmd takes a `/` for a switch, so a path is written with `\\`, and PowerShell under the users' folder starts on a drive of its own whose root is the folder ({POWERSHELL_PLACE}:), as it cannot start in the folder itself there.\n"));
     }
-    if !done.shown.is_empty() {
+    let changed = before.as_ref().zip(file_states(&cwd).as_ref()).map(|(before, after)| described_changes(before, after)).unwrap_or_default();
+    if should_report_unseen_window(&done.shown, done.ended, done.status, &out, &changed) {
         report.push_str(&format!("note: it opened a window that nobody can see, as nothing from a command reaches the screen: {}. Run what prints instead of what shows.\n", done.shown.iter().map(|title| if title.is_empty() { "a dialog" } else { title.as_str() }).take(4).collect::<Vec<_>>().join(", ")));
     }
     let no_network = no_network_note(network, done.status, &out, &err);
@@ -4682,9 +4892,7 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
     if runs.contains(GIT_HEAD_WRITTEN) && err.contains("cannot lock ref 'HEAD'") {
         report.push_str(&git_init_note(&runs, &cwd));
     }
-    if let (Some(before), Some(after)) = (&before, file_states(&cwd)) {
-        report.push_str(&described_changes(before, &after));
-    }
+    report.push_str(&changed);
     if done.status == Some(1) || done.status == Some(9009) {
         // "Not found" from a folder the sandbox cannot read says the wrong thing: the program is there. 9009 is cmd's code for it, in any language.
         let looks_absent = done.status == Some(9009) || err.contains("not recognized") || err.contains("認識されていません");
@@ -5250,6 +5458,62 @@ mod change_tests {
                      format!("echo {here} && cd {here}")] {
             assert_eq!(after_cd_to(&kept, dir.path()), None, "{kept}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn absolute_cd_inside_cwd_is_rewritten_relative_for_the_sandbox() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let sub = dir.path().join("nagato");
+        let probe = dir.path().join("SumiClock").join("_probe");
+        let spaced = dir.path().join("my app");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&probe).unwrap();
+        std::fs::create_dir_all(&spaced).unwrap();
+        let outside = crate::in_container::tempdir().unwrap();
+
+        let sub_s = sub.display().to_string();
+        let probe_s = probe.display().to_string();
+        let spaced_s = spaced.display().to_string();
+        let outside_s = outside.path().display().to_string();
+
+        // Leading `cd /d <subdir> && ...`
+        assert_eq!(relative_cd_in_cwd(&format!("cd /d {sub_s} && node -e \"1+1\""), dir.path()), "cd nagato && node -e \"1+1\"");
+        // Mid-chain `set ... && cd /d <subdir> && ...`
+        assert_eq!(
+            relative_cd_in_cwd(&format!("set FOO=1&& cd /d {probe_s} && dotnet build"), dir.path()),
+            "set FOO=1&& cd SumiClock\\_probe && dotnet build"
+        );
+        // Directory with spaces stays quoted.
+        assert_eq!(
+            relative_cd_in_cwd(&format!("cd /d \"{spaced_s}\" && echo ok"), dir.path()),
+            "cd \"my app\" && echo ok"
+        );
+        // Sequential moves track the updated directory.
+        assert_eq!(
+            relative_cd_in_cwd(&format!("cd /d {sub_s} && cd /d {probe_s} && echo ok"), dir.path()),
+            "cd nagato && cd ..\\SumiClock\\_probe && echo ok"
+        );
+        // Idempotent: running again changes nothing.
+        let once = relative_cd_in_cwd(&format!("cd /d {sub_s} && echo ok"), dir.path());
+        assert_eq!(relative_cd_in_cwd(&once, dir.path()), once);
+        // Outside `cwd`: never rewritten.
+        let ext = format!("cd /d {outside_s} && echo nope");
+        assert_eq!(relative_cd_in_cwd(&ext, dir.path()), ext);
+    }
+
+    #[test]
+    fn unseen_window_note_is_suppressed_only_for_clean_headless_runs_with_output() {
+        let win = vec!["SumiClock".to_string()];
+        // Self-test or snapshot run that exited 0 with stdout or file changes: no noisy note.
+        assert!(!should_report_unseen_window(&win, "", Some(0), "SELFTEST OK\n", ""));
+        assert!(!should_report_unseen_window(&win, "", Some(0), "", "files changed by this command:\n- created snap.png\n"));
+        // Silent GUI launch, failure, timeout, or dialog stop: still reported.
+        assert!(should_report_unseen_window(&win, "", Some(0), "   ", ""));
+        assert!(should_report_unseen_window(&win, "", Some(1), "error\n", ""));
+        assert!(should_report_unseen_window(&win, "timed out", None, "partial\n", ""));
+        assert!(should_report_unseen_window(&win, "stopped, as it was waiting on a dialog nobody can see", None, "", ""));
+        assert!(!should_report_unseen_window(&[], "timed out", None, "", ""));
     }
 
     #[cfg(windows)]

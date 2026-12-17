@@ -197,6 +197,25 @@ unsafe fn open_station() -> Result<usize, String> {
     }
 }
 
+/// Whether a window on the hidden command desktop is an unseen runtime/OS helper (IME, .NET/WPF broadcast or
+/// notification windows, etc.) that appears whenever a process loads GUI or .NET assemblies, rather than a real window.
+fn is_unseen_helper_window(class: &str, title: &str) -> bool {
+    const HELPER_CLASSES: [&str; 10] = [
+        "IME", "MSCTFIME", "GDI+", "Chrome_", "Base_", "tooltips",
+        "CicMarshal", "OleMainThread", "CiceroUIWndFrame", ".NET-BroadcastEventWindow",
+    ];
+    const HELPER_TITLES: [&str; 5] = [
+        "SystemResourceNotifyWindow",
+        "MediaContextNotificationWindow",
+        "CiceroUIWndFrame",
+        "Default IME",
+        "MSCTFIME UI",
+    ];
+    HELPER_CLASSES.iter().any(|helper| class.starts_with(helper))
+        || title.starts_with(".NET-BroadcastEventWindow")
+        || HELPER_TITLES.contains(&title)
+}
+
 impl Desktop {
     unsafe fn new(sid: PSID) -> Result<Desktop, String> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -239,8 +258,7 @@ impl Desktop {
             let title_length = GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32).max(0) as usize;
             let (class, title) = (String::from_utf16_lossy(&class[..class_length]), String::from_utf16_lossy(&title[..title_length]));
             // (nothing is ever "visible" in a station with no screen. These are a program's own unseen helpers, there for any that uses windows at all)
-            const HELPERS: [&str; 8] = ["IME", "MSCTFIME", "GDI+", "Chrome_", "Base_", "tooltips", "CicMarshal", "OleMainThread"];
-            if !HELPERS.iter().any(|helper| class.starts_with(helper)) {
+            if !is_unseen_helper_window(&class, &title) {
                 found.push((class, title));
             }
             1
@@ -3817,6 +3835,28 @@ mod tests {
         assert!(name.contains('\\') && name.contains("DogmindExec-"), "{name}");
         // SAFETY: as above.
         assert!(unsafe { desktop.windows() }.is_empty());
+    }
+
+    #[test]
+    fn unseen_runtime_helper_windows_are_filtered_out() {
+        for (class, title) in [
+            ("IME", "Default IME"),
+            (".NET-BroadcastEventWindow.4.0.0.0.1e8536.0", ".NET-BroadcastEventWindow.4.0.0.0.1e8536.0"),
+            ("HwndWrapper[DefaultDomain;;abc]", "SystemResourceNotifyWindow"),
+            ("HwndWrapper[App;;abc]", "MediaContextNotificationWindow"),
+            ("CiceroUIWndFrame", "CiceroUIWndFrame"),
+            ("SomeClass", ".NET-BroadcastEventWindow.4.0.0.0.deadbeef.0"),
+        ] {
+            assert!(is_unseen_helper_window(class, title), "should ignore helper ({class:?}, {title:?})");
+        }
+        for (class, title) in [
+            ("HwndWrapper[SumiClock;;abc]", "SumiClock"),
+            ("#32770", ""),
+            ("#32770", "Error"),
+            ("Notepad", "Untitled - Notepad"),
+        ] {
+            assert!(!is_unseen_helper_window(class, title), "should keep real window ({class:?}, {title:?})");
+        }
     }
 
     #[test]
