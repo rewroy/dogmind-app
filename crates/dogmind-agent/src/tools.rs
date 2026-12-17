@@ -1476,7 +1476,7 @@ impl Workbench {
         if edit.get("count").is_some() {
             return Err(format!("edit {which}: a span given by its lines is changed once, so it takes no count: nothing was changed"));
         }
-        let given = edit.get("path").and_then(Value::as_str).or(if expected.len() == 1 { expected.first().copied() } else { None })
+        let given = edit.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()).or(if expected.len() == 1 { expected.first().copied() } else { None })
             .ok_or_else(|| format!("edit {which}: path is required"))?;
         let path = resolve(workspace, given);
         let bytes = std::fs::metadata(&path).ok().filter(|data| data.len() <= MOST_READ_WHOLE).and_then(|_| std::fs::read(&path).ok())
@@ -1543,16 +1543,23 @@ impl Workbench {
         Ok(whole_edit)
     }
 
-    /// The file an edit with no path is for, where it can be told: of the files read in this session, the one, and only one, that has its old_string as
-    /// many times as the edit says (once, or `count`), as it is now. Its path, and its name as it is said back. None where the edit has a path,
-    /// expected_files names its one file, or no file or more than one would do: the edit is refused for its missing path, as before.
-    fn path_by_reads(&self, edit: &Value, workspace: &Path, expected: &[&str]) -> Option<(String, String)> {
-        if edit.get("path").and_then(Value::as_str).is_some() || expected.len() == 1 {
+    /// The file an edit with no path is for, where it can be told: of the files read or touched in this session (`self.reads` and `self.seen`),
+    /// the one, and only one, that has its old_string as many times as the edit says (once, or `count`), as it is now. Returns its path, its
+    /// display name, and whether it was read via `read_file` in this session. None where the edit has a path, expected_files names its one file,
+    /// or no file or more than one would do: the edit is refused for its missing path, as before.
+    fn path_by_reads(&self, edit: &Value, workspace: &Path, expected: &[&str]) -> Option<(String, String, bool)> {
+        if edit.get("path").and_then(Value::as_str).is_some_and(|path| !path.is_empty()) || expected.len() == 1 {
             return None;
         }
         let old = edit.get("old_string").and_then(Value::as_str).filter(|old| !old.is_empty())?;
         let times = edit.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
-        let mut holding = self.reads.keys().filter(|path| {
+        let mut candidates: Vec<&PathBuf> = Vec::with_capacity(self.reads.len() + self.seen.len());
+        for path in self.reads.keys().chain(self.seen.keys()) {
+            if !candidates.iter().any(|existing| same_patch_path(existing, path)) {
+                candidates.push(path);
+            }
+        }
+        let mut holding = candidates.into_iter().filter(|path| {
             std::fs::metadata(path).is_ok_and(|data| data.len() <= MOST_READ_WHOLE) && std::fs::read(path).ok().and_then(|bytes| text_of_file(&bytes)).is_some_and(|(text, _)| {
                 let exact = text.matches(old).count();
                 exact == times || (exact == 0 && patch_has_crlf_variant(old, &text) && text.matches(&old.replace('\n', "\r\n")).count() == times)
@@ -1562,15 +1569,17 @@ impl Workbench {
         if holding.next().is_some() {
             return None;
         }
+        let in_reads = self.reads.keys().any(|known| same_patch_path(known, found));
         let said = found.strip_prefix(workspace).unwrap_or(found).display().to_string();
-        Some((found.display().to_string(), said))
+        Some((found.display().to_string(), said, in_reads))
     }
 
     /// An apply_patch's arguments as they are to be weighed, shown, kept for a rewind and run: the agent takes every apply_patch through this before its gate
     /// (run_gated_call, and a cut write it would keep). Edits written as a string of JSON are the list (a model sent its edits so twice in one conversation, and each
-    /// was refused and sent again), and an edit with no path has the one file read in this session that has its old_string, its path written in (path_by_reads),
-    /// with the line the result is to carry for each edit so placed. Placed only at the run, such an edit was weighed as writing nothing, and a git hook, git's
-    /// config or a file outside the workspace that had been read was written with no card and no copy kept for a rewind. An error where the string is no JSON.
+    /// was refused and sent again), an edit with no path inherits a top-level `path` if given, or otherwise takes the one file read or touched in this session that
+    /// has its old_string (`path_by_reads`), with the line the result is to carry for each edit so placed. Placed only at the run, such an edit was weighed as writing
+    /// nothing, and a git hook, git's config or a file outside the workspace that had been read was written with no card and no copy kept for a rewind. An error where
+    /// the string is no JSON.
     pub(crate) fn normalized_patch(&self, arguments: &Value, workspace: &Path) -> Result<(Value, Vec<String>), String> {
         let mut normalized = arguments.clone();
         let decoded;
@@ -1589,15 +1598,25 @@ impl Workbench {
             return Ok((normalized, Vec::new()));
         };
         let expected: Vec<&str> = arguments.get("expected_files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        let top_path = arguments.get("path").and_then(Value::as_str).filter(|path| !path.is_empty());
         let mut notes = Vec::new();
-        let placed: Vec<Value> = list.iter().enumerate().map(|(number, edit)| match self.path_by_reads(edit, workspace, &expected) {
-            Some((path, given)) => {
-                notes.push(format!("edit {} had no path: it was applied to {given}, the one file read in this session that has its old_string", number + 1));
-                let mut placed = edit.clone();
-                placed["path"] = json!(path);
-                placed
+        let placed: Vec<Value> = list.iter().enumerate().map(|(number, edit)| {
+            let has_path = edit.get("path").and_then(Value::as_str).is_some_and(|path| !path.is_empty());
+            if !has_path {
+                if let (Some(path), Some(fields)) = (top_path, edit.as_object()) {
+                    let mut placed = fields.clone();
+                    placed.insert("path".into(), json!(path));
+                    return Value::Object(placed);
+                }
+                if let Some((path, given, in_reads)) = self.path_by_reads(edit, workspace, &expected) {
+                    let kind = if in_reads { "read" } else { "touched" };
+                    notes.push(format!("edit {} had no path: it was applied to {given}, the one file {kind} in this session that has its old_string", number + 1));
+                    let mut placed = edit.clone();
+                    placed["path"] = json!(path);
+                    return placed;
+                }
             }
-            None => edit.clone(),
+            edit.clone()
         }).collect();
         normalized["edits"] = Value::Array(placed);
         Ok((normalized, notes))
@@ -1617,7 +1636,7 @@ impl Workbench {
         let edits = &by_lines;
         let mut files: Vec<PatchFile> = Vec::new();
         for (number, edit) in edits.iter().enumerate() {
-            let given = edit.get("path").and_then(Value::as_str).or(if expected.len() == 1 { expected.first().copied() } else { None })
+            let given = edit.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()).or(if expected.len() == 1 { expected.first().copied() } else { None })
                 .ok_or_else(|| format!("edit {}: path is required", number + 1))?;
             let path = resolve(workspace, given);
             if !expected.is_empty() && !expected.iter().any(|name| same_patch_path(&resolve(workspace, name), &path)) {
@@ -5553,6 +5572,59 @@ mod tests {
         assert!(normalized_run(&mut bench, &patch("let shared = 0;")).unwrap_err().contains("path is required"), "two read files have it");
         assert!(normalized_run(&mut bench, &patch("let c = 3;")).unwrap_err().contains("path is required"), "the one that has it was not read");
         assert_eq!(std::fs::read_to_string(dir.path().join("c.js")).unwrap(), "let c = 3;\n");
+    }
+
+    /// An edit with no path can also resolve to a file created in this session (`self.seen`), while remaining strict on ambiguity,
+    /// and a top-level `path` on `apply_patch` fills in edits that omit their own `path` without overriding per-edit paths.
+    #[test]
+    fn an_edit_with_no_path_resolves_created_files_and_top_level_path_fallback() {
+        let (dir, mut bench, cancel) = bench();
+        let normalized_run = |bench: &mut Workbench, arguments: &Value| -> Result<(String, Vec<String>), String> {
+            let (normalized, notes) = bench.normalized_patch(arguments, dir.path())?;
+            bench.run("apply_patch", &normalized, dir.path(), &cancel).map(|said| (said, notes))
+        };
+        bench.run("create_file", &json!({"path": "created.cs", "content": "int createdOnly = 1;\nint common = 0;\n"}), dir.path(), &cancel).unwrap();
+        bench.run("create_file", &json!({"path": "other.cs", "content": "int otherOnly = 2;\nint common = 0;\n"}), dir.path(), &cancel).unwrap();
+
+        // Unique match in a created file (`self.seen`, never read with `read_file`): resolved before the gate.
+        let patch_created = json!({"edits": [{"old_string": "int createdOnly = 1;", "new_string": "int createdOnly = 42;"}]});
+        let (normalized, notes) = bench.normalized_patch(&patch_created, dir.path()).unwrap();
+        assert!(normalized["edits"][0]["path"].as_str().is_some_and(|path| path.ends_with("created.cs")), "{normalized}");
+        assert!(patched_paths(&normalized).iter().any(|path| path.ends_with("created.cs")), "{normalized}");
+        assert_eq!(notes, ["edit 1 had no path: it was applied to created.cs, the one file touched in this session that has its old_string"]);
+        bench.run("apply_patch", &normalized, dir.path(), &cancel).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("created.cs")).unwrap(), "int createdOnly = 42;\nint common = 0;\n");
+
+        // Ambiguous match across two created files: still refused.
+        let ambiguous = json!({"edits": [{"old_string": "int common = 0;", "new_string": "int common = 9;"}]});
+        assert!(normalized_run(&mut bench, &ambiguous).unwrap_err().contains("path is required"));
+
+        // Top-level `path` fills in edits with missing/empty `path`, while keeping per-edit `path` intact.
+        let top_level = json!({
+            "path": "created.cs",
+            "edits": [
+                {"old_string": "int common = 0;", "new_string": "int common = 10;"},
+                {"path": "", "old_string": "int createdOnly = 42;", "new_string": "int createdOnly = 43;"},
+                {"path": "other.cs", "old_string": "int otherOnly = 2;", "new_string": "int otherOnly = 20;"}
+            ]
+        });
+        let (normalized_top, notes_top) = bench.normalized_patch(&top_level, dir.path()).unwrap();
+        assert!(notes_top.is_empty(), "explicit top-level path needs no guessed-file note: {notes_top:?}");
+        assert_eq!(normalized_top["edits"][0]["path"].as_str(), Some("created.cs"));
+        assert_eq!(normalized_top["edits"][1]["path"].as_str(), Some("created.cs"));
+        assert_eq!(normalized_top["edits"][2]["path"].as_str(), Some("other.cs"));
+        assert_eq!(patched_paths(&normalized_top), ["created.cs", "other.cs"]);
+        bench.run("apply_patch", &normalized_top, dir.path(), &cancel).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("created.cs")).unwrap(), "int createdOnly = 43;\nint common = 10;\n");
+        assert_eq!(std::fs::read_to_string(dir.path().join("other.cs")).unwrap(), "int otherOnly = 20;\nint common = 0;\n");
+
+        // Top-level `path` still respects `expected_files` validation.
+        let mismatch = json!({
+            "path": "other.cs",
+            "expected_files": ["created.cs"],
+            "edits": [{"old_string": "int common = 0;", "new_string": "int common = 1;"}]
+        });
+        assert!(normalized_run(&mut bench, &mismatch).unwrap_err().contains("not in expected_files"));
     }
 
     /// A span named by the lines read_file numbered is changed with only its first and last lines written; a span of a file not read, changed since,
