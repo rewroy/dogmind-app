@@ -462,8 +462,12 @@ pub fn goal_closing(how: &str) -> String {
 /// Before the turn's answer, once: the files it made that its answer does not name, to delete those that were only for checking. In two lottery turns a DeepSeek model left
 /// _cdncheck.html, _t3.html, _tmp_all_super.html, _tmp_kuji_full.html and _tmp_make.py in the person's folder beside the page it was asked for.
 pub fn scratch_files(files: &[String], goal: bool) -> String {
-    let then = if goal { "then call finish_goal again" } else { "then give your answer again" };
-    format!("{DRAFT_NOTE}Files you made in this turn that neither your answer nor the user names: {}. Delete those that were only for checking, in one command, and keep what the user's work needs; {then}.", files.join(", "))
+    let (said, then) = if goal {
+        ("your finish_goal evidence", "then call finish_goal again")
+    } else {
+        ("your answer", "then give your answer again")
+    };
+    format!("{DRAFT_NOTE}Files you made in this turn that neither {said} nor the user names: {}. Delete those that were only for checking, in one command, and keep what the user's work needs; {then}.", files.join(", "))
 }
 
 /// What is said of a page whose module scripts load its own files: a browser refuses those from file://, which this check allows. It used to say to check it through a local server,
@@ -1468,5 +1472,14 @@ mod tests {
         let by_name = told_by_name(&tools);
         assert!(by_name.contains("mcp__big__a"), "largest server falls back to name-only first");
         assert!(!by_name.contains("mcp__small__b"), "remaining server now fits under TOTAL_SERVER_TOOLS_BUDGET");
+    }
+
+    #[test]
+    fn scratch_files_names_evidence_for_finish_goal_and_answer_otherwise() {
+        let files = vec!["_probe.py".to_string()];
+        let for_goal = scratch_files(&files, true);
+        assert!(for_goal.contains("neither your finish_goal evidence nor the user names") && for_goal.contains("then call finish_goal again"), "{for_goal}");
+        let for_answer = scratch_files(&files, false);
+        assert!(for_answer.contains("neither your answer nor the user names") && for_answer.contains("then give your answer again"), "{for_answer}");
     }
 }
