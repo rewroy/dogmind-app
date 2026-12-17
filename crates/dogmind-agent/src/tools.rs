@@ -1599,8 +1599,16 @@ impl Workbench {
         };
         let expected: Vec<&str> = arguments.get("expected_files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
         let top_path = arguments.get("path").and_then(Value::as_str).filter(|path| !path.is_empty());
+        let has_real_edit = list.len() > 1 && list.iter().any(|edit| !is_empty_noop_edit(edit));
         let mut notes = Vec::new();
         let placed: Vec<Value> = list.iter().enumerate().map(|(number, edit)| {
+            if has_real_edit && is_empty_noop_edit(edit) {
+                let target = edit.get("path").and_then(Value::as_str).filter(|path| !path.is_empty());
+                let label = target.map_or_else(|| format!("edit {}", number + 1), |path| format!("edit {} ({path})", number + 1));
+                notes.push(format!("{label} had empty old_string and new_string and was skipped"));
+                // Keep the slot without a path so edit numbers never shift while gates/rewind ignore the skipped entry.
+                return json!({"old_string": "", "new_string": ""});
+            }
             let has_path = edit.get("path").and_then(Value::as_str).is_some_and(|path| !path.is_empty());
             if !has_path {
                 if let (Some(path), Some(fields)) = (top_path, edit.as_object()) {
@@ -1631,48 +1639,124 @@ impl Workbench {
             return Err("edits is empty: provide at least one edit".into());
         }
         let expected: Vec<&str> = arguments.get("expected_files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-        // (a span given by its lines is its own text from here on, each by the file as it is before any edit lands, as the lines were numbered then)
-        let by_lines: Vec<Value> = edits.iter().enumerate().map(|(number, edit)| self.edit_by_lines(number, edit, workspace, &expected)).collect::<Result<_, _>>()?;
-        let edits = &by_lines;
-        let mut files: Vec<PatchFile> = Vec::new();
-        for (number, edit) in edits.iter().enumerate() {
-            let given = edit.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()).or(if expected.len() == 1 { expected.first().copied() } else { None })
-                .ok_or_else(|| format!("edit {}: path is required", number + 1))?;
-            let path = resolve(workspace, given);
-            if !expected.is_empty() && !expected.iter().any(|name| same_patch_path(&resolve(workspace, name), &path)) {
-                return Err(format!("{given} is not in expected_files: nothing was changed"));
+        let total = edits.len();
+        let has_real_edit = total > 1 && edits.iter().any(|edit| !is_empty_noop_edit(edit));
+        // (validate independent files in the batch before refusing, while stopping per file at its first failure so
+        // dependent edits on the same file are never falsely blamed; disk writes remain all-or-nothing)
+        let mut errors: Vec<String> = Vec::new();
+        let mut failed_files: Vec<PathBuf> = Vec::new();
+        let mark_failed_file = |failed: &mut Vec<PathBuf>, path: &Path| {
+            if !failed.iter().any(|known| same_patch_path(known, path)) {
+                failed.push(path.to_path_buf());
             }
-            let old = text_arg(edit, "old_string").map_err(|error| format!("edit {}: {error}", number + 1))?;
-            let new = text_arg(edit, "new_string").map_err(|error| format!("edit {}: {error}", number + 1))?;
+        };
+        let mut expanded: Vec<(usize, Value)> = Vec::with_capacity(total);
+        for (number, edit) in edits.iter().enumerate() {
+            if has_real_edit && is_empty_noop_edit(edit) {
+                continue;
+            }
+            match self.edit_by_lines(number, edit, workspace, &expected) {
+                Ok(resolved) => expanded.push((number, resolved)),
+                Err(error) => {
+                    if let Some(given) = edit.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()).or(if expected.len() == 1 { expected.first().copied() } else { None }) {
+                        mark_failed_file(&mut failed_files, &resolve(workspace, given));
+                    }
+                    errors.push(error);
+                }
+            }
+        }
+        let mut files: Vec<PatchFile> = Vec::new();
+        let mut applied_edits: Vec<&Value> = Vec::with_capacity(expanded.len());
+        for (number, edit) in &expanded {
+            let number = *number;
+            let Some(given) = edit.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()).or(if expected.len() == 1 { expected.first().copied() } else { None }) else {
+                errors.push(format!("edit {}: path is required", number + 1));
+                continue;
+            };
+            let path = resolve(workspace, given);
+            if failed_files.iter().any(|known| same_patch_path(known, &path)) {
+                continue;
+            }
+            if !expected.is_empty() && !expected.iter().any(|name| same_patch_path(&resolve(workspace, name), &path)) {
+                mark_failed_file(&mut failed_files, &path);
+                errors.push(format!("{given} is not in expected_files: nothing was changed"));
+                continue;
+            }
+            let old = match text_arg(edit, "old_string") {
+                Ok(old) => old,
+                Err(error) => {
+                    mark_failed_file(&mut failed_files, &path);
+                    errors.push(format!("edit {}: {error}", number + 1));
+                    continue;
+                }
+            };
+            let new = match text_arg(edit, "new_string") {
+                Ok(new) => new,
+                Err(error) => {
+                    mark_failed_file(&mut failed_files, &path);
+                    errors.push(format!("edit {}: {error}", number + 1));
+                    continue;
+                }
+            };
             let count = match edit.get("count") {
                 None => 1,
-                Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| format!("edit {}: count must be a whole number, 1 or more, for example 2: nothing was changed", number + 1))?,
+                Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) => n,
+                    None => {
+                        mark_failed_file(&mut failed_files, &path);
+                        errors.push(format!("edit {}: count must be a whole number, 1 or more, for example 2: nothing was changed", number + 1));
+                        continue;
+                    }
+                },
             };
             // (0 asked for no change at all: with old_string absent it found nothing, changed nothing, and was reported as applied)
             if count == 0 {
-                return Err(format!("edit {}: count 0 asks for no change, so there is no edit to apply: give the number of times old_string is there, or leave count out to change it once: nothing was changed", number + 1));
+                mark_failed_file(&mut failed_files, &path);
+                errors.push(format!("edit {}: count 0 asks for no change, so there is no edit to apply: give the number of times old_string is there, or leave count out to change it once: nothing was changed", number + 1));
+                continue;
             }
             if old.is_empty() {
-                return Err(format!("edit {}: old_string is empty", number + 1));
+                mark_failed_file(&mut failed_files, &path);
+                errors.push(format!("edit {}: old_string is empty", number + 1));
+                continue;
             }
             let slot = match files.iter().position(|file| same_patch_path(&file.path, &path)) {
                 Some(slot) => slot,
                 None => {
                     if !path.exists() {
-                        return Err(format!("{}: it does not exist: nothing was changed", path.display()));
+                        mark_failed_file(&mut failed_files, &path);
+                        errors.push(format!("{}: it does not exist: nothing was changed", path.display()));
+                        continue;
                     }
                     // (no read is asked for, nor that the file is as it was read: old_string has to be there as often as asked, as it is now, and that is
                     // what keeps an edit to what the model knows of the file. A file the model had written itself and knew to the byte was refused for not
                     // having been read in the session, and 5,207 characters were sent again after a read for nothing.)
                     // (held whole to cut and join its text: one larger than memory is refused before it is read, as read_file does)
-                    let size = std::fs::metadata(&path).map_err(|error| format!("{}: {error}: nothing was changed", path.display()))?.len();
+                    let size = match std::fs::metadata(&path) {
+                        Ok(meta) => meta.len(),
+                        Err(error) => {
+                            mark_failed_file(&mut failed_files, &path);
+                            errors.push(format!("{}: {error}: nothing was changed", path.display()));
+                            continue;
+                        }
+                    };
                     if size > MOST_READ_WHOLE {
-                        return Err(format!("{} is too large to edit here, at {} MB: use a command that changes just the part you need: nothing was changed", path.display(), size / 1_048_576));
+                        mark_failed_file(&mut failed_files, &path);
+                        errors.push(format!("{} is too large to edit here, at {} MB: use a command that changes just the part you need: nothing was changed", path.display(), size / 1_048_576));
+                        continue;
                     }
-                    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}: nothing was changed", path.display()))?;
+                    let bytes = match std::fs::read(&path) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            mark_failed_file(&mut failed_files, &path);
+                            errors.push(format!("{}: {error}: nothing was changed", path.display()));
+                            continue;
+                        }
+                    };
                     let Some((mut text, encoding)) = text_of_file(&bytes) else {
-                        return Err(format!("{given} is binary: nothing was changed"));
+                        mark_failed_file(&mut failed_files, &path);
+                        errors.push(format!("{given} is binary: nothing was changed"));
+                        continue;
                     };
                     let form = Form::from_text(&bytes, &text, encoding);
                     if encoding == "utf-8" && !form.mark.is_empty() {
@@ -1680,9 +1764,11 @@ impl Workbench {
                     }
                     // A readable file may still have been decoded lossily. Do not rewrite bytes the decoder cannot recover.
                     if !form.encode(&text, true).is_ok_and(|encoded| encoded == bytes) {
-                        return Err(format!("{given} cannot be decoded and re-encoded without changing its bytes: nothing was changed"));
+                        mark_failed_file(&mut failed_files, &path);
+                        errors.push(format!("{given} cannot be decoded and re-encoded without changing its bytes: nothing was changed"));
+                        continue;
                     }
-                    files.push(PatchFile { path, original: bytes, form, before: text.clone(), after: text });
+                    files.push(PatchFile { path: path.clone(), original: bytes, form, before: text.clone(), after: text });
                     files.len() - 1
                 }
             };
@@ -1709,14 +1795,32 @@ impl Workbench {
                 // (edit 1 is the first: a model takes it either way, and goes looking in the wrong one)
                 let start: String = old.trim().chars().take(40).collect();
                 let hint = patch_count_hint(text, &old, found, count);
-                return Err(format!("edit {} of {} (`{start}`): old_string occurs {found} times in {given}, not {count}: nothing was changed. {hint}", number + 1, edits.len()));
+                mark_failed_file(&mut failed_files, &path);
+                errors.push(format!("edit {} of {total} (`{start}`): old_string occurs {found} times in {given}, not {count}: nothing was changed. {hint}", number + 1));
+                continue;
             }
             let changed = replace_with_the_line_end_there(text, &old, &new);
             if changed.is_empty() && !edit.get("allow_empty_file").and_then(Value::as_bool).unwrap_or(false) {
-                return Err(format!("edit {} would leave {given} empty: nothing was changed", number + 1));
+                mark_failed_file(&mut failed_files, &path);
+                errors.push(format!("edit {} would leave {given} empty: nothing was changed", number + 1));
+                continue;
             }
             *text = changed;
+            applied_edits.push(edit);
         }
+        if !errors.is_empty() {
+            if errors.len() == 1 {
+                return Err(errors.pop().unwrap());
+            }
+            const MAX_REPORTED_ERRORS: usize = 4;
+            let shown: Vec<&str> = errors.iter().take(MAX_REPORTED_ERRORS).map(String::as_str).collect();
+            let mut summary = format!("{} of {total} edits failed: nothing was changed.\n{}", errors.len(), shown.join("\n"));
+            if errors.len() > MAX_REPORTED_ERRORS {
+                summary.push_str(&format!("\n... and {} more failed edits.", errors.len() - MAX_REPORTED_ERRORS));
+            }
+            return Err(summary);
+        }
+        let edits = &applied_edits;
         for file in &mut files {
             if file.form.encoding == "utf-8" && file.form.mark.is_empty() && powershell_wants_a_mark(&file.path, file.before.is_ascii(), file.after.as_bytes()) {
                 file.form.mark = UTF8_MARK;
@@ -2165,6 +2269,14 @@ fn walker_matching(root: &Path, deep: bool, glob: Option<ignore::overrides::Over
     walk
 }
 
+/// Whether an edit in an `apply_patch` batch is a harmless no-op with both `old_string` and `new_string` empty.
+fn is_empty_noop_edit(edit: &Value) -> bool {
+    edit.get("start_line").is_none()
+        && edit.get("end_line").is_none()
+        && edit.get("old_string").and_then(Value::as_str) == Some("")
+        && edit.get("new_string").and_then(Value::as_str) == Some("")
+}
+
 /// Match locations refer to the working text for this edit, including earlier edits in the same patch.
 fn patch_count_hint(text: &str, old: &str, found: usize, expected: usize) -> String {
     if found == 0 {
@@ -2184,22 +2296,113 @@ fn patch_count_hint(text: &str, old: &str, found: usize, expected: usize) -> Str
     format!("Match start lines at this edit: {}. {advice}", lines.join(", "))
 }
 
-/// Where the first line of an edit that did not match is, if its words are there with other spacing.
+/// Where a missed edit lives in the working text, with enough of the real lines to fix it without another read_file.
+/// Checks the first non-empty line first; when that line is repeated (e.g. an attribute like `[DllImport(...)]`) or already
+/// deleted, falls back to the most distinctive unique line anywhere in `old` so multi-line misses still pinpoint the real block.
 fn nearest_line(text: &str, old: &str) -> String {
+    const MAX_EXCERPT_LINES: usize = 12;
+    const MAX_EXCERPT_BYTES: usize = 800;
+    const LONG_WINDOW_LINES: usize = 6;
+
     let squeeze = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut requested = old.lines().skip_while(|line| line.trim().is_empty());
-    let Some(first) = requested.next().map(squeeze) else { return String::new() };
-    let places: Vec<usize> = text.lines().enumerate().filter(|(_, line)| squeeze(line) == first).map(|(at, _)| at).take(5).collect();
+    let old_lines: Vec<&str> = old.lines().collect();
+    let Some(first_idx) = old_lines.iter().position(|line| !line.trim().is_empty()) else {
+        return String::new();
+    };
+    let first = squeeze(old_lines[first_idx]);
+    let file_lines: Vec<&str> = text.lines().collect();
+    let file_squeezed: Vec<String> = file_lines.iter().map(|line| squeeze(line)).collect();
+
+    let format_excerpt = |start: usize, count: usize| -> Option<String> {
+        if count == 0 || count > MAX_EXCERPT_LINES || start >= file_lines.len() {
+            return None;
+        }
+        let end = (start + count).min(file_lines.len());
+        let nearby = &file_lines[start..end];
+        if nearby.iter().map(|line| line.len() + 1).sum::<usize>() > MAX_EXCERPT_BYTES {
+            return None;
+        }
+        Some(format!(". At this edit, the working text starting at line {} is:\n{}", start + 1, nearby.join("\n")))
+    };
+
+    let format_mismatch_window = |block_start: usize| -> Option<String> {
+        let mut diff_off = 0usize;
+        for (offset, old_line) in old_lines[first_idx..].iter().enumerate() {
+            let file_idx = block_start + offset;
+            if file_idx >= file_squeezed.len() || file_squeezed[file_idx] != squeeze(old_line) {
+                diff_off = offset;
+                break;
+            }
+        }
+        let mismatch_line = (block_start + diff_off).min(file_lines.len().saturating_sub(1));
+        let win_start = mismatch_line.saturating_sub(1);
+        let win_end = (win_start + LONG_WINDOW_LINES).min(file_lines.len());
+        let nearby = &file_lines[win_start..win_end];
+        if nearby.is_empty() || nearby.iter().map(|line| line.len() + 1).sum::<usize>() > MAX_EXCERPT_BYTES {
+            return None;
+        }
+        Some(format!(
+            ". First mismatch near line {}; at this edit, the working text starting at line {} is:\n{}",
+            mismatch_line + 1,
+            win_start + 1,
+            nearby.join("\n")
+        ))
+    };
+
+    let places: Vec<usize> = file_squeezed.iter().enumerate().filter(|(_, line)| **line == first).map(|(at, _)| at).take(5).collect();
+    let span_len = old_lines.len() - first_idx;
     if let [at] = places.as_slice() {
-        // A short complete excerpt is safe to copy. For long or ambiguous matches, give the locations.
-        let lines = 1 + requested.take(5).count();
-        if lines <= 5 {
-            let nearby: Vec<_> = text.lines().skip(*at).take(lines).collect();
-            if nearby.iter().map(|line| line.len() + 1).sum::<usize>() <= 640 {
-                return format!(". At this edit, the working text starting at line {} is:\n{}", at + 1, nearby.join("\n"));
+        if let Some(excerpt) = format_excerpt(*at, span_len) {
+            return excerpt;
+        }
+        if span_len > MAX_EXCERPT_LINES {
+            if let Some(window) = format_mismatch_window(*at) {
+                return window;
             }
         }
     }
+
+    // First line was either absent (e.g. already removed in an earlier edit) or ambiguous (e.g. a repeated attribute).
+    // Look for a unique distinctive line later in `old` to anchor the real working text.
+    if places.len() != 1 {
+        let mut best_anchor: Option<(usize, usize, usize)> = None; // (squeezed_len, old_offset_from_first, file_idx)
+        for (rel_idx, line) in old_lines[first_idx + 1..].iter().enumerate() {
+            let sq = squeeze(line);
+            if sq.len() < 6 || !sq.chars().any(char::is_alphanumeric) {
+                continue;
+            }
+            let mut hits = file_squeezed.iter().enumerate().filter(|(_, f)| **f == sq).map(|(i, _)| i);
+            let Some(file_at) = hits.next() else { continue };
+            if hits.next().is_some() {
+                continue;
+            }
+            let old_off = rel_idx + 1;
+            if best_anchor.is_none_or(|(best_len, _, _)| sq.len() > best_len) {
+                best_anchor = Some((sq.len(), old_off, file_at));
+            }
+        }
+        if let Some((_, old_off, file_at)) = best_anchor {
+            let mut block_start = file_at.saturating_sub(old_off);
+            if block_start > 0 && (places.is_empty() || file_squeezed[block_start - 1] == first) {
+                block_start -= 1;
+            }
+            let needed = span_len.max(file_at + 1 - block_start);
+            if let Some(excerpt) = format_excerpt(block_start, needed) {
+                return excerpt;
+            }
+            if needed > MAX_EXCERPT_LINES {
+                if let Some(window) = format_mismatch_window(block_start) {
+                    return window;
+                }
+            }
+            return format!(
+                ". Line {} of old_string is at line {}, spaced differently or with different surrounding lines: read there",
+                first_idx + old_off + 1,
+                file_at + 1
+            );
+        }
+    }
+
     if !places.is_empty() {
         let numbers: Vec<_> = places.iter().map(|at| (at + 1).to_string()).collect();
         return format!(". Its first line is at line {}, spaced differently or followed by other lines: read there", numbers.join(", "));
@@ -2208,7 +2411,7 @@ fn nearest_line(text: &str, old: &str) -> String {
     // How alike two lines are is how many of their pairs of letters they share, against how many they have: a long line that holds the same letters elsewhere is not
     // like the line. (By the letters alone, a long line of the file won over the line that differed by one word, and the model was shown that one.)
     let wanted = letter_pairs(&first);
-    let best = text.lines().enumerate().map(|(at, line)| (alike(&wanted, &letter_pairs(&squeeze(line))), at, line)).max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+    let best = file_lines.iter().enumerate().map(|(at, line)| (alike(&wanted, &letter_pairs(&file_squeezed[at])), at, *line)).max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
     match best {
         Some((score, at, line)) if score >= 0.6 => format!(". The nearest is line {}, character for character: {}", at + 1, line.trim().chars().take(240).collect::<String>()),
         _ => String::new(),
@@ -5123,7 +5326,102 @@ mod power_tests {
         assert!(ambiguous.contains("line 1, 3") && !ambiguous.contains('\n'));
         let long = format!("color\n{}", "長".repeat(300));
         assert!(!nearest_line(&long, "color\nz").contains('長'));
-        assert!(!nearest_line("color\na\nb\nc\nd\ne", "color\nz\nz\nz\nz\nz").contains('\n'));
+        // Medium multi-line spans (up to 12 lines) show the working text directly so the model avoids an extra read_file.
+        let six = nearest_line("color\na\nb\nc\nd\ne", "color\nz\nz\nz\nz\nz");
+        assert!(six.ends_with("line 1 is:\ncolor\na\nb\nc\nd\ne"), "{six}");
+        // Very long spans (> 12 lines) pinpoint a compact window around the first mismatch instead of dumping the whole block.
+        let mut many_file = vec!["header_line"];
+        many_file.extend((1..=20).map(|_| "same_body_line"));
+        many_file[10] = "real_diverged_line";
+        let mut many_old = vec!["header_line"];
+        many_old.extend((1..=20).map(|_| "same_body_line"));
+        let window = nearest_line(&many_file.join("\n"), &many_old.join("\n"));
+        assert!(window.contains("First mismatch near line 11") && window.contains("real_diverged_line"), "{window}");
+        assert!(window.lines().count() <= 8, "{window}");
+    }
+
+    #[test]
+    fn a_missing_patch_anchors_on_unique_later_line_when_first_is_repeated_or_deleted() {
+        let dll = [
+            "    [DllImport(\"user32.dll\")]",
+            "    public static extern bool SetCursorPos(int X, int Y);",
+            "    [DllImport(\"user32.dll\")]",
+            "    [return: MarshalAs(UnmanagedType.Bool)]",
+            "    public static extern bool MoveWindow(IntPtr hWnd, int X, int Y);",
+        ].join("\n");
+        let old = "    [DllImport(\"user32.dll\")]\n    public static extern bool MoveWindow(IntPtr hWnd, int X, int Y);";
+        let hint = nearest_line(&dll, old);
+        assert!(hint.contains("[return: MarshalAs(UnmanagedType.Bool)]") && hint.contains("MoveWindow"), "{hint}");
+
+        let deleted_first = "    await Task.Delay(900);\n    double op0 = _opacity;\n    bool snd0 = _sound;";
+        let stale_old = "    await ProbeMoves(sb);\n    double op0 = _opacity;\n    bool snd0 = _sound;";
+        let hint2 = nearest_line(deleted_first, stale_old);
+        assert!(hint2.contains("double op0 = _opacity;") && hint2.contains("await Task.Delay(900);"), "{hint2}");
+    }
+
+    #[test]
+    fn apply_patch_reports_all_failing_edits_and_skips_empty_noop_in_batch() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let mut bench = Workbench::default();
+        let cancel = AtomicBool::new(false);
+        let file_a = dir.path().join("a.txt");
+        let file_b = dir.path().join("b.txt");
+        std::fs::write(&file_a, "alpha\nbeta\ngamma\n").unwrap();
+        std::fs::write(&file_b, "one\ntwo\n").unwrap();
+
+        // Multi-file batch reports failures across distinct files without touching either file.
+        let err = bench.run("apply_patch", &json!({
+            "edits": [
+                {"path": "a.txt", "old_string": "missing_one", "new_string": "X"},
+                {"path": "b.txt", "old_string": "missing_two", "new_string": "Y"}
+            ]
+        }), dir.path(), &cancel).unwrap_err();
+        assert!(err.contains("2 of 2 edits failed") && err.contains("edit 1 of 2") && err.contains("edit 2 of 2"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "alpha\nbeta\ngamma\n");
+        assert_eq!(std::fs::read_to_string(&file_b).unwrap(), "one\ntwo\n");
+
+        // Same-file dependent edit after an earlier failure on that file is NOT falsely blamed.
+        let dep_err = bench.run("apply_patch", &json!({
+            "edits": [
+                {"path": "a.txt", "old_string": "alphx", "new_string": "ALPHA"},
+                {"path": "a.txt", "old_string": "ALPHA\nbeta", "new_string": "A\nB"}
+            ]
+        }), dir.path(), &cancel).unwrap_err();
+        assert!(dep_err.contains("edit 1 of 2") && !dep_err.contains("edit 2 of 2"), "{dep_err}");
+
+        // Skipping a harmless empty no-op keeps original edit numbers intact on later errors and strips its path from gates.
+        let (norm_err, notes_err) = bench.normalized_patch(&json!({
+            "edits": [
+                {"path": "a.txt", "old_string": "alpha", "new_string": "ALPHA"},
+                {"path": "nonexistent.txt", "old_string": "", "new_string": ""},
+                {"path": "a.txt", "old_string": "missing_third", "new_string": "Z"}
+            ]
+        }), dir.path()).unwrap();
+        assert_eq!(norm_err["edits"].as_array().unwrap().len(), 3);
+        assert!(norm_err["edits"][1].get("path").is_none());
+        assert!(notes_err.iter().any(|n| n.contains("edit 2 (nonexistent.txt)") && n.contains("skipped")), "{notes_err:?}");
+        let err3 = bench.run("apply_patch", &norm_err, dir.path(), &cancel).unwrap_err();
+        assert!(err3.contains("edit 3 of 3"), "{err3}");
+
+        // A harmless empty no-op edit alongside a real edit succeeds cleanly with a note.
+        let (norm, notes) = bench.normalized_patch(&json!({
+            "edits": [
+                {"path": "a.txt", "old_string": "beta", "new_string": "BETA"},
+                {"path": "nonexistent.txt", "old_string": "", "new_string": ""}
+            ]
+        }), dir.path()).unwrap();
+        assert_eq!(norm["edits"].as_array().unwrap().len(), 2);
+        assert!(notes.iter().any(|n| n.contains("edit 2 (nonexistent.txt)") && n.contains("skipped")), "{notes:?}");
+        let ok = bench.run("apply_patch", &norm, dir.path(), &cancel).unwrap();
+        assert!(ok.contains("+BETA"), "{ok}");
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "alpha\nBETA\ngamma\n");
+
+        // A single empty edit is still rejected.
+        let (single_norm, single_notes) = bench.normalized_patch(&json!({
+            "edits": [{"path": "a.txt", "old_string": "", "new_string": ""}]
+        }), dir.path()).unwrap();
+        assert!(single_notes.is_empty());
+        assert!(bench.run("apply_patch", &single_norm, dir.path(), &cancel).unwrap_err().contains("old_string is empty"));
     }
 
     #[test]

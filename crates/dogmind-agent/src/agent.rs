@@ -3836,8 +3836,25 @@ impl Agent {
         // A command left running in the background is not followed.)
         let began = (name == "execute_command" && arguments.get("background").and_then(Value::as_bool) != Some(true)).then(std::time::SystemTime::now);
         let result = self.bench.run(name, arguments, &self.workspace, &self.cancel);
-        // (an edit given its path by the reads: the result says which file it went to)
-        let result = if placed.is_empty() { result } else { result.map(|said| placed.iter().fold(said, |said, note| format!("{said}{note}\n"))) };
+        // (an edit given its path by the reads or skipped as an empty no-op: the result says so on both success and failure)
+        let result = if placed.is_empty() {
+            result
+        } else {
+            let append = |mut text: String| {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                for note in &placed {
+                    text.push_str(note);
+                    text.push('\n');
+                }
+                text
+            };
+            match result {
+                Ok(said) => Ok(append(said)),
+                Err(error) => Err(append(error)),
+            }
+        };
         // (the look for repositories before and after a command stopped short of some of the workspace: said once a conversation)
         if matches!(name, "execute_command" | "check_page") && !self.told_unguarded && crate::sandbox::repositories_left_unguarded(&self.workspace) {
             self.told_unguarded = true;
