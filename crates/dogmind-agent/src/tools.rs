@@ -1476,7 +1476,7 @@ impl Workbench {
         if edit.get("count").is_some() {
             return Err(format!("edit {which}: a span given by its lines is changed once, so it takes no count: nothing was changed"));
         }
-        let given = edit.get("path").and_then(Value::as_str).or(if expected.len() == 1 { expected.first().copied() } else { None })
+        let given = edit.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()).or(if expected.len() == 1 { expected.first().copied() } else { None })
             .ok_or_else(|| format!("edit {which}: path is required"))?;
         let path = resolve(workspace, given);
         let bytes = std::fs::metadata(&path).ok().filter(|data| data.len() <= MOST_READ_WHOLE).and_then(|_| std::fs::read(&path).ok())
@@ -1543,16 +1543,23 @@ impl Workbench {
         Ok(whole_edit)
     }
 
-    /// The file an edit with no path is for, where it can be told: of the files read in this session, the one, and only one, that has its old_string as
-    /// many times as the edit says (once, or `count`), as it is now. Its path, and its name as it is said back. None where the edit has a path,
-    /// expected_files names its one file, or no file or more than one would do: the edit is refused for its missing path, as before.
-    fn path_by_reads(&self, edit: &Value, workspace: &Path, expected: &[&str]) -> Option<(String, String)> {
-        if edit.get("path").and_then(Value::as_str).is_some() || expected.len() == 1 {
+    /// The file an edit with no path is for, where it can be told: of the files read or touched in this session (`self.reads` and `self.seen`),
+    /// the one, and only one, that has its old_string as many times as the edit says (once, or `count`), as it is now. Returns its path, its
+    /// display name, and whether it was read via `read_file` in this session. None where the edit has a path, expected_files names its one file,
+    /// or no file or more than one would do: the edit is refused for its missing path, as before.
+    fn path_by_reads(&self, edit: &Value, workspace: &Path, expected: &[&str]) -> Option<(String, String, bool)> {
+        if edit.get("path").and_then(Value::as_str).is_some_and(|path| !path.is_empty()) || expected.len() == 1 {
             return None;
         }
         let old = edit.get("old_string").and_then(Value::as_str).filter(|old| !old.is_empty())?;
         let times = edit.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
-        let mut holding = self.reads.keys().filter(|path| {
+        let mut candidates: Vec<&PathBuf> = Vec::with_capacity(self.reads.len() + self.seen.len());
+        for path in self.reads.keys().chain(self.seen.keys()) {
+            if !candidates.iter().any(|existing| same_patch_path(existing, path)) {
+                candidates.push(path);
+            }
+        }
+        let mut holding = candidates.into_iter().filter(|path| {
             std::fs::metadata(path).is_ok_and(|data| data.len() <= MOST_READ_WHOLE) && std::fs::read(path).ok().and_then(|bytes| text_of_file(&bytes)).is_some_and(|(text, _)| {
                 let exact = text.matches(old).count();
                 exact == times || (exact == 0 && patch_has_crlf_variant(old, &text) && text.matches(&old.replace('\n', "\r\n")).count() == times)
@@ -1562,15 +1569,17 @@ impl Workbench {
         if holding.next().is_some() {
             return None;
         }
+        let in_reads = self.reads.keys().any(|known| same_patch_path(known, found));
         let said = found.strip_prefix(workspace).unwrap_or(found).display().to_string();
-        Some((found.display().to_string(), said))
+        Some((found.display().to_string(), said, in_reads))
     }
 
     /// An apply_patch's arguments as they are to be weighed, shown, kept for a rewind and run: the agent takes every apply_patch through this before its gate
     /// (run_gated_call, and a cut write it would keep). Edits written as a string of JSON are the list (a model sent its edits so twice in one conversation, and each
-    /// was refused and sent again), and an edit with no path has the one file read in this session that has its old_string, its path written in (path_by_reads),
-    /// with the line the result is to carry for each edit so placed. Placed only at the run, such an edit was weighed as writing nothing, and a git hook, git's
-    /// config or a file outside the workspace that had been read was written with no card and no copy kept for a rewind. An error where the string is no JSON.
+    /// was refused and sent again), an edit with no path inherits a top-level `path` if given, or otherwise takes the one file read or touched in this session that
+    /// has its old_string (`path_by_reads`), with the line the result is to carry for each edit so placed. Placed only at the run, such an edit was weighed as writing
+    /// nothing, and a git hook, git's config or a file outside the workspace that had been read was written with no card and no copy kept for a rewind. An error where
+    /// the string is no JSON.
     pub(crate) fn normalized_patch(&self, arguments: &Value, workspace: &Path) -> Result<(Value, Vec<String>), String> {
         let mut normalized = arguments.clone();
         let decoded;
@@ -1589,15 +1598,25 @@ impl Workbench {
             return Ok((normalized, Vec::new()));
         };
         let expected: Vec<&str> = arguments.get("expected_files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        let top_path = arguments.get("path").and_then(Value::as_str).filter(|path| !path.is_empty());
         let mut notes = Vec::new();
-        let placed: Vec<Value> = list.iter().enumerate().map(|(number, edit)| match self.path_by_reads(edit, workspace, &expected) {
-            Some((path, given)) => {
-                notes.push(format!("edit {} had no path: it was applied to {given}, the one file read in this session that has its old_string", number + 1));
-                let mut placed = edit.clone();
-                placed["path"] = json!(path);
-                placed
+        let placed: Vec<Value> = list.iter().enumerate().map(|(number, edit)| {
+            let has_path = edit.get("path").and_then(Value::as_str).is_some_and(|path| !path.is_empty());
+            if !has_path {
+                if let (Some(path), Some(fields)) = (top_path, edit.as_object()) {
+                    let mut placed = fields.clone();
+                    placed.insert("path".into(), json!(path));
+                    return Value::Object(placed);
+                }
+                if let Some((path, given, in_reads)) = self.path_by_reads(edit, workspace, &expected) {
+                    let kind = if in_reads { "read" } else { "touched" };
+                    notes.push(format!("edit {} had no path: it was applied to {given}, the one file {kind} in this session that has its old_string", number + 1));
+                    let mut placed = edit.clone();
+                    placed["path"] = json!(path);
+                    return placed;
+                }
             }
-            None => edit.clone(),
+            edit.clone()
         }).collect();
         normalized["edits"] = Value::Array(placed);
         Ok((normalized, notes))
@@ -1617,7 +1636,7 @@ impl Workbench {
         let edits = &by_lines;
         let mut files: Vec<PatchFile> = Vec::new();
         for (number, edit) in edits.iter().enumerate() {
-            let given = edit.get("path").and_then(Value::as_str).or(if expected.len() == 1 { expected.first().copied() } else { None })
+            let given = edit.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()).or(if expected.len() == 1 { expected.first().copied() } else { None })
                 .ok_or_else(|| format!("edit {}: path is required", number + 1))?;
             let path = resolve(workspace, given);
             if !expected.is_empty() && !expected.iter().any(|name| same_patch_path(&resolve(workspace, name), &path)) {
@@ -2889,15 +2908,41 @@ fn described_changes(before: &BTreeMap<String, (u64, Option<std::time::SystemTim
     format!("{CHANGED_BY_COMMAND}{}{tail}\n", lines.join("\n"))
 }
 
+/// Whether `haystack` holds `token` as a standalone ASCII token (neither preceded nor followed by an ASCII letter, digit or `_`).
+#[cfg(windows)]
+fn contains_ascii_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut from = 0;
+    while let Some(offset) = haystack[from..].find(token) {
+        let start = from + offset;
+        let end = start + token.len();
+        let left_ok = start == 0 || !is_word(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_word(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
 /// A command with no network that failed at reaching it says so where it is read first, as what it prints is a long way to get to one line.
 #[cfg(windows)]
 fn no_network_note(network: bool, status: Option<i32>, out: &str, err: &str) -> Option<&'static str> {
-    const SIGNS: [&str; 14] = ["getaddrinfo", "name or service not known", "could not resolve", "name resolution", "enotfound", "eai_again", "network is unreachable", "no such host", "forbidden by its access permissions", "10013", "11001", "名前解決", "リモート名を解決できません", "アクセス許可で禁じられた"];
+    const PHRASES: [&str; 11] = [
+        "getaddrinfo", "name or service not known", "could not resolve", "name resolution", "eai_again", "network is unreachable",
+        "no such host", "forbidden by its access permissions", "名前解決", "リモート名を解決できません", "アクセス許可で禁じられた",
+    ];
+    // Short codes need token boundaries: bare substring matching hit `TypeNotFound` / `FileNotFound` on `enotfound` and larger numbers on `10013` / `11001`.
+    const TOKENS: [&str; 3] = ["enotfound", "10013", "11001"];
     if network || status == Some(0) {
         return None;
     }
     let (out, err) = (out.to_lowercase(), err.to_lowercase());
-    SIGNS.iter().any(|sign| out.contains(sign) || err.contains(sign)).then_some("note: this command failed because it ran with no network, and nothing about the site or the code is known from it. If it needs the network, make the same call with network=true, and the user is asked to approve it.\n")
+    let matched = PHRASES.iter().any(|sign| out.contains(sign) || err.contains(sign))
+        || TOKENS.iter().any(|token| contains_ascii_token(&out, token) || contains_ascii_token(&err, token));
+    matched.then_some("note: this command failed because it ran with no network, and nothing about the site or the code is known from it. If it needs the network, make the same call with network=true, and the user is asked to approve it.\n")
 }
 
 /// Whether `dir` or a command like it in this line was refused, as either stream says: a line that sends its errors on with `2>&1` says it with its output.
@@ -3237,12 +3282,210 @@ pub fn line_that_runs_at(line: &str, arguments: &Value, workspace: &Path) -> Str
     in_sandbox_form(line, &cwd)
 }
 
-/// What the sandbox is given for a line run in `cwd`: its stand-ins, PowerShell put in the folder, a `git init` made whole and a venv made in two steps.
+/// What the sandbox is given for a line run in `cwd`: its stand-ins, workspace-relative `cd`, PowerShell put in the folder, a `git init` made whole and a venv made in two steps.
 fn in_sandbox_form(line: &str, cwd: &Path) -> String {
     let users = users_folder();
-    let made = powershell_in_place(&line_that_runs(line), cwd, users.as_deref());
+    let made = relative_cd_in_cwd(&line_that_runs(line), cwd);
+    let made = powershell_in_place(&made, cwd, users.as_deref());
     let made = git_init_whole(&made, cwd, users.as_deref(), crate::bundled::default_branch);
     venv_in_two_steps(&made, bundled_python().as_deref())
+}
+
+/// Resolves `path` to its canonical form when it exists, or canonicalizes its deepest existing ancestor and appends
+/// the remaining normal components (rejecting `..` in the non-existent tail so symlinks/traversals cannot escape).
+#[cfg(windows)]
+fn canonical_under_root(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(mut base) = std::fs::canonicalize(cursor) {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return Some(base);
+        }
+        let name = cursor.file_name()?;
+        if name == ".." {
+            return None;
+        }
+        tail.push(name.to_os_string());
+        cursor = cursor.parent()?;
+    }
+}
+
+/// Computes the Windows relative path from `from` to `to` when both share the same root/prefix.
+#[cfg(windows)]
+fn relative_path_between(from: &Path, to: &Path) -> Option<String> {
+    let from_parts: Vec<std::path::Component<'_>> = from.components().collect();
+    let to_parts: Vec<std::path::Component<'_>> = to.components().collect();
+    let same_component = |a: &std::path::Component<'_>, b: &std::path::Component<'_>| {
+        a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    };
+    let mut common = 0;
+    while common < from_parts.len() && common < to_parts.len() && same_component(&from_parts[common], &to_parts[common]) {
+        common += 1;
+    }
+    // Must share at least prefix + root (e.g. `\\?\C:` and `\`) so we never cross drives.
+    if common < 2 {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for _ in common..from_parts.len() {
+        rel.push("..");
+    }
+    for part in &to_parts[common..] {
+        rel.push(part.as_os_str());
+    }
+    let text = rel.display().to_string();
+    Some(if text.is_empty() { ".".to_string() } else { text })
+}
+
+/// Rewrites absolute `cd` / `chdir` / `pushd` targets that stay inside `cwd` into relative paths so `cmd.exe` in an
+/// AppContainer sandbox does not traverse parent directories from the drive root (which fails with Access Denied).
+/// Targets outside `cwd`, non-absolute paths, and commands after unknown directory changes are left untouched.
+#[cfg(windows)]
+fn relative_cd_in_cwd(line: &str, cwd: &Path) -> String {
+    if line.contains(['\n', '\r']) {
+        return line.to_string();
+    }
+    let Some(cwd_canon) = canonical_under_root(cwd) else {
+        return line.to_string();
+    };
+    let cwd_key = cwd_canon.to_string_lossy().to_lowercase();
+    let cwd_prefix = format!("{}\\", cwd_key.trim_end_matches('\\'));
+    let within_cwd = |candidate: &Path| {
+        let key = candidate.to_string_lossy().to_lowercase();
+        key == cwd_key.trim_end_matches('\\') || key.starts_with(&cwd_prefix)
+    };
+
+    let mut out = String::with_capacity(line.len());
+    let mut cur_dir = cwd_canon.clone();
+    let mut track_cd = true;
+    let mut changed = false;
+    let mut start = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    let bytes = line.as_bytes();
+    let mut at = 0usize;
+
+    let flush_segment = |seg: &str, out: &mut String, cur_dir: &mut PathBuf, track_cd: &mut bool, changed: &mut bool| {
+        if !*track_cd {
+            out.push_str(seg);
+            return;
+        }
+        let lead_len = seg.len() - seg.trim_start_matches([' ', '\t']).len();
+        let trail_len = seg.len() - seg.trim_end_matches([' ', '\t']).len();
+        let body = seg.trim();
+        let lower = body.to_ascii_lowercase();
+        if lower == "popd" || lower.starts_with("popd ") || lower.starts_with("popd\t") {
+            *track_cd = false;
+            out.push_str(seg);
+            return;
+        }
+        let Some(cmd_word) = ["cd", "chdir", "pushd"].into_iter().find(|word| {
+            lower.starts_with(word) && body[word.len()..].chars().next().is_some_and(|c| c == ' ' || c == '\t')
+        }) else {
+            out.push_str(seg);
+            return;
+        };
+        let orig_cmd = &body[..cmd_word.len()];
+        let after_cmd = body[cmd_word.len()..].trim_start();
+        let after_switch = if cmd_word != "pushd"
+            && after_cmd.get(..2).is_some_and(|sw| sw.eq_ignore_ascii_case("/d"))
+            && after_cmd[2..].chars().next().is_some_and(|c| c == ' ' || c == '\t')
+        {
+            after_cmd[2..].trim_start()
+        } else {
+            after_cmd
+        };
+        let raw_target = after_switch.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(after_switch);
+        if raw_target.is_empty()
+            || raw_target.contains(['"', '%', '!', '<', '>'])
+            || !Path::new(raw_target).is_absolute()
+        {
+            // Relative or dynamic `cd` moves `cur_dir` to an unknown location.
+            *track_cd = false;
+            out.push_str(seg);
+            return;
+        }
+        let Some(target_canon) = canonical_under_root(Path::new(raw_target)) else {
+            *track_cd = false;
+            out.push_str(seg);
+            return;
+        };
+        if !within_cwd(&target_canon) {
+            *track_cd = false;
+            out.push_str(seg);
+            return;
+        }
+        let Some(rel) = relative_path_between(cur_dir, &target_canon) else {
+            *track_cd = false;
+            out.push_str(seg);
+            return;
+        };
+        let needs_quotes = rel.chars().any(|c| c.is_whitespace() || matches!(c, '&' | '|' | '(' | ')' | '^' | ';'));
+        out.push_str(&seg[..lead_len]);
+        out.push_str(orig_cmd);
+        out.push(' ');
+        if needs_quotes {
+            out.push('"');
+            out.push_str(&rel);
+            out.push('"');
+        } else {
+            out.push_str(&rel);
+        }
+        out.push_str(&seg[seg.len() - trail_len..]);
+        *cur_dir = target_canon;
+        *changed = true;
+    };
+
+    while at < bytes.len() {
+        let ch = line[at..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if escaped {
+            escaped = false;
+            at += ch_len;
+            continue;
+        }
+        if ch == '^' && !quoted {
+            escaped = true;
+            at += ch_len;
+            continue;
+        }
+        if ch == '"' {
+            quoted = !quoted;
+            at += ch_len;
+            continue;
+        }
+        if !quoted && matches!(ch, '&' | '|' | '(' | ')') {
+            flush_segment(&line[start..at], &mut out, &mut cur_dir, &mut track_cd, &mut changed);
+            let sep_len = if (ch == '&' || ch == '|') && line[at + ch_len..].starts_with(ch) {
+                ch_len * 2
+            } else {
+                ch_len
+            };
+            let sep = &line[at..at + sep_len];
+            out.push_str(sep);
+            // Only sequential `&` / `&&` reliably preserve `cur_dir`; stop tracking across pipes/branches/groups once moved.
+            if !matches!(sep, "&" | "&&") && cur_dir != cwd_canon {
+                track_cd = false;
+            }
+            at += sep_len;
+            start = at;
+            continue;
+        }
+        at += ch_len;
+    }
+    flush_segment(&line[start..], &mut out, &mut cur_dir, &mut track_cd, &mut changed);
+    if changed { out } else { line.to_string() }
+}
+
+#[cfg(not(windows))]
+fn relative_cd_in_cwd(line: &str, _cwd: &Path) -> String {
+    line.to_string()
 }
 
 /// What a `git init` made whole has in it, by which a line already made so is known.
@@ -4172,7 +4415,8 @@ fn members_by_pattern(cwd: &Path, root: &Path) -> bool {
 
 /// What cmd is to be given. It ends a line at its first line break and says nothing: of two commands the second never runs, and `python -c "` with its code on the next lines runs
 /// an empty program, with no output and exit code 0, which sent a model looking for what was wrong and then writing the same code into a file left behind in the workspace.
-/// So lines become commands joined by `&`, as they would run in a batch file, and code on several lines given to `python -c` or `node -e` goes as one line that runs the same text.
+/// So lines become commands joined by `&`, as they would run in a batch file, and code on several lines given to `python -c`, `node -e`, or a bash-style heredoc (`python - <<'EOF'`)
+/// goes as one line that runs the same text.
 /// None of that can be done for a line break in any other quotes, and that is refused, as only a part of what was asked would run.
 #[cfg(windows)]
 fn on_one_line(line: &str) -> Result<std::borrow::Cow<'_, str>, String> {
@@ -4198,6 +4442,21 @@ fn on_one_line(line: &str) -> Result<std::borrow::Cow<'_, str>, String> {
                 }
                 out.push_str(&rest[..end + 2]);
                 rest = &quoted[end + 1..];
+            }
+            '<' if rest.starts_with("<<") => {
+                if let Some((trim_to, flag, run)) = heredoc_code(&out) {
+                    if let Some((body, tail, after)) = heredoc_body(rest) {
+                        out.truncate(trim_to);
+                        if !out.is_empty() && !out.ends_with([' ', '\t', '(']) {
+                            out.push(' ');
+                        }
+                        out.push_str(&format!("{flag} \"{run}('{}')\"{tail}", escaped_for_a_string(&body)));
+                        rest = after;
+                        continue;
+                    }
+                }
+                out.push('<');
+                rest = &rest[1..];
             }
             // (its escape: at a line's end that line goes on, and otherwise what follows is only a letter, a quote as well)
             '^' => {
@@ -4260,6 +4519,126 @@ fn runs_code(written: &str) -> Option<&'static str> {
         return Some("exec");
     }
     (program == "node" && matches!(flag, "-e" | "--eval" | "-p" | "--print")).then_some("eval")
+}
+
+/// Where a bash-style heredoc follows `python` or `node` (with optional flags and a trailing `-` for stdin), the byte position in `written` to keep before `-c` / `-e`,
+/// the flag, and the wrapper call. A script path or `-m` / `-c` / `-e` already present means the heredoc is data on stdin, not code to run.
+#[cfg(windows)]
+fn heredoc_code(written: &str) -> Option<(usize, &'static str, &'static str)> {
+    let (mut cmd_start, mut in_quotes) = (0, false);
+    for (at, c) in written.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '&' | '|' | '(' if !in_quotes => cmd_start = at + 1,
+            _ => {}
+        }
+    }
+    let trimmed = written[cmd_start..].trim_start();
+    let (raw_program, after_program) = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        (&rest[..end], &rest[end + 1..])
+    } else {
+        match trimmed.find(char::is_whitespace) {
+            Some(end) => (&trimmed[..end], &trimmed[end..]),
+            None => (trimmed, ""),
+        }
+    };
+    let program = raw_program.rsplit(['\\', '/']).next().unwrap_or(raw_program).trim_end_matches(".exe").to_ascii_lowercase();
+    let (is_python, flag, run) = match program.as_str() {
+        "python" | "python3" | "py" => (true, "-c", "exec"),
+        "node" => (false, "-e", "eval"),
+        _ => return None,
+    };
+    let mut words = after_program.split_whitespace().peekable();
+    let mut has_stdin_dash = false;
+    while let Some(word) = words.next() {
+        if word == "-" {
+            if words.peek().is_some() {
+                return None;
+            }
+            has_stdin_dash = true;
+            break;
+        }
+        if !word.starts_with('-') {
+            return None;
+        }
+        if is_python {
+            if matches!(word, "-c" | "-m") || word.starts_with("-c") || word.starts_with("-m") {
+                return None;
+            }
+            if matches!(word, "-W" | "-X" | "-Q" | "--check-hash-based-pycs") {
+                words.next()?;
+            }
+        } else {
+            if matches!(word, "-e" | "--eval" | "-p" | "--print") || word.starts_with("--eval=") || word.starts_with("--print=") {
+                return None;
+            }
+            if matches!(word, "-r" | "--require" | "--import" | "--loader" | "--conditions" | "-C") {
+                words.next()?;
+            }
+        }
+    }
+    let mut keep = written.trim_end();
+    if has_stdin_dash {
+        keep = keep.strip_suffix('-')?.trim_end();
+    }
+    Some((keep.len(), flag, run))
+}
+
+/// The body of a bash-style heredoc (`<<'EOF'\n...\nEOF`), any trailing tokens on its header line, and what follows the closing marker line.
+#[cfg(windows)]
+fn heredoc_body(rest: &str) -> Option<(String, &str, &str)> {
+    let after = rest.strip_prefix("<<")?;
+    let (strip_tabs, after) = match after.strip_prefix('-') {
+        Some(s) => (true, s),
+        None => (false, after),
+    };
+    let after = after.trim_start_matches([' ', '\t']);
+    let (marker, after_marker) = if let Some(quoted) = after.strip_prefix('\'') {
+        let end = quoted.find('\'')?;
+        let marker = &quoted[..end];
+        if marker.is_empty() || marker.contains(['\n', '\r']) {
+            return None;
+        }
+        (marker, &quoted[end + 1..])
+    } else if let Some(quoted) = after.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        let marker = &quoted[..end];
+        if marker.is_empty() || marker.contains(['\n', '\r']) {
+            return None;
+        }
+        (marker, &quoted[end + 1..])
+    } else {
+        let unescaped = after.strip_prefix('\\').unwrap_or(after);
+        let end = unescaped.find(|c: char| c.is_whitespace() || matches!(c, '&' | '|' | ';' | '(' | ')' | '<' | '>' | '\'' | '"')).unwrap_or(unescaped.len());
+        let marker = &unescaped[..end];
+        if marker.is_empty() {
+            return None;
+        }
+        (marker, &unescaped[end..])
+    };
+    let nl = after_marker.find('\n')?;
+    let tail = after_marker[..nl].trim_end_matches('\r');
+    let mut body = String::new();
+    let mut cursor = &after_marker[nl + 1..];
+    loop {
+        if cursor.is_empty() {
+            return None;
+        }
+        let (line, next) = match cursor.find('\n') {
+            Some(at) => (&cursor[..at], &cursor[at + 1..]),
+            None => (cursor, ""),
+        };
+        let raw_line = line.trim_end_matches('\r');
+        let check = if strip_tabs { raw_line.trim_start_matches('\t') } else { raw_line };
+        if check == marker {
+            let after_close = if next.is_empty() { "" } else { &cursor[line.len()..] };
+            return Some((body, tail, after_close));
+        }
+        body.push_str(check);
+        body.push('\n');
+        cursor = next;
+    }
 }
 
 /// Where an argument that opened with a double quote ends, as a program's own reading of its command line finds it: `\"` is a quote inside it.
@@ -4369,6 +4748,17 @@ fn guidance_cli_line(runs: &str) -> Result<(String, PathBuf), String> {
         crate::temp_writes::write(&folder, &config, "")?;
     }
     Ok((format!("set \"npm_config_registry=https://registry.npmjs.org/\"&& set \"npm_config_userconfig={}\"&& {runs}", config.display()), from))
+}
+
+/// Whether to attach the "opened a window that nobody can see" note: skip it when a headless/self-test command
+/// exited cleanly on its own (`exit_code: 0`) and produced stdout or file changes (e.g. `--snapshot` / `--selftest`),
+/// while still reporting dialogs, timeouts, failures, or silent GUI launches.
+fn should_report_unseen_window(shown: &[String], ended: &str, status: Option<i32>, stdout: &str, changed: &str) -> bool {
+    if shown.is_empty() {
+        return false;
+    }
+    let headless_ok = ended.is_empty() && status == Some(0) && (!stdout.trim().is_empty() || !changed.is_empty());
+    !headless_ok
 }
 
 #[cfg(windows)]
@@ -4492,7 +4882,8 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
     if runs != line {
         report.push_str(&format!("note: this ran as `{runs}`: in the sandbox `dir`, `del` and `| head` are replaced by what does the same there, cmd takes a `/` for a switch, so a path is written with `\\`, and PowerShell under the users' folder starts on a drive of its own whose root is the folder ({POWERSHELL_PLACE}:), as it cannot start in the folder itself there.\n"));
     }
-    if !done.shown.is_empty() {
+    let changed = before.as_ref().zip(file_states(&cwd).as_ref()).map(|(before, after)| described_changes(before, after)).unwrap_or_default();
+    if should_report_unseen_window(&done.shown, done.ended, done.status, &out, &changed) {
         report.push_str(&format!("note: it opened a window that nobody can see, as nothing from a command reaches the screen: {}. Run what prints instead of what shows.\n", done.shown.iter().map(|title| if title.is_empty() { "a dialog" } else { title.as_str() }).take(4).collect::<Vec<_>>().join(", ")));
     }
     let no_network = no_network_note(network, done.status, &out, &err);
@@ -4501,9 +4892,7 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
     if runs.contains(GIT_HEAD_WRITTEN) && err.contains("cannot lock ref 'HEAD'") {
         report.push_str(&git_init_note(&runs, &cwd));
     }
-    if let (Some(before), Some(after)) = (&before, file_states(&cwd)) {
-        report.push_str(&described_changes(before, &after));
-    }
+    report.push_str(&changed);
     if done.status == Some(1) || done.status == Some(9009) {
         // "Not found" from a folder the sandbox cannot read says the wrong thing: the program is there. 9009 is cmd's code for it, in any language.
         let looks_absent = done.status == Some(9009) || err.contains("not recognized") || err.contains("認識されていません");
@@ -5012,6 +5401,12 @@ mod change_tests {
         assert!(no_network_note(true, Some(1), "", traceback).is_none(), "it had the network");
         assert!(no_network_note(false, Some(0), "", traceback).is_none(), "it did not fail");
         assert!(no_network_note(false, Some(1), "", "TypeError: nothing to do with it").is_none());
+        // Token-bounded codes must not match inside identifiers (`TypeNotFound`, `FileNotFound`) or larger numbers (`100130`).
+        assert!(no_network_note(false, Some(1), "", "FullyQualifiedErrorId : TypeNotFound").is_none());
+        assert!(no_network_note(false, Some(1), "", "FileNotFoundError: missing.txt").is_none());
+        assert!(no_network_note(false, Some(1), "", "code 100130 at line 110012").is_none());
+        assert!(no_network_note(false, Some(1), "", "Error: ENOTFOUND example.com").is_some());
+        assert!(no_network_note(false, Some(1), "", "OSError: [WinError 10013]").is_some());
     }
 
     #[cfg(windows)]
@@ -5063,6 +5458,62 @@ mod change_tests {
                      format!("echo {here} && cd {here}")] {
             assert_eq!(after_cd_to(&kept, dir.path()), None, "{kept}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn absolute_cd_inside_cwd_is_rewritten_relative_for_the_sandbox() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let sub = dir.path().join("nagato");
+        let probe = dir.path().join("SumiClock").join("_probe");
+        let spaced = dir.path().join("my app");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&probe).unwrap();
+        std::fs::create_dir_all(&spaced).unwrap();
+        let outside = crate::in_container::tempdir().unwrap();
+
+        let sub_s = sub.display().to_string();
+        let probe_s = probe.display().to_string();
+        let spaced_s = spaced.display().to_string();
+        let outside_s = outside.path().display().to_string();
+
+        // Leading `cd /d <subdir> && ...`
+        assert_eq!(relative_cd_in_cwd(&format!("cd /d {sub_s} && node -e \"1+1\""), dir.path()), "cd nagato && node -e \"1+1\"");
+        // Mid-chain `set ... && cd /d <subdir> && ...`
+        assert_eq!(
+            relative_cd_in_cwd(&format!("set FOO=1&& cd /d {probe_s} && dotnet build"), dir.path()),
+            "set FOO=1&& cd SumiClock\\_probe && dotnet build"
+        );
+        // Directory with spaces stays quoted.
+        assert_eq!(
+            relative_cd_in_cwd(&format!("cd /d \"{spaced_s}\" && echo ok"), dir.path()),
+            "cd \"my app\" && echo ok"
+        );
+        // Sequential moves track the updated directory.
+        assert_eq!(
+            relative_cd_in_cwd(&format!("cd /d {sub_s} && cd /d {probe_s} && echo ok"), dir.path()),
+            "cd nagato && cd ..\\SumiClock\\_probe && echo ok"
+        );
+        // Idempotent: running again changes nothing.
+        let once = relative_cd_in_cwd(&format!("cd /d {sub_s} && echo ok"), dir.path());
+        assert_eq!(relative_cd_in_cwd(&once, dir.path()), once);
+        // Outside `cwd`: never rewritten.
+        let ext = format!("cd /d {outside_s} && echo nope");
+        assert_eq!(relative_cd_in_cwd(&ext, dir.path()), ext);
+    }
+
+    #[test]
+    fn unseen_window_note_is_suppressed_only_for_clean_headless_runs_with_output() {
+        let win = vec!["SumiClock".to_string()];
+        // Self-test or snapshot run that exited 0 with stdout or file changes: no noisy note.
+        assert!(!should_report_unseen_window(&win, "", Some(0), "SELFTEST OK\n", ""));
+        assert!(!should_report_unseen_window(&win, "", Some(0), "", "files changed by this command:\n- created snap.png\n"));
+        // Silent GUI launch, failure, timeout, or dialog stop: still reported.
+        assert!(should_report_unseen_window(&win, "", Some(0), "   ", ""));
+        assert!(should_report_unseen_window(&win, "", Some(1), "error\n", ""));
+        assert!(should_report_unseen_window(&win, "timed out", None, "partial\n", ""));
+        assert!(should_report_unseen_window(&win, "stopped, as it was waiting on a dialog nobody can see", None, "", ""));
+        assert!(!should_report_unseen_window(&[], "timed out", None, "", ""));
     }
 
     #[cfg(windows)]
@@ -5385,6 +5836,59 @@ mod tests {
         assert!(normalized_run(&mut bench, &patch("let shared = 0;")).unwrap_err().contains("path is required"), "two read files have it");
         assert!(normalized_run(&mut bench, &patch("let c = 3;")).unwrap_err().contains("path is required"), "the one that has it was not read");
         assert_eq!(std::fs::read_to_string(dir.path().join("c.js")).unwrap(), "let c = 3;\n");
+    }
+
+    /// An edit with no path can also resolve to a file created in this session (`self.seen`), while remaining strict on ambiguity,
+    /// and a top-level `path` on `apply_patch` fills in edits that omit their own `path` without overriding per-edit paths.
+    #[test]
+    fn an_edit_with_no_path_resolves_created_files_and_top_level_path_fallback() {
+        let (dir, mut bench, cancel) = bench();
+        let normalized_run = |bench: &mut Workbench, arguments: &Value| -> Result<(String, Vec<String>), String> {
+            let (normalized, notes) = bench.normalized_patch(arguments, dir.path())?;
+            bench.run("apply_patch", &normalized, dir.path(), &cancel).map(|said| (said, notes))
+        };
+        bench.run("create_file", &json!({"path": "created.cs", "content": "int createdOnly = 1;\nint common = 0;\n"}), dir.path(), &cancel).unwrap();
+        bench.run("create_file", &json!({"path": "other.cs", "content": "int otherOnly = 2;\nint common = 0;\n"}), dir.path(), &cancel).unwrap();
+
+        // Unique match in a created file (`self.seen`, never read with `read_file`): resolved before the gate.
+        let patch_created = json!({"edits": [{"old_string": "int createdOnly = 1;", "new_string": "int createdOnly = 42;"}]});
+        let (normalized, notes) = bench.normalized_patch(&patch_created, dir.path()).unwrap();
+        assert!(normalized["edits"][0]["path"].as_str().is_some_and(|path| path.ends_with("created.cs")), "{normalized}");
+        assert!(patched_paths(&normalized).iter().any(|path| path.ends_with("created.cs")), "{normalized}");
+        assert_eq!(notes, ["edit 1 had no path: it was applied to created.cs, the one file touched in this session that has its old_string"]);
+        bench.run("apply_patch", &normalized, dir.path(), &cancel).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("created.cs")).unwrap(), "int createdOnly = 42;\nint common = 0;\n");
+
+        // Ambiguous match across two created files: still refused.
+        let ambiguous = json!({"edits": [{"old_string": "int common = 0;", "new_string": "int common = 9;"}]});
+        assert!(normalized_run(&mut bench, &ambiguous).unwrap_err().contains("path is required"));
+
+        // Top-level `path` fills in edits with missing/empty `path`, while keeping per-edit `path` intact.
+        let top_level = json!({
+            "path": "created.cs",
+            "edits": [
+                {"old_string": "int common = 0;", "new_string": "int common = 10;"},
+                {"path": "", "old_string": "int createdOnly = 42;", "new_string": "int createdOnly = 43;"},
+                {"path": "other.cs", "old_string": "int otherOnly = 2;", "new_string": "int otherOnly = 20;"}
+            ]
+        });
+        let (normalized_top, notes_top) = bench.normalized_patch(&top_level, dir.path()).unwrap();
+        assert!(notes_top.is_empty(), "explicit top-level path needs no guessed-file note: {notes_top:?}");
+        assert_eq!(normalized_top["edits"][0]["path"].as_str(), Some("created.cs"));
+        assert_eq!(normalized_top["edits"][1]["path"].as_str(), Some("created.cs"));
+        assert_eq!(normalized_top["edits"][2]["path"].as_str(), Some("other.cs"));
+        assert_eq!(patched_paths(&normalized_top), ["created.cs", "other.cs"]);
+        bench.run("apply_patch", &normalized_top, dir.path(), &cancel).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("created.cs")).unwrap(), "int createdOnly = 43;\nint common = 10;\n");
+        assert_eq!(std::fs::read_to_string(dir.path().join("other.cs")).unwrap(), "int otherOnly = 20;\nint common = 0;\n");
+
+        // Top-level `path` still respects `expected_files` validation.
+        let mismatch = json!({
+            "path": "other.cs",
+            "expected_files": ["created.cs"],
+            "edits": [{"old_string": "int common = 0;", "new_string": "int common = 1;"}]
+        });
+        assert!(normalized_run(&mut bench, &mismatch).unwrap_err().contains("not in expected_files"));
     }
 
     /// A span named by the lines read_file numbered is changed with only its first and last lines written; a span of a file not read, changed since,
@@ -6400,6 +6904,47 @@ mod tests {
         assert_eq!(through_cmd(code), "a 2 5% q'\nb 1 5% q'\na\tb & c | d > e\n");
         assert_eq!(through_cmd("python -I -c \"\nimport sys\nprint(sys.argv[1:])\n\" x y"), "['x', 'y']\n", "what follows it stays its arguments");
         assert_eq!(through_cmd("echo before && python -I -c \"\nprint(1)\n\" && echo after"), "before \n1\nafter\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bash_heredoc_for_python_or_node_runs_as_written_and_stdin_data_is_left_alone() {
+        assert_eq!(
+            on_one_line("python - <<'EOF'\nprint(\"a'b\", '%d%%' % 5)\nEOF").unwrap(),
+            "python -c \"exec('print(\\x22a\\'b\\x22, \\'\\x25d\\x25\\x25\\' \\x25 5)\\n')\""
+        );
+        assert_eq!(
+            on_one_line("python - << 'EOF'\nprint(1)\nEOF\necho after").unwrap(),
+            "python -c \"exec('print(1)\\n')\" & echo after"
+        );
+        assert_eq!(
+            on_one_line("python -X utf8 - <<- 'EOF' && echo ok\n\tprint(1)\n\tEOF").unwrap(),
+            "python -X utf8 -c \"exec('print(1)\\n')\" && echo ok"
+        );
+        assert_eq!(
+            on_one_line("echo hi && \"C:\\Program Files (x86)\\Python\\python.exe\" <<EOF\nprint(2)\nEOF").unwrap(),
+            "echo hi && \"C:\\Program Files (x86)\\Python\\python.exe\" -c \"exec('print(2)\\n')\""
+        );
+        assert_eq!(
+            on_one_line("node - <<'EOF'\nconsole.log(1 + 2)\nEOF").unwrap(),
+            "node -e \"eval('console.log(1 + 2)\\n')\""
+        );
+        // Script path, -m, -c, or other programs keep the heredoc untouched (it is stdin data, not inline code).
+        for untouched in [
+            "python script.py <<'EOF'\nhello\nEOF",
+            "python -m json.tool <<'EOF'\n{\"a\":1}\nEOF",
+            "python -c \"import sys; print(sys.stdin.read())\" <<'EOF'\nhi\nEOF",
+            "cat <<'EOF'\nhello\nEOF",
+        ] {
+            let out = on_one_line(untouched).unwrap();
+            assert!(!out.contains("exec(") && !out.contains("eval("), "{untouched} -> {out}");
+        }
+        if has_program("python") {
+            let real_case = "python -I - <<'EOF'\nimport re\ns = 'REVISION = \"149\"'\nprint(re.findall(r'REVISION\\s*=\\s*[\"\\'](\\d+)', s))\nprint('%d%%' % 7, \"a & b | c > d\")\nEOF";
+            assert_eq!(through_cmd(real_case), "['149']\n7% a & b | c > d\n");
+            assert_eq!(through_cmd("python -I - << 'EOF' arg1 arg2\nimport sys\nprint(sys.argv[1:])\nEOF"), "['arg1', 'arg2']\n");
+            assert_eq!(through_cmd("echo before && python -I <<EOF && echo after\nprint(42)\nEOF"), "before \n42\nafter\n");
+        }
     }
 
     #[cfg(windows)]

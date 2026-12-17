@@ -152,7 +152,7 @@ pub struct Outcome {
     /// The program's own running time, not counting the time it waited for a call's answer.
     pub ms: u64,
     /// A line for the model to read after the error, when the error is one it is known to make.
-    pub hint: Option<&'static str>,
+    pub hint: Option<std::borrow::Cow<'static, str>>,
 }
 
 /// Said to a model whose program does not parse and looks like TypeScript: the engine runs plain JavaScript.
@@ -572,8 +572,41 @@ fn execute(program: &str, code: &str, names: &[String], limits: &Limits, shared:
     if error.as_deref() == Some("null") {
         error = Some(format!("null: the program threw null, or ran out of its memory ({} MiB) as the engine made the error", limits.memory.max(MEMORY_LEAST) >> 20));
     }
-    let hint = error.as_deref().filter(|error| error.starts_with("SyntaxError") && looks_like_typescript(code)).map(|_| TYPESCRIPT_HINT);
+    let hint = error.as_deref().and_then(|error| {
+        if error.starts_with("SyntaxError") && looks_like_typescript(code) {
+            Some(std::borrow::Cow::Borrowed(TYPESCRIPT_HINT))
+        } else {
+            not_callable_hint(error, code).map(std::borrow::Cow::Owned)
+        }
+    });
     Outcome { value, log, error, stopped, calls: Vec::new(), ms, hint }
+}
+
+/// When a program hits `TypeError: not a function` or `ReferenceError` on a line calling one of [`NOT_CALLABLE`]
+/// (e.g. `await tools.set_goal(...)`), explain to call that tool directly while keeping `typeof tools.<name> === 'undefined'`.
+fn not_callable_hint(error: &str, code: &str) -> Option<String> {
+    let relevant = (error.starts_with("TypeError") && error.contains("not a function"))
+        || (error.starts_with("ReferenceError") && error.contains("is not defined"));
+    if !relevant {
+        return None;
+    }
+    let line_text = error
+        .rsplit_once("(line ")
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .and_then(|n| n.parse::<usize>().ok())
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|idx| code.lines().nth(idx))
+        .unwrap_or(code);
+    for name in NOT_CALLABLE {
+        let called_on_tools = line_text.contains(&format!("tools.{name}"))
+            || line_text.contains(&format!("tools[\"{name}\"]"))
+            || line_text.contains(&format!("tools['{name}']"));
+        let called_bare = error.starts_with("ReferenceError") && error.contains(&format!("'{name}'"));
+        if called_on_tools || called_bare {
+            return Some(format!("{name} cannot be called from a program: call it directly."));
+        }
+    }
+    None
 }
 
 /// Waits until `at`, in steps that look at the stop and the program's time limit: false when the run is to stop. The wait is the program's own time,
@@ -734,7 +767,7 @@ pub fn render(outcome: &Outcome, limits: &Limits) -> String {
         text.push_str("\n\nStopped: ");
         text.push_str(&stop.sentence(limits));
     }
-    if let Some(hint) = outcome.hint {
+    if let Some(hint) = outcome.hint.as_deref() {
         text.push_str("\n\n");
         text.push_str(hint);
     }
@@ -1527,6 +1560,23 @@ mod tests {
         let description = schema(&offered)["function"]["description"].as_str().unwrap().to_string();
         assert_eq!(description.lines().skip(1).collect::<Vec<_>>(), ["tools.read_file({}) — Read.", "tools.web_read({}) — Read a page."]);
         assert!(callable(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn calling_a_not_callable_tool_in_a_program_explains_to_call_it_directly() {
+        let cancel = AtomicBool::new(false);
+        let outcome = run(
+            "await tools.set_goal({objective: 'x', rounds: 3});",
+            &["read_file"],
+            &Limits::default(),
+            &cancel,
+            &mut |_, _| Ok(String::new()),
+        );
+        let rendered = render(&outcome, &Limits::default());
+        assert!(rendered.contains("set_goal cannot be called from a program: call it directly"), "{rendered}");
+        // `tools.set_goal` stays undefined so programs only see what they are told they have.
+        let check = run("return [typeof tools.set_goal, Object.keys(tools).join(',')];", &["read_file"], &Limits::default(), &cancel, &mut |_, _| Ok(String::new()));
+        assert_eq!(check.value.as_deref(), Some("[\"undefined\",\"read_file\"]"), "{check:?}");
     }
 
     #[test]

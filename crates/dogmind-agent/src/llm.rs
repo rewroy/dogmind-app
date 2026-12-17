@@ -407,6 +407,11 @@ fn classify(status: u16, body: &str) -> LlmError {
     let code = error.get("code").and_then(Value::as_u64).unwrap_or(0);
     let server_failed = error.get("type").and_then(Value::as_str) == Some("server_error");
     let lower = said.to_lowercase();
+    // Straydog explicitly reports when it is recycling its own worker automatically: treat as transient so
+    // `wait_for_restart` can poll `/health` and resume the turn instead of aborting long sessions immediately.
+    if lower.contains("starting its worker again") {
+        return LlmError::Transient(gone_with_line(said));
+    }
     // First, as its words may read like a full context, and a compaction would then be asking a server that is gone.
     if error.get("fatal") == Some(&Value::Bool(true)) || (status == 0 && (server_failed || code >= 500)) || lower.contains("restart the server") {
         return LlmError::Down(gone_with_line(said));
@@ -1932,6 +1937,9 @@ mod tests {
             assert!(matches!(stream_error(fatal(words)), LlmError::Down(_)), "{words}");
         }
         assert!(matches!(stream_error(json!({"error": {"message": "context exceeded"}, "fatal": true})), LlmError::Down(_)));
+        // Straydog recycling its own worker is transient so the agent waits for restart and resumes the turn.
+        let restarting = stream_error(fatal("crates/straydog/src/worker_on_demand.rs:655 model.generate: Straydog GPU: Straydog routes never arrived (60 s); Straydog is starting its worker again"));
+        assert!(matches!(restarting, LlmError::Transient(ref msg) if sentence_of(msg) == SERVER_GONE), "{restarting:?}");
         // What the engine says of a failure as it goes down, to anyone who asks.
         let closing = r#"{"error": {"code": 503, "message": "Straydog's worker exited (exit code: 1); restart the server", "type": "unavailable_error"}}"#;
         assert!(matches!(classify(503, closing), LlmError::Down(_)));
