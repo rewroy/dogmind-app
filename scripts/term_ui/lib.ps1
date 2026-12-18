@@ -2,7 +2,8 @@
 # the window shown off every screen and never given the focus, and the hooks of a debug build that has DOGMIND_TEST_TERMINAL set (see ui/term_panel/hooks.rs).
 # Dot-source it. Build first with `cargo build -p dogmind-app`; what is written (pictures, data folders, what a hook read) goes to $env:TERM_UI_OUT, or to `out` beside this file.
 # Drives the app with messages only, off screen from the first moment. Dot-source it.
-# The window is started hidden (STARTF_USESHOWWINDOW), made a tool window so it has no taskbar button, moved to -20000, and only then shown without activation.
+# The window is started hidden (STARTF_USESHOWWINDOW), made a tool window so it has no taskbar button, moved to -20000, and only then shown without activation:
+# again once the app's own first show is done, which the hidden start makes a hide.
 $script:S = if ($env:TERM_UI_OUT) { $env:TERM_UI_OUT } else { Join-Path $PSScriptRoot 'out' }; New-Item -ItemType Directory -Force $script:S | Out-Null
 $script:Shots = "$S\shots"; New-Item -ItemType Directory -Force $Shots | Out-Null
 Add-Type -AssemblyName System.Drawing
@@ -42,6 +43,39 @@ public static class UI {
 }
 "@
 }
+if (-not ('Reveal' -as [type])) {
+Add-Type @"
+using System; using System.Collections.Generic; using System.Diagnostics; using System.Runtime.InteropServices;
+// The app's own first show, seen from outside: reveal_window cloaks the window, shows it and uncloaks it, and the uncloaking says it is done.
+// Out-of-context WinEvents come to this thread as messages: nothing is put into the app.
+public static class Reveal {
+  delegate void Proc(IntPtr hook, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time);
+  [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, Proc proc, uint pid, uint tid, uint flags);
+  [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr h);
+  [StructLayout(LayoutKind.Sequential)] struct MSG { public IntPtr h; public uint m; public IntPtr w, l; public uint t; public int x, y; }
+  [DllImport("user32.dll")] static extern bool PeekMessageW(out MSG m, IntPtr h, uint a, uint b, uint r);
+  [DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref MSG m);
+  static Proc keep; static IntPtr hook; static HashSet<IntPtr> uncloaked = new HashSet<IntPtr>();
+  // From before the app starts: its window is not known yet, and every window's uncloaking is noted (EVENT_OBJECT_UNCLOAKED, out of context).
+  public static void Watch() {
+    Stop(); uncloaked.Clear();
+    keep = (h, ev, w, o, c, t, tm) => { if (o == 0 && c == 0) uncloaked.Add(w); };
+    hook = SetWinEventHook(0x8018, 0x8018, IntPtr.Zero, keep, 0, 0, 0);
+  }
+  // Whether the window was uncloaked within ms milliseconds, the events that wait for this thread taken meanwhile.
+  public static bool Wait(IntPtr window, int ms) {
+    var clock = Stopwatch.StartNew(); MSG m;
+    while (true) {
+      while (PeekMessageW(out m, IntPtr.Zero, 0, 0, 1)) DispatchMessageW(ref m);
+      if (uncloaked.Contains(window)) return true;
+      if (clock.ElapsedMilliseconds >= ms) return false;
+      System.Threading.Thread.Sleep(5);
+    }
+  }
+  public static void Stop() { if (hook != IntPtr.Zero) { UnhookWinEvent(hook); hook = IntPtr.Zero; } }
+}
+"@
+}
 [void][UI]::SetThreadDpiAwarenessContext([IntPtr](-4))
 
 function Start-App {
@@ -52,25 +86,34 @@ function Start-App {
   # (NO_COLOR is not passed on unless a test gives it: a harness may have it set, and a shell that has it prints plain text, as it should)
   foreach ($k in @{ DOGMIND_DATA = $Data; DOGMIND_TEST_KEYS = '1'; DOGMIND_TEST_IGNORE_ENGINES = '1'; NO_COLOR = $null }.GetEnumerator()) { $saved[$k.Key] = [Environment]::GetEnvironmentVariable($k.Key); Set-Var $k.Key $k.Value }
   foreach ($k in $Env.GetEnumerator()) { $saved[$k.Key] = [Environment]::GetEnvironmentVariable($k.Key); Set-Var $k.Key $k.Value }
-  # -Piped: started with its standard input, output and error in files, as a program started from a pipe is: a shell it starts must not be given them.
-  if ($Piped) {
-    New-Item -ItemType Directory -Force "$script:S\out" | Out-Null; Set-Content "$script:S\out\app-stdin.txt" ''
-    $p = Start-Process $Exe -WindowStyle Hidden -PassThru -RedirectStandardInput "$script:S\out\app-stdin.txt" -RedirectStandardOutput "$script:S\out\app-stdout.txt" -RedirectStandardError "$script:S\out\app-stderr.txt"
-  } else { $p = if ($AppArgs.Count) { Start-Process $Exe -ArgumentList ($AppArgs | % { '"' + $_ + '"' }) -WindowStyle Hidden -PassThru } else { Start-Process $Exe -WindowStyle Hidden -PassThru } }
-  foreach ($k in $saved.GetEnumerator()) { Set-Var $k.Key $k.Value }
-  $h = [IntPtr]::Zero; $t = Get-Date
-  while ($h -eq [IntPtr]::Zero -and ((Get-Date) - $t).TotalSeconds -lt 20) { $h = [UI]::FindTop($p.Id, 'DogmindApp'); if ($h -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 20 } }
-  if ($h -eq [IntPtr]::Zero) { Stop-Process -Id $p.Id -Force -Confirm:$false -EA SilentlyContinue; throw 'no window' }
-  # Before anything shows: no taskbar button, no place on a screen, no tray icon.
-  [void][UI]::ShowWindow($h, 0)
-  $ex = [UI]::GetWindowLongPtrW($h, -20); [void][UI]::SetWindowLongPtrW($h, -20, $ex -bor 0x80 -band (-bnot 0x40000))
-  # On a desktop of its own (uidesk.ps1) it stands at an ordinary place, and is asked to paint; otherwise off every screen.
-  $script:WinX = if ($env:UI_ON_DESK) { 0 } else { -20000 }
-  [void][UI]::SetWindowPos($h, [IntPtr]::Zero, $script:WinX, 40, $Width, $Height, 0x14)
+  [Reveal]::Watch()
+  try {
+    # -Piped: started with its standard input, output and error in files, as a program started from a pipe is: a shell it starts must not be given them.
+    if ($Piped) {
+      New-Item -ItemType Directory -Force "$script:S\out" | Out-Null; Set-Content "$script:S\out\app-stdin.txt" ''
+      $p = Start-Process $Exe -WindowStyle Hidden -PassThru -RedirectStandardInput "$script:S\out\app-stdin.txt" -RedirectStandardOutput "$script:S\out\app-stdout.txt" -RedirectStandardError "$script:S\out\app-stderr.txt"
+    } else { $p = if ($AppArgs.Count) { Start-Process $Exe -ArgumentList ($AppArgs | % { '"' + $_ + '"' }) -WindowStyle Hidden -PassThru } else { Start-Process $Exe -WindowStyle Hidden -PassThru } }
+    foreach ($k in $saved.GetEnumerator()) { Set-Var $k.Key $k.Value }
+    $h = [IntPtr]::Zero; $t = Get-Date
+    while ($h -eq [IntPtr]::Zero -and ((Get-Date) - $t).TotalSeconds -lt 20) { $h = [UI]::FindTop($p.Id, 'DogmindApp'); if ($h -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 20 } }
+    if ($h -eq [IntPtr]::Zero) { Stop-Process -Id $p.Id -Force -Confirm:$false -EA SilentlyContinue; throw 'no window' }
+    # Before anything shows: no taskbar button, no place on a screen, no tray icon.
+    [void][UI]::ShowWindow($h, 0)
+    $ex = [UI]::GetWindowLongPtrW($h, -20); [void][UI]::SetWindowLongPtrW($h, -20, $ex -bor 0x80 -band (-bnot 0x40000))
+    # On a desktop of its own (uidesk.ps1) it stands at an ordinary place, and is asked to paint; otherwise off every screen.
+    $script:WinX = if ($env:UI_ON_DESK) { 0 } else { -20000 }
+    [void][UI]::SetWindowPos($h, [IntPtr]::Zero, $script:WinX, 40, $Width, $Height, 0x14)
+    [void][UI]::ShowWindow($h, 4)
+    # The app shows its window itself a few hundred milliseconds after it is made (reveal_window), and the first ShowWindow of a process started hidden
+    # takes the start's way of showing: it hid the window shown here, and the tests went on with a hidden window, which paints nothing and has no buttons to find.
+    # (a copy started in the tray, --hidden, does not show itself)
+    if ($AppArgs -notcontains '--hidden' -and -not [Reveal]::Wait($h, 20000)) { Write-Warning 'the app did not show its window within 20 s' }
+  } finally { [Reveal]::Stop() }
   [void][UI]::ShowWindow($h, 4)
   [UI]::NoTray($h)
   Start-Sleep -Milliseconds 800
   [UI]::NoTray($h)
+  if (-not [UI]::IsWindowVisible($h)) { Stop-Process -Id $p.Id -Force -Confirm:$false -EA SilentlyContinue; throw 'the window did not stay shown' }
   [pscustomobject]@{ Process = $p; Window = $h; Rich = @([UI]::Kids($h) | ? { [UI]::Cls($_) -in 'RICHEDIT50W', 'DogText' }) }
 }
 function Stop-App($a) { if ($a -and $a.Process -and -not $a.Process.HasExited) { Stop-Process -Id $a.Process.Id -Force -Confirm:$false -EA SilentlyContinue } }
