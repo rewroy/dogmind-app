@@ -88,6 +88,7 @@ const EM_EXSETSEL: u32 = WM_USER + 55;
 const EM_SETBKGNDCOLOR: u32 = WM_USER + 67;
 const EM_SETCHARFORMAT: u32 = WM_USER + 68;
 const EM_SETPARAFORMAT: u32 = WM_USER + 71;
+const EM_GETPARAFORMAT: u32 = WM_USER + 61;
 const EM_FINDTEXTEXW: u32 = WM_USER + 124;
 const EM_SETTEXTEX: u32 = WM_USER + 97;
 const EM_SETEDITSTYLE: u32 = WM_USER + 204;
@@ -404,8 +405,14 @@ fn frame_loop(window: isize, clock: Arc<FrameClock>) {
             std::thread::park();
         }
         let began = std::time::Instant::now();
-        // SAFETY: it takes nothing and only waits.
-        let flushed = unsafe { DwmFlush() } == 0;
+        let flushed = match crate::frametrace::frame_period() {
+            Some(period) => {
+                std::thread::sleep(period);
+                true
+            }
+            // SAFETY: it takes nothing and only waits.
+            None => unsafe { DwmFlush() == 0 },
+        };
         let spent = began.elapsed();
         // (with nothing to compose, or no composition, it returns at once)
         if !flushed || spent < FRAME_LEAST / 2 {
@@ -3425,6 +3432,33 @@ fn para_format(points: i32, indent: i32, before: i32, after: i32) -> ParaFormat 
     format
 }
 
+/// The parts of a paragraph's format this app sets, and compares.
+const PFM_COMPARED: u32 = PFM_STARTINDENT | PFM_RIGHTINDENT | PFM_OFFSET | PFM_ALIGNMENT | PFM_TABSTOPS | PFM_SPACEBEFORE | PFM_SPACEAFTER | PFM_LINESPACING;
+
+/// Whether `now` has all that `wanted` sets, as it sets it.
+fn same_para_format(now: &ParaFormat, wanted: &ParaFormat) -> bool {
+    let (asked, tabs) = (wanted.mask, wanted.tab_count.clamp(0, 32) as usize);
+    asked & !PFM_COMPARED == 0
+        && now.mask & asked == asked
+        && (asked & PFM_STARTINDENT == 0 || now.start_indent == wanted.start_indent)
+        && (asked & PFM_RIGHTINDENT == 0 || now.right_indent == wanted.right_indent)
+        && (asked & PFM_OFFSET == 0 || now.offset == wanted.offset)
+        && (asked & PFM_ALIGNMENT == 0 || now.alignment == wanted.alignment)
+        && (asked & PFM_TABSTOPS == 0 || (now.tab_count == wanted.tab_count && now.tabs[..tabs] == wanted.tabs[..tabs]))
+        && (asked & PFM_SPACEBEFORE == 0 || now.space_before == wanted.space_before)
+        && (asked & PFM_SPACEAFTER == 0 || now.space_after == wanted.space_after)
+        && (asked & PFM_LINESPACING == 0 || (now.line_spacing == wanted.line_spacing && now.line_spacing_rule == wanted.line_spacing_rule))
+}
+
+/// Whether the paragraph at the caret has `wanted` already. Set again, its format has RichEdit lay all of the paragraph out anew, and an answer
+/// that is one paragraph pages long took longer to add to with each word.
+unsafe fn has_para_format(edit: HWND, wanted: &ParaFormat) -> bool {
+    let mut now: ParaFormat = std::mem::zeroed();
+    now.size = std::mem::size_of::<ParaFormat>() as u32;
+    SendMessageW(edit, EM_GETPARAFORMAT, 0, std::ptr::addr_of_mut!(now) as LPARAM);
+    same_para_format(&now, wanted)
+}
+
 /// A RichEdit's ITextDocument, as `EM_GETOLEINTERFACE` leads to it. Null where it has none.
 unsafe fn text_document(edit: HWND) -> *mut core::ffi::c_void {
     let mut ole: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -3617,6 +3651,10 @@ impl App {
         // the window with this: its scrollbar comes, and every line above is wrapped again.
         let changed_from = self.revealing.then(|| self.end_point().y - scale(self.dpi, 48));
         self.transcript_resized = false;
+        // What the services ask to have drawn meanwhile is all of the paragraph the words go into, pages of it in a long answer, and all of the
+        // view for the scroll to the caret and back: drawn again with each insertion, a maximized window spent most of its time on it. Where only
+        // the end has changed, that is what is drawn (below). (Kept as it is where the window was not drawing before: what it missed is drawn then.)
+        let (missed, drawing) = (crate::textview::missed(edit), IsWindowVisible(edit) != 0);
         redraw(edit, false);
         hold_layout(self.transcript_document, true);
         SendMessageW(edit, EM_SETSEL, usize::MAX, -1);
@@ -3625,6 +3663,9 @@ impl App {
         hold_layout(self.transcript_document, false);
         // The view stays where it was: the frames (reveal_tick) bring it down, a little at a time.
         SendMessageW(edit, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
+        if drawing && changed_from.is_some() && !self.transcript_resized {
+            crate::textview::set_missed(edit, missed);
+        }
         redraw(edit, true);
         // (the wheel takes the view away over some frames: until it has gone, it is still at the end)
         if at_bottom && self.scrolled_up_at.map_or(true, |at| at.elapsed() > SCROLL_UP_TAKES) {
@@ -3643,10 +3684,16 @@ impl App {
                     changed.top = top.max(0);
                     if changed.top < changed.bottom {
                         InvalidateRect(edit, &changed, 0);
+                        crate::frametrace::dirty(edit as isize, [changed.left, changed.top, changed.right, changed.bottom]);
                     }
                 }
                 None => {
                     InvalidateRect(edit, std::ptr::null(), 0);
+                    if crate::frametrace::on() {
+                        let mut all: RECT = std::mem::zeroed();
+                        GetClientRect(edit, &mut all);
+                        crate::frametrace::dirty(edit as isize, [all.left, all.top, all.right, all.bottom]);
+                    }
                 }
             }
         } else {
@@ -3741,7 +3788,9 @@ impl App {
         self.at_end(|edit| {
             let mut range = CharRange { first: 0, last: 0 };
             SendMessageW(edit, EM_EXGETSEL, 0, std::ptr::addr_of_mut!(range) as LPARAM);
-            SendMessageW(edit, EM_SETPARAFORMAT, 0, std::ptr::addr_of!(paragraph) as LPARAM);
+            if !has_para_format(edit, &paragraph) {
+                SendMessageW(edit, EM_SETPARAFORMAT, 0, std::ptr::addr_of!(paragraph) as LPARAM);
+            }
             SendMessageW(edit, EM_REPLACESEL, 0, text.as_ptr() as LPARAM);
             // On what went in, as a format set on the caret does not always outlive a row of another font before it.
             let mut end = CharRange { first: 0, last: 0 };
@@ -3876,7 +3925,7 @@ impl App {
     /// view. Where a card is comes from its pixels, as the control alone knows its row's edges. Pixels are read in at most one
     /// DIB capture per paint (`ViewPixels::of`), and corners are composited with cached premultiplied `GdiAlphaBlend` stamps
     /// (4 blits per card instead of hundreds of `GetPixel`/`SetPixelV` calls).
-    unsafe fn round_user_cards(&mut self, given: HDC, dirty: RECT) {
+    unsafe fn round_user_cards(&mut self, given: HDC, drawn: &[RECT]) {
         if self.user_cards.is_empty() || self.panel != Panel::Chat {
             return;
         }
@@ -3921,8 +3970,10 @@ impl App {
                 let found = match user_card.shape {
                     Some(shape) => {
                         let mut card = shape.at(point);
-                        card.top_open = !overlaps(&RECT { left: card.left, top: card.top, right: card.right + 1, bottom: card.top + radius }, &dirty);
-                        card.bottom_open = !overlaps(&RECT { left: card.left, top: card.bottom + 1 - radius, right: card.right + 1, bottom: card.bottom + 1 }, &dirty);
+                        // (a corner the paint did not draw again is rounded already: drawn over once more, its edge would go on into the page)
+                        let redrawn = |corner: RECT| drawn.iter().any(|part| overlaps(&corner, part));
+                        card.top_open = !redrawn(RECT { left: card.left, top: card.top, right: card.right + 1, bottom: card.top + radius });
+                        card.bottom_open = !redrawn(RECT { left: card.left, top: card.bottom + 1 - radius, right: card.right + 1, bottom: card.bottom + 1 });
                         // (selected, it is not the colour of a card, and is left square as it was)
                         let middle = (card.top.max(client.top) + card.bottom.min(client.bottom - 1)) / 2;
                         let px = view.get_or_insert_with(|| ViewPixels::of(device, client));
@@ -15069,21 +15120,34 @@ impl App {
         }
         UpdateWindow(self.transcript);
         if let Some(mut trace) = trace {
-            if crate::frametrace::prints_too() {
+            let mut painted = 0;
+            // (what the transcript would have drawn on screen this frame: the parts it was asked for since the last, as its paint draws them)
+            let asked = crate::frametrace::take_dirty();
+            if crate::frametrace::prints_too() && !asked.is_empty() {
                 let mut client: RECT = std::mem::zeroed();
                 GetClientRect(self.transcript, &mut client);
+                let region = CreateRectRgn(0, 0, 0, 0);
+                for [left, top, right, bottom] in asked {
+                    let part = CreateRectRgn(left, top, right, bottom);
+                    CombineRgn(region, region, part, RGN_OR);
+                    DeleteObject(part);
+                }
+                let shown = CreateRectRgn(client.left, client.top, client.right, client.bottom);
+                CombineRgn(region, region, shown, RGN_AND);
+                DeleteObject(shown);
                 let window_device = GetDC(self.transcript);
                 let device = CreateCompatibleDC(window_device);
                 let bitmap = CreateCompatibleBitmap(window_device, client.right, client.bottom);
                 let previous = SelectObject(device, bitmap);
-                SendMessageW(self.transcript, WM_PRINTCLIENT, device as WPARAM, PRF_CLIENT as LPARAM);
+                painted = crate::textview::draw_region(self.transcript, device, region);
                 SelectObject(device, previous);
                 DeleteObject(bitmap);
                 DeleteDC(device);
                 ReleaseDC(self.transcript, window_device);
+                DeleteObject(region);
             }
             trace.part(2);
-            trace.end(view.1.y - view.0.y, went_in, self.reveal.len());
+            trace.end(view.1.y - view.0.y, went_in, self.reveal.len(), painted);
         }
         if self.reveal.is_empty() && self.thinking_reveal.is_empty() && settled {
             self.frames.wanted.store(false, Ordering::Relaxed);
@@ -17313,7 +17377,9 @@ unsafe extern "system" fn transcript_subclass(window: HWND, message: u32, wparam
         if message != WM_PAINT {
             GetClientRect(window, &mut about_to_paint);
         }
-        app.round_user_cards(wparam as HDC, about_to_paint);
+        // (the parts the text view drew, which may be less than the rectangle around what was to be drawn)
+        let drawn = if message == WM_PAINT { crate::textview::drawn_parts(window) } else { None }.unwrap_or_else(|| vec![about_to_paint]);
+        app.round_user_cards(wparam as HDC, &drawn);
     }
     result
 }
@@ -20916,6 +20982,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         }
 
         crate::frametrace::start();
+        crate::frametrace::watch(app.transcript as isize);
         wts_session_notify(window, true);
         // A window that answers is little work, and the engine loses none of its speed to it: it should not have to wait for a core behind threads that would take them all.
         windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL);
@@ -21242,6 +21309,41 @@ fn apply_server_info(mut client: Client, info: &llm::ServerInfo) -> Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A paragraph's format is set again only where it differs: compared in each part the wanted one sets, and set where RichEdit says a part
+    /// is not one throughout, or where the wanted one sets a part this does not compare.
+    #[test]
+    fn a_paragraph_format_is_the_same_only_in_all_it_sets() {
+        let wanted = para_format(11, 0, 80, 120);
+        let read = |change: &dyn Fn(&mut ParaFormat)| {
+            let mut now = para_format(11, 0, 80, 120);
+            // (RichEdit says which parts are one throughout what is selected: all of them, for the one paragraph at the caret)
+            now.mask = PFM_COMPARED | 0x0000_0020;
+            change(&mut now);
+            same_para_format(&now, &wanted)
+        };
+        assert!(read(&|_| {}));
+        assert!(!read(&|now| now.space_after = 100));
+        assert!(!read(&|now| now.start_indent = 130));
+        assert!(!read(&|now| now.line_spacing_rule = 0));
+        assert!(!read(&|now| now.mask &= !PFM_SPACEBEFORE));
+        let item = |stop: i32| {
+            let mut format = para_format(11, 130, 0, 40);
+            format.mask |= PFM_TABSTOPS;
+            format.tab_count = 1;
+            format.tabs[0] = stop;
+            format
+        };
+        let mut has = item(410);
+        has.mask = PFM_COMPARED;
+        assert!(same_para_format(&has, &item(410)));
+        assert!(!same_para_format(&has, &item(420)));
+        let mut numbered = para_format(11, 0, 80, 120);
+        numbered.mask |= 0x0000_0020; // PFM_NUMBERING
+        let mut all = para_format(11, 0, 80, 120);
+        all.mask = u32::MAX;
+        assert!(!same_para_format(&all, &numbered));
+    }
 
     /// With no input waiting, the loop takes what was posted in the order it was posted, a character among it too, and ends at WM_QUIT after it.
     #[test]
