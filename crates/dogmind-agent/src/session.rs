@@ -474,12 +474,54 @@ impl Remembering {
     }
 }
 
+/// A conversation as the person sees it: all of it, also what a compaction took from what the model is sent. Where one did, its summary is among the messages, to be told of and not shown
+/// ([`crate::compaction::told_of_summary`]).
+#[derive(Debug, Clone, Default)]
+pub struct Transcript {
+    messages: Vec<Message>,
+    /// How many of these, from the first, are from before the last compaction, its summary included.
+    earlier: usize,
+    /// How many messages, from the first, the last compaction left of those: they are in their own place here, and not told twice.
+    carried: usize,
+}
+
+impl Transcript {
+    fn new(mut earlier: Vec<Message>, sent: &[Message], carried: usize) -> Transcript {
+        let (before, carried) = (earlier.len(), carried.min(sent.len()));
+        earlier.extend_from_slice(&sent[carried..]);
+        Transcript { messages: earlier, earlier: before, carried }
+    }
+
+    /// The place among the messages the model is sent of the one at `at` here. None: it is from before the last compaction.
+    pub fn sent_at(&self, at: usize) -> Option<usize> {
+        (self.earlier..self.messages.len()).contains(&at).then(|| at - self.earlier + self.carried)
+    }
+}
+
+/// A conversation nothing was taken from.
+impl From<Vec<Message>> for Transcript {
+    fn from(messages: Vec<Message>) -> Transcript {
+        Transcript { messages, earlier: 0, carried: 0 }
+    }
+}
+
+impl std::ops::Deref for Transcript {
+    type Target = [Message];
+    fn deref(&self) -> &[Message] {
+        &self.messages
+    }
+}
+
 /// What a session file comes to when it is read whole.
 struct Loaded {
     /// The original first user line, or the last explicit name, even after compaction. Absent until a message was appended.
     title: Option<String>,
     workspace: PathBuf,
+    /// What the model is sent.
     messages: Vec<Message>,
+    /// What the conversation held before its last compaction, each compaction's summary at its place; and how many of `messages`, from the first, that one left of it ([`Transcript`]).
+    earlier: Vec<Message>,
+    carried: usize,
     /// The lines that did not open, by their number in the file from 1 (an encrypted file's only).
     damaged: Vec<usize>,
     /// How many lines the file has, a cut one at its end included.
@@ -505,7 +547,8 @@ fn first_words(message: &Message) -> String {
 
 fn load_entries(entries: impl Iterator<Item = (u64, Entry)>) -> Loaded {
     let (mut title, mut named) = (None, None);
-    let (mut workspace, mut messages, mut damaged, mut lines) = (PathBuf::new(), Vec::new(), Vec::new(), 0);
+    let (mut workspace, mut messages, mut damaged, mut lines) = (PathBuf::new(), Vec::<Message>::new(), Vec::new(), 0);
+    let (mut earlier, mut carried) = (Vec::new(), 0);
     for (number, entry) in entries {
         lines = number + 1;
         match entry {
@@ -520,13 +563,24 @@ fn load_entries(entries: impl Iterator<Item = (u64, Entry)>) -> Loaded {
                     messages.push(message);
                 }
                 Ok(Line::Title { title: name }) => named = Some(name),
-                Ok(Line::Snapshot { messages: all }) => messages = all,
+                Ok(Line::Snapshot { messages: all }) => {
+                    // (a compaction: what it took is still the conversation, to the person. Any other way to write it anew, a rewind for one, takes what it takes for good)
+                    let summary = if messages.is_empty() { None } else { crate::compaction::new_summary(&messages, &all) };
+                    if let Some(summary) = summary {
+                        earlier.extend(messages.drain(carried..));
+                        earlier.push(summary.clone());
+                        carried = all.len();
+                    } else {
+                        carried = carried.min(all.len());
+                    }
+                    messages = all;
+                }
                 Ok(Line::WebSeen | Line::WebFrom { .. } | Line::Tools { .. } | Line::Goal { .. } | Line::Added { .. } | Line::Seen { .. } | Line::SeenForgotten | Line::Stopped { .. }) => {}
                 Err(_) => {} // a line cut short by a crash, or of a kind that is not known
             },
         }
     }
-    Loaded { title: title.map(|first| named.unwrap_or(first)), workspace, messages, damaged, lines }
+    Loaded { title: title.map(|first| named.unwrap_or(first)), workspace, messages, earlier, carried, damaged, lines }
 }
 
 /// What is said when lines of a conversation could not be read: followed by their numbers.
@@ -542,7 +596,10 @@ pub fn damage_words(damaged: &[usize]) -> String {
 pub struct Opened {
     pub session: Session,
     pub workspace: PathBuf,
+    /// What the model is sent.
     pub messages: Vec<Message>,
+    /// What the person sees.
+    pub transcript: Transcript,
     pub damaged: Vec<usize>,
     /// What else it remembers, read in the same pass as its messages.
     pub remembered: Remembered,
@@ -624,7 +681,8 @@ impl Session {
             set_count(path, loaded.lines);
         }
         let session = Session { path: path.to_path_buf(), file, sealed, generation: GENERATION.load(Ordering::SeqCst) };
-        Ok(Opened { session, workspace: loaded.workspace, messages, damaged: loaded.damaged, remembered })
+        let transcript = Transcript::new(loaded.earlier, &messages, loaded.carried);
+        Ok(Opened { session, workspace: loaded.workspace, messages, transcript, damaged: loaded.damaged, remembered })
     }
 
     /// The file is another one by now (a conversion of every session put a new file in its place): the same name, opened again.
@@ -844,6 +902,12 @@ pub fn read(path: &Path) -> Result<Vec<Message>, String> {
     Ok(load(path)?.messages)
 }
 
+/// The conversation as the person sees it, from before its compactions too.
+pub fn transcript(path: &Path) -> Result<Transcript, String> {
+    let loaded = load(path)?;
+    Ok(Transcript::new(loaded.earlier, &loaded.messages, loaded.carried))
+}
+
 /// As `read`, and with the lines of an encrypted session that did not open, by their number in the file from 1.
 pub fn read_checked(path: &Path) -> Result<(Vec<Message>, Vec<usize>), String> {
     let loaded = load(path)?;
@@ -905,7 +969,8 @@ pub fn search_while(folder: &Path, query: &str, current: impl Fn() -> bool) -> O
             return None;
         }
         let Some(title) = loaded.title else { continue };
-        let spoken = loaded.messages.iter().filter_map(|message| {
+        // (what the conversation shows when it is opened: what a compaction took is there to find, and its summary, which is not shown, is not)
+        let spoken = loaded.earlier.iter().chain(&loaded.messages[loaded.carried..]).filter(|message| crate::compaction::told_of_summary(message).is_none()).filter_map(|message| {
             let text = message.content.as_deref()?;
             match message.role.as_str() {
                 "user" if !crate::prompt::is_nudge(text) => Some(typed_text(text)),
@@ -967,15 +1032,25 @@ pub fn fork(path: &Path, through: usize, title: Option<&str>, policy: &Policy) -
     fork_loaded(path, load_for_fork(path)?, through, title, policy)
 }
 
+/// Why there is no branch from an answer a compaction took: what it stood on is no longer what the model is sent.
+pub const ANSWER_COMPACTED: &str = "That part of the conversation was compacted, so there is nothing to branch from.";
+
 /// Fork at the selected answer in the same snapshot used to find it. A restored row knows its message number.
-/// A streamed row is identified by its displayed words and the number of earlier matching answers.
+/// A streamed row, or one from before a compaction, is identified by its displayed words and the number of earlier matching answers.
 pub fn fork_answer(path: &Path, words: &str, saved_index: Option<usize>, earlier_matches: usize, title: Option<&str>, policy: &Policy) -> Result<Option<PathBuf>, String> {
     let loaded = load_for_fork(path)?;
     let words = words.trim();
     let matches = |message: &Message| message.role == "assistant" && message.content.as_deref().is_some_and(|text| crate::agent::shown_answer(text).trim() == words);
     let through = match saved_index {
         Some(index) => loaded.messages.get(index).filter(|message| matches(message)).map(|_| index),
-        None => loaded.messages.iter().enumerate().filter(|(_, message)| matches(message)).nth(earlier_matches).map(|(index, _)| index),
+        None => {
+            let earlier = loaded.earlier.iter().filter(|message| crate::compaction::told_of_summary(message).is_none() && matches(message)).count();
+            match earlier_matches.checked_sub(earlier) {
+                Some(after) => loaded.messages.iter().enumerate().skip(loaded.carried).filter(|(_, message)| matches(message)).nth(after).map(|(index, _)| index),
+                // (one of the few the compaction left is still among what the model is sent)
+                None => Some(loaded.messages[..loaded.carried].iter().rposition(matches).ok_or(ANSWER_COMPACTED)?),
+            }
+        }
     };
     through.map(|index| fork_loaded(path, loaded, index, title, policy)).transpose()
 }
@@ -1387,6 +1462,96 @@ mod tests {
         assert_eq!(messages.iter().map(|m| m.content.as_deref().unwrap()).collect::<Vec<_>>(), ["s", "sum", "new"]);
         again.append(&Message::text("assistant", "more")).unwrap();
         assert_eq!(Session::open(&path).unwrap().2.len(), 4);
+    }
+
+    /// A conversation of three requests, compacted after each of the first two as the agent does it: its file, and what the model is sent of it at the end.
+    fn compacted_twice(folder: &Path) -> (PathBuf, Vec<Message>) {
+        let mut session = Session::create(folder, Path::new("C:/w"), "now", "20261221-1").unwrap();
+        let mut sent = Vec::new();
+        let say = |session: &mut Session, sent: &mut Vec<Message>, role: &str, text: &str| {
+            let message = Message::text(role, text);
+            session.append(&message).unwrap();
+            sent.push(message);
+        };
+        say(&mut session, &mut sent, "system", "the prompt");
+        for (request, answers) in [("first request", ["apple", "pear"]), ("second request", ["plum", "quince"]), ("third request", ["cherry", "apple"])] {
+            if request != "first request" {
+                sent = crate::compaction::apply_lean_checkpoint(&sent, &format!("what was done before the {request}"));
+                session.snapshot(&sent).unwrap();
+            }
+            say(&mut session, &mut sent, "user", request);
+            for answer in answers {
+                say(&mut session, &mut sent, "assistant", answer);
+            }
+        }
+        (session.path.clone(), sent)
+    }
+
+    fn words(messages: &[Message]) -> Vec<&str> {
+        messages.iter().map(|message| crate::compaction::told_of_summary(message).map_or(message.content.as_deref().unwrap_or(""), |_| "(compacted)")).collect()
+    }
+
+    /// Opened again, a conversation shows all that was said, each message once and at its place, and where it was compacted; the model is sent what it was sent before.
+    #[test]
+    fn a_compacted_conversation_is_shown_whole_and_sent_as_it_was() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (path, sent) = compacted_twice(dir.path());
+        let whole = ["the prompt", "first request", "apple", "pear", "(compacted)", "second request", "plum", "quince", "(compacted)", "third request", "cherry", "apple"];
+        let opened = Session::open_checked(&path).unwrap();
+        assert_eq!(opened.messages, sent);
+        assert_eq!(words(&opened.transcript), whole);
+        assert_eq!(words(&transcript(&path).unwrap()), whole);
+        assert!(sent.len() < whole.len(), "the scenario: the model is sent less than was said");
+        // What is still sent knows its place there, and what went has none.
+        let places: Vec<Option<usize>> = (0..=whole.len()).map(|at| opened.transcript.sent_at(at)).collect();
+        assert!(places[..9].iter().all(Option::is_none) && places[12].is_none(), "{places:?}");
+        for at in 9..12 {
+            assert_eq!(sent[places[at].unwrap()], opened.transcript[at]);
+        }
+        // One never compacted is what is sent, number for number.
+        let plain = Transcript::from(sent.clone());
+        assert_eq!((plain.len(), plain.sent_at(2), plain.sent_at(sent.len())), (sent.len(), Some(2), None));
+    }
+
+    /// A rewind takes what came after it for good, and nothing of what a compaction had taken before.
+    #[test]
+    fn a_rewind_after_a_compaction_leaves_what_was_said_before_it() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (path, mut sent) = compacted_twice(dir.path());
+        sent.truncate(sent.len() - 3);
+        let mut session = Session::open(&path).unwrap().0;
+        session.snapshot(&sent).unwrap();
+        session.append(&Message::text("user", "another request")).unwrap();
+        let told = transcript(&path).unwrap();
+        assert_eq!(words(&told), ["the prompt", "first request", "apple", "pear", "(compacted)", "second request", "plum", "quince", "(compacted)", "another request"]);
+        assert_eq!(told.sent_at(9), Some(sent.len()));
+    }
+
+    /// What a compaction took is found by a search, as it is shown; its summary is not shown, and not found.
+    #[test]
+    fn a_search_finds_what_was_said_before_a_compaction_and_not_its_summary() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (path, _) = compacted_twice(dir.path());
+        for (query, found) in [("pear", true), ("quince", true), ("cherry", true), ("what was done before", false)] {
+            assert_eq!(search(dir.path(), query).iter().any(|hit| hit.path == path), found, "{query}");
+        }
+    }
+
+    /// An answer is branched from by its words where the window has no number for it, the same words counted as the window shows them; one a compaction took says so.
+    #[test]
+    fn an_answer_a_compaction_took_has_no_branch_and_says_why() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (path, sent) = compacted_twice(dir.path());
+        let branch = |words: &str, at: Option<usize>, before: usize| fork_answer(&path, words, at, before, None, &Policy::default());
+        assert_eq!(branch("pear", None, 0).unwrap_err(), ANSWER_COMPACTED);
+        assert_eq!(branch("apple", None, 0).unwrap_err(), ANSWER_COMPACTED, "the first of the two answers with these words");
+        assert_eq!(branch("never said", None, 0).unwrap(), None);
+        for (at, before) in [(None, 1), (Some(sent.len() - 1), 1)] {
+            let made = branch("apple", at, before).unwrap().expect("the second is what the model is still sent");
+            assert_eq!(read(&made).unwrap(), sent);
+            // The branch begins with a summary of what it does not have: told of there too, and not shown as an answer.
+            assert_eq!(words(&transcript(&made).unwrap()).iter().filter(|text| **text == "(compacted)").count(), 1);
+        }
     }
 
     /// A name given after a line a crash cut short is on a line of its own, and read; a session with such a line can still be branched.

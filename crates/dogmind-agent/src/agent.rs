@@ -327,7 +327,7 @@ pub struct PlanReview {
 pub const UNGUARDED_REPOSITORIES: &str = "Some folders of this workspace are deeper, or more, than the app looks through before and after a command: a git repository there is not guarded, and a command could change its hooks, which git would run outside the sandbox when you use it there.";
 
 pub enum Event {
-    SessionStarted { path: PathBuf, workspace: PathBuf, transcript: Vec<Message> },
+    SessionStarted { path: PathBuf, workspace: PathBuf, transcript: crate::session::Transcript },
     /// A new session's first message has given it a file.
     SessionFile(PathBuf),
     TurnStarted,
@@ -2047,7 +2047,7 @@ impl Agent {
         self.changed_code = false;
         self.failed_check = None;
         self.unchecked_code.clear();
-        self.emit(Event::SessionStarted { path: PathBuf::new(), workspace: self.workspace.clone(), transcript: Vec::new() });
+        self.emit(Event::SessionStarted { path: PathBuf::new(), workspace: self.workspace.clone(), transcript: Default::default() });
         self.emit(Event::SessionUsage(self.traj.usage));
         self.report_usage(None);
     }
@@ -2059,7 +2059,7 @@ impl Agent {
             return self.failed(crate::conversation_key::LOCKED.to_string());
         }
         match Session::open_checked(path) {
-            Ok(crate::session::Opened { session, workspace, messages, damaged, remembered }) => {
+            Ok(crate::session::Opened { session, workspace, messages, transcript, damaged, remembered }) => {
                 self.move_to(&workspace);
                 self.workspace = workspace;
                 self.background.reset();
@@ -2118,7 +2118,7 @@ impl Agent {
                 self.always_networks.clear();
                 self.session_servers.clear();
                 self.use_estimate();
-                self.emit(Event::SessionStarted { path: path.to_path_buf(), workspace: self.workspace.clone(), transcript: self.messages.clone() });
+                self.emit(Event::SessionStarted { path: path.to_path_buf(), workspace: self.workspace.clone(), transcript });
                 self.emit(Event::SessionUsage(self.traj.usage));
                 self.emit(Event::RequestCache(self.traj.usage.last_cache_percent));
                 self.emit(Event::RequestTimings(None));
@@ -2667,7 +2667,9 @@ impl Agent {
                     self.use_estimate();
                     self.save_snapshot();
                     let (path, workspace) = (self.session.as_ref().map_or(PathBuf::new(), |session| session.path.clone()), self.workspace.clone());
-                    self.emit(Event::SessionStarted { path, workspace, transcript: self.messages.clone() });
+                    // (from its file, which has what came before a compaction too)
+                    let transcript = crate::session::transcript(&path).unwrap_or_else(|_| self.messages.clone().into());
+                    self.emit(Event::SessionStarted { path, workspace, transcript });
                     self.replay_todos();
                     self.report_usage(None);
                 }
@@ -4719,7 +4721,7 @@ impl Agent {
         }
         compaction::strip_thinking(&mut self.messages);
         self.use_estimate();
-        self.emit(Event::Notice("Session compacted: the oldest turns were dropped".into()));
+        self.emit(Event::Notice(compaction::DROPPED.into()));
         self.save_snapshot();
         self.report_usage(None);
         Ok(())
@@ -4773,7 +4775,7 @@ impl Agent {
                 compaction::strip_thinking(&mut self.messages);
                 self.use_estimate();
                 let trimmed = self.fit_what_a_checkpoint_kept(!forced);
-                let mut notice = "Session compacted: the earlier conversation is now a summary".to_string();
+                let mut notice = compaction::SUMMARIZED.to_string();
                 if trimmed > 0 {
                     notice.push_str(&format!(", and the tool outputs it kept were shortened by {} KB, to fit", trimmed / 1024));
                 }

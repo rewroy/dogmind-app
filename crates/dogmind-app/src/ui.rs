@@ -4679,6 +4679,7 @@ impl App {
                 self.open_session(branch);
             }
             Ok(None) => self.say(t("This answer is not in the saved session yet, so there is nothing to branch from. Try again once it is.")),
+            Err(error) if error == session::ANSWER_COMPACTED => self.say(t(session::ANSWER_COMPACTED)),
             Err(error) => self.say(&tf("The branch could not be made: {0}", &[&error])),
         }
     }
@@ -12128,7 +12129,8 @@ impl App {
         let ext = if as_json { "json" } else { "md" };
         let dest = self.folder.join(format!("export-{stamp}.{ext}"));
         let content = if as_json {
-            let items: Vec<serde_json::Value> = opened.messages.iter().filter(|m| m.role != "system").map(|m| {
+            // (all that was said, as the window shows it: a compaction's summary is the model's, and what it stands for is here itself)
+            let items: Vec<serde_json::Value> = opened.transcript.iter().filter(|m| m.role != "system" && dogmind_agent::compaction::told_of_summary(m).is_none()).map(|m| {
                 serde_json::json!({
                     "role": m.role,
                     "content": m.content.as_deref().map(|s| crate::mask::hide_keys(s).into_owned()),
@@ -12137,8 +12139,12 @@ impl App {
             serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
         } else {
             let mut md = format!("# Conversation Export ({stamp})\n\n");
-            for msg in &opened.messages {
+            for msg in opened.transcript.iter() {
                 if msg.role == "system" {
+                    continue;
+                }
+                if let Some(told_of) = dogmind_agent::compaction::told_of_summary(msg) {
+                    md.push_str(&format!("> {told_of}\n\n"));
                     continue;
                 }
                 let heading = match msg.role.as_str() {
@@ -12968,7 +12974,7 @@ impl App {
         self.changes.clear();
         self.refresh_changes();
         self.look_at_workspace();
-        let messages = self.current_session.as_deref().map_or(Ok(Vec::new()), session::read).unwrap_or_default();
+        let messages = self.current_session.as_deref().map_or(Ok(session::Transcript::default()), session::transcript).unwrap_or_default();
         self.set_panel(Panel::Chat);
         self.show_transcript(&messages);
         // (what it said when a turn of its own ended, in its time out of sight, and what it says now)
@@ -14790,7 +14796,7 @@ impl App {
         self.focus_composer();
     }
 
-    unsafe fn show_transcript(&mut self, messages: &[Message]) {
+    unsafe fn show_transcript(&mut self, messages: &session::Transcript) {
         set_text(self.transcript, "");
         self.last_answer.clear();
         // (what the panel on the right showed of the session before is of it)
@@ -14854,8 +14860,11 @@ impl App {
                             continue;
                         }
                         self.flush_told_calls(&mut told);
-                        // (what the turn before it changed has its card here; a turn may begin with what the app said and not the person, which is not shown but is a place)
-                        self.turn_slots.push((index, self.shown.len()));
+                        // (what the turn before it changed has its card here; a turn may begin with what the app said and not the person, which is not shown but is a place.
+                        // One from before a compaction has no number any more: the marks of its turn have none either)
+                        if let Some(sent) = messages.sent_at(index) {
+                            self.turn_slots.push((sent, self.shown.len()));
+                        }
                         // (what woke the session with no one writing: the app's notice, in a row of its own)
                         if let Some(wakes) = &message.notice {
                             self.write_card(&Card::Notice { wakes: wakes.clone(), at: written_words(message) });
@@ -14869,6 +14878,13 @@ impl App {
                     }
                 }
                 "assistant" => {
+                    // (a compaction's summary is the model's, to go on from: the person is told there was one, in the line they were told it in then)
+                    if let Some(told_of) = dogmind_agent::compaction::told_of_summary(message) {
+                        self.flush_told_calls(&mut told);
+                        self.end_line();
+                        self.append(&format!("{}\n", lang::notice(told_of)), Style::Warn);
+                        continue;
+                    }
                     // (a tool call it wrote out as text, which ran nothing, is not shown as words, as it was not while it streamed)
                     if let Some(text) = message.content.as_deref().map(dogmind_agent::agent::shown_answer) {
                         if !text.trim().is_empty() {
@@ -14877,7 +14893,7 @@ impl App {
                         self.append_answer(&crate::mask::hide_keys(text));
                         self.finish_answer();
                         self.last_answer = text.to_string();
-                        self.mark_answer(text, &written_words(message), Some(index));
+                        self.mark_answer(text, &written_words(message), messages.sent_at(index));
                     }
                     for call in message.tool_calls.iter().flatten() {
                         // A question put to the person and a plan are cards of their own, with what came of them.
