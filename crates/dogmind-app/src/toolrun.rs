@@ -101,6 +101,8 @@ pub enum LineKind {
     Added,
     Removed,
     Hunk,
+    /// A line of a command's output in a run of that one call: drawn as the block of code it was before it folded.
+    Block,
 }
 
 /// A run and where it is in the transcript.
@@ -125,11 +127,13 @@ pub struct ToolRun {
     pub written_at: Option<Instant>,
     /// How fast the model is writing, while it writes a call.
     pub live_rate: Option<f64>,
+    /// Whether its lines in the transcript end in a block of output (rows of a table, which are put in and taken out whole).
+    pub holds_block: bool,
 }
 
 impl ToolRun {
     pub fn new() -> ToolRun {
-        ToolRun { entries: Vec::new(), expanded: false, open: false, began: None, ended: None, took: None, tone: Tone::Done, note: String::new(), first: -1, last: -1, head_end: -1, written: String::new(), written_at: None, live_rate: None }
+        ToolRun { entries: Vec::new(), expanded: false, open: false, began: None, ended: None, took: None, tone: Tone::Done, note: String::new(), first: -1, last: -1, head_end: -1, written: String::new(), written_at: None, live_rate: None, holds_block: false }
     }
 
     /// Whether there is more of it to see.
@@ -208,7 +212,9 @@ impl ToolRun {
                     lines.push((one_line(&line), LineKind::Entry));
                 }
                 let diff = entry.tool == "apply_patch";
-                lines.extend(entry.output.iter().map(|line| (one_line(line), output_kind(line, diff))));
+                // (one command's output opens as the block of code it was shown in before it folded; the calls of a run of several list theirs as they always did)
+                let block = !several && entry.tool == "execute_command";
+                lines.extend(entry.output.iter().map(|line| (one_line(line), if block { LineKind::Block } else { output_kind(line, diff) })));
             }
         }
         lines

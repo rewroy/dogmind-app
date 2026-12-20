@@ -4756,14 +4756,27 @@ impl App {
         let held = std::mem::replace(&mut self.run_writing, true);
         // (a row changing in its place has changed only itself: the frames of an answer's reveal are as careful)
         let revealing = std::mem::replace(&mut self.revealing, first >= 0 && lines.len() == 1);
-        let mut written = (first, first, last);
-        self.at_end(|edit| written = put_run_lines(edit, (first >= 0).then_some((first, last)), &lines));
+        let mut written = (first, first, last, None);
+        let (width, held_block) = (self.text_twips, self.runs[at].holds_block);
+        self.at_end(|edit| written = put_run_lines(edit, (first >= 0).then_some((first, last)), &lines, width, held_block));
         self.revealing = revealing;
         self.run_writing = held;
+        self.place_block_card(first.max(0), last.max(first.max(0)), written.3);
         let run = &mut self.runs[at];
-        (run.first, run.head_end, run.last) = written;
+        (run.first, run.head_end, run.last) = (written.0, written.1, written.2);
+        run.holds_block = written.3.is_some();
         run.written = lines.into_iter().next().map_or(String::new(), |(line, _)| line);
         run.written_at = Some(std::time::Instant::now());
+    }
+
+    /// A run's block of output has rounded corners as any block of code: its card, in order among the others. The card of what was between `first` and `last` goes.
+    unsafe fn place_block_card(&mut self, first: i32, last: i32, block_at: Option<i32>) {
+        self.user_cards.retain(|card| !(card.kind == CardKind::Block && card.start >= first && card.start < last));
+        if let Some(block_at) = block_at {
+            let start = text_start(self.transcript, block_at);
+            let at = self.user_cards.iter().position(|card| card.start > start).unwrap_or(self.user_cards.len());
+            self.user_cards.insert(at, UserCard { start, kind: CardKind::Block, shape: None, looked_at: None });
+        }
     }
 
     /// The run going on, or a new one with whatever was left running from the last.
@@ -5023,7 +5036,11 @@ impl App {
         let since = self.runs[at].began.map_or(0.0, |began| began.elapsed().as_secs_f64());
         let lines = self.runs[at].lines(&self.workspace, self.run_room(), since);
         redraw(edit, false);
-        let (_, head_end, last) = put_run_lines(edit, Some((first, old_last)), &lines);
+        let (width, held_block) = (self.text_twips, self.runs[at].holds_block);
+        // (the block's card of what was there goes with it, before what follows is moved)
+        self.user_cards.retain(|card| !(card.kind == CardKind::Block && card.start >= first && card.start < old_last));
+        let (_, head_end, last, block_at) = put_run_lines(edit, Some((first, old_last)), &lines, width, held_block);
+        self.runs[at].holds_block = block_at.is_some();
         let delta = last - old_last;
         let moved = |place: &mut i32| {
             if *place >= old_last {
@@ -5056,6 +5073,7 @@ impl App {
         let run = &mut self.runs[at];
         run.head_end = head_end;
         run.last = last;
+        self.place_block_card(first, first, block_at);
         SendMessageW(edit, EM_EXSETSEL, 0, std::ptr::addr_of!(selection) as LPARAM);
         SendMessageW(edit, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
         redraw(edit, true);
@@ -17393,8 +17411,26 @@ unsafe extern "system" fn transcript_subclass(window: HWND, message: u32, wparam
 
 /// A run's lines into the transcript: over those it has at `place`, or at the caret, at the end. Returns where they begin, where the first line's words end
 /// and where the last line ends. Its last line's end is left in place when they are written over, as whatever comes next (a table's row) begins right behind it.
-unsafe fn put_run_lines(edit: HWND, place: Option<(i32, i32)>, lines: &[(String, LineKind)]) -> (i32, i32, i32) {
+/// A run's lines, in its place or at the end: its words as lines, and a command's output, where it is a block (`LineKind::Block`), as the rows of a block of code
+/// under them. `held_block`: what is there now ends in such rows, and goes whole (a row is not changed in part). Gives where the run begins, where its first
+/// line's words end, where it ends, and where its block begins.
+unsafe fn put_run_lines(edit: HWND, place: Option<(i32, i32)>, lines: &[(String, LineKind)], width: i32, held_block: bool) -> (i32, i32, i32, Option<i32>) {
+    let (block, lines): (Vec<&(String, LineKind)>, Vec<&(String, LineKind)>) = lines.iter().partition(|(_, kind)| *kind == LineKind::Block);
     let joined = lines.iter().map(|(line, _)| line.as_str()).collect::<Vec<_>>().join("\r");
+    // (rows of a table go in and out whole: a run that had them is written again from its first character, its own line's end with it)
+    let place = match place {
+        Some((first, last)) if held_block => {
+            let range = CharRange { first, last };
+            SendMessageW(edit, EM_EXSETSEL, 0, std::ptr::addr_of!(range) as LPARAM);
+            let text = wide(&(joined.clone() + "\r"));
+            SendMessageW(edit, EM_REPLACESEL, 0, text.as_ptr() as LPARAM);
+            let range = CharRange { first, last: first };
+            SendMessageW(edit, EM_EXSETSEL, 0, std::ptr::addr_of!(range) as LPARAM);
+            None
+        }
+        place => place,
+    };
+    let rewritten = place.is_none() && held_block;
     let first = match place {
         Some((first, last)) => {
             let range = CharRange { first, last: last - 1 };
@@ -17407,8 +17443,10 @@ unsafe fn put_run_lines(edit: HWND, place: Option<(i32, i32)>, lines: &[(String,
             range.first
         }
     };
-    let text = wide(&if place.is_some() { joined } else { joined + "\r" });
-    SendMessageW(edit, EM_REPLACESEL, 0, text.as_ptr() as LPARAM);
+    if !rewritten {
+        let text = wide(&if place.is_some() { joined } else { joined + "\r" });
+        SendMessageW(edit, EM_REPLACESEL, 0, text.as_ptr() as LPARAM);
+    }
     let (ui, mono) = (UI_FACE, "Consolas");
     let mut at = first;
     let mut head_end = first;
@@ -17421,6 +17459,7 @@ unsafe fn put_run_lines(edit: HWND, place: Option<(i32, i32)>, lines: &[(String,
             LineKind::Added => (char_format(theme::good(), 0, mono, 9, None), para_format(9, 480, 0, 0)),
             LineKind::Removed => (char_format(theme::bad(), 0, mono, 9, None), para_format(9, 480, 0, 0)),
             LineKind::Hunk => (char_format(theme::accent_hover(), 0, mono, 9, None), para_format(9, 480, 0, 0)),
+            LineKind::Block => continue,
         };
         let units = line.encode_utf16().count() as i32;
         let words = CharRange { first: at, last: at + units };
@@ -17440,8 +17479,38 @@ unsafe fn put_run_lines(edit: HWND, place: Option<(i32, i32)>, lines: &[(String,
         }
         at += units + 1;
     }
+    // The block: as a command's output was shown before it folded (`show_tool_output`), a row of room, its lines, and a row of room, in the colour of code.
+    let block_at = (!block.is_empty()).then(|| {
+        let start = at;
+        let how = SetTextEx { flags: ST_SELECTION, code_page: 65001 };
+        let edge = rtf::Row { lines: &[" "], face: UI_FACE, points: 6, color: theme::muted(), back: theme::code_back(), width, right: false, column: 0, padding: (260, 80) };
+        let mut rows = vec![(rtf::row(&edge), theme::muted())];
+        for (line, _) in &block {
+            let shown = if line.is_empty() { " " } else { line.as_str() };
+            // (what the output left out above says so in the muted colour, as it did)
+            let color = if line.starts_with('…') { theme::muted() } else { theme::code() };
+            rows.push((rtf::row(&rtf::Row { lines: &[shown], face: "Consolas", points: 9, color, back: theme::code_back(), width, right: false, column: 0, padding: (260, 26) }), color));
+        }
+        rows.push((rtf::row(&edge), theme::muted()));
+        for (row, color) in rows {
+            let range = CharRange { first: at, last: at };
+            SendMessageW(edit, EM_EXSETSEL, 0, std::ptr::addr_of!(range) as LPARAM);
+            let bytes: Vec<u8> = row.into_bytes().into_iter().chain(std::iter::once(0)).collect();
+            SendMessageW(edit, EM_SETTEXTEX, std::ptr::addr_of!(how) as WPARAM, bytes.as_ptr() as LPARAM);
+            let mut end = CharRange { first: 0, last: 0 };
+            SendMessageW(edit, EM_EXGETSEL, 0, std::ptr::addr_of_mut!(end) as LPARAM);
+            // (the control keeps a row's shading from its RTF and not the colour of its text: that is set on what went in)
+            let mut format = char_format(color, 0, "", 0, None);
+            format.mask = CFM_COLOR;
+            let went_in = CharRange { first: at, last: end.last };
+            SendMessageW(edit, EM_EXSETSEL, 0, std::ptr::addr_of!(went_in) as LPARAM);
+            SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION as WPARAM, std::ptr::addr_of!(format) as LPARAM);
+            at = end.last;
+        }
+        start
+    });
     SendMessageW(edit, EM_SETSEL, usize::MAX, -1);
-    (first, head_end, at)
+    (first, head_end, at, block_at)
 }
 
 /// Where a cell's text begins, after what the control keeps at the start of a table's row.
