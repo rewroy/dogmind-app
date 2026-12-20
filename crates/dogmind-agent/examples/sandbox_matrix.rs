@@ -53,6 +53,8 @@ const LINES: &[Line] = &[
     Line { name: "mkdir, rmdir", runs: "mkdir d1\\d2 && rmdir /s /q d1 && if not exist d1 echo gone", holds: "gone", ..PLAIN },
     Line { name: "del", runs: "del c.txt && if not exist c.txt echo deleted", holds: "deleted", ..PLAIN },
     Line { name: "findstr", runs: "findstr /n one a.txt", holds: "1:one", ..PLAIN },
+    Line { name: "a quiet command piped to tail (ends with 0 though nothing came)", runs: "python -c \"pass\" | tail -20", holds: "", ..PLAIN },
+    Line { name: "a command piped to head", runs: "python -c \"print('head-ok'); print(2)\" | head -1", holds: "head-ok", ..PLAIN },
     Line { name: "PowerShell Get-ChildItem", runs: "powershell -NoProfile -Command \"Get-ChildItem -Name a.txt\"", holds: "a.txt", ..PLAIN },
     Line { name: "PowerShell Get-Content", runs: "powershell -NoProfile -Command \"Get-Content a.txt\"", holds: "one", ..PLAIN },
     Line { name: "curl https (a line that names the network, so it is opened)", runs: "curl -s -o nul -w \"code %{http_code}\" https://example.com/", holds: "code 200", ..PLAIN },

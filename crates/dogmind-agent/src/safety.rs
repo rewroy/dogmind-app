@@ -128,7 +128,7 @@ pub const REASONS: [&str; 20] = [
 ];
 
 /// Whether this call of `execute_command` asks to run as the person, outside the sandbox: for what they asked to have read or changed outside the workspace, which the sandbox
-/// refuses. The person is asked each time, with [`REASON_OUTSIDE_SANDBOX`], which no rule, "always" or mode answers.
+/// refuses. The person is asked, with [`REASON_OUTSIDE_SANDBOX`], which no rule or mode answers: "always", the person's own, answers it for this workspace and session alone.
 pub fn outside_sandbox(arguments: &Value) -> bool {
     arguments.get("outside_sandbox").and_then(Value::as_bool) == Some(true)
 }
@@ -435,6 +435,9 @@ pub enum AlwaysScope {
     Servers(Vec<String>),
     /// Cargo running with lifted read limits in this workspace for this session.
     Cargo(PathBuf),
+    /// Commands run as the person, outside the sandbox, from this workspace for this session: the person's own answer, on a card that says what it gives. A program the
+    /// container cannot start (an old exe with no relocations, which Windows refuses in any AppContainer) had the person answer the same card ten times in seventeen minutes.
+    Outside(PathBuf),
 }
 
 /// What a card says in place of "always", where a line's parts cannot each be allowed (see [`LineParts`]).
@@ -1072,10 +1075,11 @@ impl Gate {
         }
         if tool == "execute_command" {
             let command = arguments.get("command").and_then(Value::as_str)?;
-            if outside_sandbox(arguments) {
-                return None;
-            }
             let cwd = resolve(workspace, arguments.get("cwd").and_then(Value::as_str).unwrap_or("."));
+            if outside_sandbox(arguments) {
+                // (as the person it reaches what they can, wherever it starts: "always" is said of this workspace's commands for this session, never of a folder off this PC)
+                return (!reaches_out(&cwd)).then(|| AlwaysScope::Outside(real_path(workspace).unwrap_or_else(|| workspace.to_path_buf())));
+            }
             if reaches_out(&cwd)
                 || names_a_place_off_this_pc(command).is_some()
                 || self.command_risk(command, None).map_or(true, |risk| risk >= Risk::High)
@@ -1399,7 +1403,7 @@ pub fn covered(scope: &AlwaysScope, files: &[PathBuf], folders: &[PathBuf], netw
         AlwaysScope::Folders(wanted) => wanted.iter().all(|folder| folders.iter().any(|known| inside(known, folder))),
         AlwaysScope::Network(reach) => networks.contains(reach),
         // (its parts are each looked at on their own, as they come; a server's trust is in its file, and what it returns is no longer a reason)
-        AlwaysScope::Parts(_) | AlwaysScope::Servers(_) | AlwaysScope::Cargo(_) => false,
+        AlwaysScope::Parts(_) | AlwaysScope::Servers(_) | AlwaysScope::Cargo(_) | AlwaysScope::Outside(_) => false,
     }
 }
 
@@ -1748,9 +1752,10 @@ mod tests {
             Verdict::Ask { risk: Risk::High, .. }
         ));
 
-        // AlwaysScope must never be granted when outside_sandbox, .git, UNC, or high-risk flags are present.
-        assert_eq!(gate.always_scope("execute_command", &json!({"command": "npm install lodash", "outside_sandbox": true}), work), None);
-        assert_eq!(gate.always_scope("execute_command", &json!({"command": "curl -sL https://example.com/a", "outside_sandbox": true}), work), None);
+        // AlwaysScope must never be granted when .git, UNC, or high-risk flags are present. Outside the sandbox it is this workspace's, for the session, and never from a folder off this PC.
+        assert_eq!(gate.always_scope("execute_command", &json!({"command": "npm install lodash", "outside_sandbox": true}), work), Some(AlwaysScope::Outside(work.to_path_buf())));
+        assert_eq!(gate.always_scope("execute_command", &json!({"command": "curl -sL https://example.com/a", "outside_sandbox": true}), work), Some(AlwaysScope::Outside(work.to_path_buf())));
+        assert_eq!(gate.always_scope("execute_command", &json!({"command": "dir", "outside_sandbox": true, "cwd": "\\\\evil\\share"}), work), None);
         assert_eq!(gate.always_scope("execute_command", &json!({"command": "npm install lodash", "cwd": "\\\\evil\\share"}), work), None);
         assert_eq!(gate.always_scope("create_file", &json!({"path": "\\\\evil\\share\\a.txt"}), work), None);
         assert_eq!(

@@ -3,7 +3,7 @@
 //! for a lock, or for the GPU under GDI.
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -30,6 +30,9 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// When the frame thread last posted, and how long its wait for the compositor was, in microseconds from the start.
 static POSTED: AtomicU64 = AtomicU64::new(0);
 static WAITED: AtomicU64 = AtomicU64::new(0);
+/// The window whose drawing is followed, and what it has been asked to draw since the last frame took it: left, top, right, bottom.
+static WATCHED: AtomicIsize = AtomicIsize::new(0);
+static DIRTY: Mutex<Vec<[i32; 4]>> = Mutex::new(Vec::new());
 
 fn cycles() -> u64 {
     let mut count = 0;
@@ -66,10 +69,45 @@ pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// Off screen a control is not asked to paint: a test that wants what its paint costs has it print itself, all of it, into memory, each frame.
+/// Off screen a control is not asked to paint: a test that wants what its paint costs has it print, into memory, each frame, what it would have
+/// been asked to draw on screen (`dirty`).
 pub fn prints_too() -> bool {
     static PRINTS: OnceLock<bool> = OnceLock::new();
     on() && *PRINTS.get_or_init(|| std::env::var_os("DOGMIND_TEST_TRACE_PRINT").is_some())
+}
+
+/// Off screen nothing of the window is composed, and the wait for the compositor is as long as the rest of the screen leaves it, a quarter of
+/// a second on an idle one: a test gives the screen's rate instead, in frames a second (`DOGMIND_TEST_FRAME_HZ`).
+pub fn frame_period() -> Option<std::time::Duration> {
+    static PERIOD: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    if !on() {
+        return None;
+    }
+    *PERIOD.get_or_init(|| {
+        let hz = std::env::var("DOGMIND_TEST_FRAME_HZ").ok()?.parse::<f64>().ok()?;
+        (hz > 0.0).then(|| std::time::Duration::from_secs_f64(1.0 / hz))
+    })
+}
+
+/// The window whose drawing is followed: the transcript.
+pub fn watch(window: isize) {
+    if on() {
+        WATCHED.store(window, Ordering::Relaxed);
+    }
+}
+
+/// `area` of `window` is to be drawn again: on screen the system would ask for it, off screen nothing does, and it is kept instead until the next
+/// frame takes it.
+pub fn dirty(window: isize, area: [i32; 4]) {
+    if !on() || window != WATCHED.load(Ordering::Relaxed) || area[2] <= area[0] || area[3] <= area[1] {
+        return;
+    }
+    DIRTY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(area);
+}
+
+/// What is to be drawn since this was last asked: left, top, right, bottom.
+pub fn take_dirty() -> Vec<[i32; 4]> {
+    std::mem::take(&mut *DIRTY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
 }
 
 fn now_us() -> u64 {
@@ -138,15 +176,15 @@ impl Frame {
         self.part_at = Instant::now();
     }
 
-    /// `step`: how far the view moved, in pixels. `chars`: what went in.
-    pub fn end(self, step: i32, chars: usize, waiting: usize) {
+    /// `step`: how far the view moved, in pixels. `chars`: what went in. `painted`: the pixels drawn.
+    pub fn end(self, step: i32, chars: usize, waiting: usize, painted: i64) {
         let spent = self.at.elapsed().as_micros() as u64;
         let ran = cycles() - self.cycles;
         if let Some(trace) = trace() {
             let mut trace = trace.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let ran = ran as f64 / trace.cycles_per_us;
             let at = trace.began.elapsed().as_micros() as u64 - spent;
-            let _ = writeln!(trace.lines, "F {at} {spent} {ran:.0} posted={} waited={} queued={} insert={} scroll={} paint={} step={step} chars={chars} waiting={waiting}", self.posted, self.waited, self.queued, self.parts[0], self.parts[1], self.parts[2]);
+            let _ = writeln!(trace.lines, "F {at} {spent} {ran:.0} posted={} waited={} queued={} insert={} scroll={} paint={} step={step} chars={chars} waiting={waiting} painted={painted}", self.posted, self.waited, self.queued, self.parts[0], self.parts[1], self.parts[2]);
             flush(&mut trace);
         }
     }

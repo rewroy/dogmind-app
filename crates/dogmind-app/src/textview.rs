@@ -161,6 +161,8 @@ struct Host {
     fade: Cell<i32>,
     /// Whether text went on above and below the view when the fades were last drawn.
     faded: Cell<(bool, bool)>,
+    /// The parts of the window the last paint drew: what is drawn over the text afterwards (the cards' corners) goes where these are, and only there.
+    drawn: std::cell::RefCell<Vec<RECT>>,
 }
 
 static TABLE: HostTable = HostTable {
@@ -272,6 +274,7 @@ impl Host {
             target: std::cell::RefCell::new(None),
             fade: Cell::new(0),
             faded: Cell::new((false, false)),
+            drawn: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -303,8 +306,13 @@ impl Host {
     /// The bands asked to be drawn again, as far in as `reach` more: what was in a band is somewhere else after a scroll, faded still.
     unsafe fn bands_again(&self, reach: i32) {
         if let Some((top, bottom)) = self.fade_bands() {
+            // (a window that draws nothing keeps no such request: what it missed is drawn when it draws again)
+            let drawn = IsWindowVisible(self.window) != 0;
             for band in [RECT { bottom: top.bottom + reach, ..top }, RECT { top: bottom.top - reach, ..bottom }] {
                 InvalidateRect(self.window, &band, 0);
+                if drawn {
+                    dirty(self.window, band);
+                }
             }
         }
     }
@@ -557,6 +565,95 @@ impl Host {
     }
 }
 
+/// More parts than this are drawn as the one rectangle around them.
+const MOST_PARTS: usize = 16;
+
+/// What of an update is drawn: each of its rectangles on its own, or the one around them all where they are many or leave little of it out. A
+/// frame that follows an answer as it comes asks for the strip the text left at the foot and for the fades at the top and at the foot, and the one
+/// rectangle around those is all of the window: drawn whole each frame, a maximized window spent most of its time on it.
+fn parts_to_draw(rects: &[RECT], around: RECT) -> Vec<RECT> {
+    let sum: i64 = rects.iter().map(area_of).sum();
+    if rects.len() < 2 || rects.len() > MOST_PARTS || sum * 4 >= area_of(&around) * 3 {
+        return vec![around];
+    }
+    rects.to_vec()
+}
+
+fn area_of(rect: &RECT) -> i64 {
+    i64::from((rect.right - rect.left).max(0)) * i64::from((rect.bottom - rect.top).max(0))
+}
+
+/// The rectangles of a region, as GDI keeps them: in bands from the top, left to right within each.
+unsafe fn region_rects(region: HRGN) -> Vec<RECT> {
+    use windows_sys::Win32::Graphics::Gdi::{GetRegionData, RGNDATAHEADER};
+    let size = GetRegionData(region, 0, std::ptr::null_mut());
+    if size == 0 {
+        return Vec::new();
+    }
+    let mut data = vec![0u32; (size as usize).div_ceil(4)];
+    if GetRegionData(region, size, data.as_mut_ptr().cast()) == 0 {
+        return Vec::new();
+    }
+    let header = &*(data.as_ptr() as *const RGNDATAHEADER);
+    let first = (data.as_ptr() as *const u8).add(header.dwSize as usize) as *const RECT;
+    std::slice::from_raw_parts(first, header.nCount as usize).to_vec()
+}
+
+impl Host {
+    /// `region` of the window drawn on `device`, in the parts `parts_to_draw` gives, which are kept (`drawn`). `around` is the rectangle around it.
+    /// Returns how many pixels were drawn.
+    unsafe fn draw_region(&self, device: HDC, region: HRGN, around: RECT) -> i64 {
+        let parts = parts_to_draw(&region_rects(region), around);
+        let client = self.client();
+        let mut drawn = 0;
+        for part in &parts {
+            self.draw(device, *part);
+            drawn += area_of(&RECT { left: part.left.max(client.left), top: part.top.max(client.top), right: part.right.min(client.right), bottom: part.bottom.min(client.bottom) });
+        }
+        *self.drawn.borrow_mut() = parts;
+        drawn
+    }
+}
+
+/// The parts of a window of the class that its last paint drew.
+pub unsafe fn drawn_parts(window: HWND) -> Option<Vec<RECT>> {
+    host_of(window).map(|host| host.drawn.borrow().clone())
+}
+
+/// `region` of a window of the class drawn on `device` as its paint draws it, for a test that measures what drawing costs: the pixels drawn.
+pub unsafe fn draw_region(window: HWND, device: HDC, region: HRGN) -> i64 {
+    let Some(host) = host_of(window) else { return 0 };
+    let mut around = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    windows_sys::Win32::Graphics::Gdi::GetRgnBox(region, &mut around);
+    host.draw_region(device, region, around)
+}
+
+/// For a test that follows what the window draws (`frametrace`).
+fn dirty(window: HWND, area: RECT) {
+    crate::frametrace::dirty(window as isize, [area.left, area.top, area.right, area.bottom]);
+}
+
+/// The host of a window of the class, once its services are there.
+unsafe fn host_of<'a>(window: HWND) -> Option<&'a Host> {
+    if !is_of_class(window) {
+        return None;
+    }
+    let this = GetWindowLongPtrW(window, 0) as *mut Host;
+    (!this.is_null() && !(*this).services.get().is_null()).then(|| &*this)
+}
+
+/// What the services of a window of the class have asked to have drawn while it drew nothing, so far.
+pub unsafe fn missed(window: HWND) -> Option<RECT> {
+    host_of(window).and_then(|host| host.missed.get())
+}
+
+/// What is missed goes back to `area`: what the services asked for since is the caller's to draw, as it knows better than they do what changed.
+pub unsafe fn set_missed(window: HWND, area: Option<RECT>) {
+    if let Some(host) = host_of(window) {
+        host.missed.set(area);
+    }
+}
+
 unsafe fn host<'a>(this: *mut Host) -> &'a Host {
     &*this
 }
@@ -635,12 +732,15 @@ unsafe extern "system" fn set_scroll_pos(this: *mut Host, bar: i32, position: i3
 
 unsafe extern "system" fn invalidate_rect(this: *mut Host, area: *const RECT, erase: i32) {
     let host = host(this);
-    if IsWindowVisible(host.window) == 0 {
-        host.missing(if area.is_null() { host.client() } else { *area });
+    let place = if area.is_null() { host.client() } else { *area };
+    let hidden = IsWindowVisible(host.window) == 0;
+    if hidden {
+        host.missing(place);
+    } else {
+        dirty(host.window, place);
     }
     if crate::ui::test_log_on() {
-        let place = if area.is_null() { host.client() } else { *area };
-        crate::ui::test_log(&format!("invalidate {},{},{},{}", place.left, place.top, place.right, place.bottom));
+        crate::ui::test_log(&format!("invalidate {},{},{},{}{}", place.left, place.top, place.right, place.bottom, if hidden { " hidden" } else { "" }));
     }
     InvalidateRect(host.window, area, erase);
 }
@@ -686,6 +786,17 @@ unsafe extern "system" fn scroll_window_ex(this: *mut Host, dx: i32, dy: i32, sc
     let host = host(this);
     if IsWindowVisible(host.window) == 0 {
         host.missing(host.client());
+    } else if crate::frametrace::on() {
+        // (what the pixels moved away from, as the system would ask for it)
+        let moved = if scroll.is_null() { host.client() } else { *scroll };
+        let within = if clip.is_null() { moved } else { *clip };
+        let area = RECT { left: moved.left.max(within.left), top: moved.top.max(within.top), right: moved.right.min(within.right), bottom: moved.bottom.min(within.bottom) };
+        if dy != 0 {
+            dirty(host.window, if dy < 0 { RECT { top: (area.bottom + dy).max(area.top), ..area } } else { RECT { bottom: (area.top + dy).min(area.bottom), ..area } });
+        }
+        if dx != 0 {
+            dirty(host.window, if dx < 0 { RECT { left: (area.right + dx).max(area.left), ..area } } else { RECT { right: (area.left + dx).min(area.right), ..area } });
+        }
     }
     ScrollWindowEx(host.window, dx, dy, scroll, clip, region, update, flags as _);
     if crate::ui::test_log_on() {
@@ -1012,14 +1123,19 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
     }
     match message {
         WM_PAINT => {
+            // (the update region, as it is before BeginPaint takes it)
+            let region = windows_sys::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 0, 0);
+            windows_sys::Win32::Graphics::Gdi::GetUpdateRgn(window, region, 0);
             let mut paint: PAINTSTRUCT = std::mem::zeroed();
             let device = BeginPaint(window, &mut paint);
-            host.draw(device, paint.rcPaint);
+            host.draw_region(device, region, paint.rcPaint);
             EndPaint(window, &paint);
+            DeleteObject(region);
             return 0;
         }
         WM_PRINTCLIENT => {
             host.draw(wparam as HDC, host.client());
+            *host.drawn.borrow_mut() = vec![host.client()];
             return 0;
         }
         WM_ERASEBKGND => return 1,
@@ -1108,6 +1224,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             if wparam != 0 {
                 if let Some(missed) = host.missed.take() {
                     InvalidateRect(window, &missed, 0);
+                    dirty(window, missed);
                 }
             }
             return result;
@@ -1992,6 +2109,25 @@ mod tests {
 
     /// Emoji written after paragraphs, in pieces as an answer comes, are in an emoji face, and the words beside them are not: the places
     /// read back are the places the face is set at.
+    /// An update is drawn in its own rectangles where they are few and leave much of the one around them out, and as that one otherwise.
+    #[test]
+    fn an_update_is_drawn_in_parts_only_where_that_saves_drawing() {
+        let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let around = rect(0, 0, 2800, 1600);
+        // (a frame that follows an answer: the fade at the top, and at the foot the fade and the strip the text left)
+        let bands = [rect(0, 0, 2800, 60), rect(0, 1530, 2800, 1600)];
+        let drawn = parts_to_draw(&bands, around);
+        assert!(drawn.len() == 2 && drawn[0].bottom == 60 && drawn[1].top == 1530);
+        let drawn = parts_to_draw(&bands[..1], bands[0]);
+        assert!(drawn.len() == 1 && drawn[0].bottom == 60);
+        // (most of it, or many pieces: the one around them)
+        let most = [rect(0, 0, 2800, 700), rect(0, 800, 2800, 1600)];
+        let drawn = parts_to_draw(&most, around);
+        assert!(drawn.len() == 1 && drawn[0].top == 0 && drawn[0].bottom == 1600);
+        let many: Vec<RECT> = (0..20).map(|at| rect(0, at * 80, 10, at * 80 + 2)).collect();
+        assert_eq!(parts_to_draw(&many, around).len(), 1);
+    }
+
     #[test]
     fn emoji_get_their_face_and_their_neighbours_do_not() {
         unsafe {

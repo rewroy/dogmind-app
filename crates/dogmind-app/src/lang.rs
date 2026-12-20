@@ -940,6 +940,7 @@ const JA: &[(&str, &str)] = &[
     ("Always allows each part of this line (sites for this session): {0}", "常に許可: この行の部分ごとに(サイトはこのセッションの間): {0}"),
     ("Always trusts what {0} returns, from now on. Settings > Tools turns it off.", "常に許可: 以後、{0} の返す内容を信頼します。設定 > ツール でオフにできます。"),
     ("Always allows cargo in this workspace, for this session: {0}", "常に許可: このセッションの間、このワークスペースでの cargo: {0}"),
+    ("Always runs this workspace's commands outside the sandbox, as you, for this session: {0}", "常に許可: このセッションの間、このワークスペースのコマンドをサンドボックスの外であなたとして実行: {0}"),
     ("Always allows this tool, whatever it is given, for this session.", "常に許可: このセッションの間、このツール (引数を問わず)。"),
     ("Always cannot be used for this line.", "この行には常に許可を使えません。"),
     ("Folders commands can read", "コマンドが読めるフォルダー"),
