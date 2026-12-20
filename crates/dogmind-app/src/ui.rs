@@ -1504,7 +1504,7 @@ fn is_builtin_command(word: &str) -> bool {
 /// A built-in typed with text its handler cannot use. Skills accept their whole line.
 fn command_with_unused_text(line: &str) -> Option<&str> {
     let (name, _) = line.trim().split_once(char::is_whitespace)?;
-    if matches!(name, "/find" | "/search" | "/rename" | "/goal" | "/attach" | "/model" | "/effort" | "/mode" | "/preview" | "/browse" | "/mcp") {
+    if matches!(name, "/find" | "/search" | "/rename" | "/goal" | "/attach" | "/model" | "/effort" | "/mode" | "/preview" | "/browse" | "/mcp" | "/export") {
         return None;
     }
     is_builtin_command(name).then_some(name)
@@ -22436,7 +22436,7 @@ mod tests {
             assert_eq!(command_with_unused_text(&format!("{command}\n動作を説明して")), Some(command));
             assert_eq!(command_with_unused_text(&format!("{command}  ")), None);
         }
-        for command in ["/find", "/search", "/rename", "/goal", "/attach", "/model", "/effort", "/mode", "/preview", "/mcp", "/my-skill", "/unknown"] {
+        for command in ["/find", "/search", "/rename", "/goal", "/attach", "/model", "/effort", "/mode", "/preview", "/mcp", "/export", "/my-skill", "/unknown"] {
             assert_eq!(command_with_unused_text(&format!("{command} example")), None, "{command}");
         }
     }
