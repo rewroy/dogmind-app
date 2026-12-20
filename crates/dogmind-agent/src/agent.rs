@@ -5562,7 +5562,7 @@ mod tests {
         assert_eq!(shown.expect("`dir` runs as something else")["written_as"], "dir");
         let (verdict, shown) = call("dir /b | head -5");
         assert!(matches!(verdict, Verdict::Ask { risk: Risk::Low, .. }), "{verdict:?}");
-        assert!(shown.unwrap()["command"].as_str().unwrap().ends_with("| findstr \"^\""));
+        assert!(shown.unwrap()["command"].as_str().unwrap().ends_with("| findstr \"^\" & ver >nul"));
         // (the second line of a command is changed too, once the lines are one)
         let (verdict, shown) = call("echo a\ndel a.txt");
         assert!(matches!(verdict, Verdict::Ask { .. }));

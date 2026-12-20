@@ -3952,10 +3952,12 @@ fn with_stand_ins(line: &str) -> String {
     }
     let (mut out, mut start, mut quoted, mut changed, mut after_a_pipe) = (String::new(), 0, false, false, false);
     let mut step = |text: &str, piped: bool, after_a_pipe: bool, out: &mut String| {
-        // (`| head -60`, a model's habit from elsewhere, and a failed round each time. All of it is captured and cut to size anyway, and this passes it on as it is.)
+        // (`| head -60`, a model's habit from elsewhere, and a failed round each time. All of it is captured and cut to size anyway, and this passes it on as it is.
+        // `tail` ends with 0 even when nothing came, but `findstr "^"` ends with 1 then, so a quiet command that worked (`pip install -q x | tail -20`) read as failed:
+        // where the pipeline ends here, `ver` gives it the 0 that `tail` would have. Before another `|` the last program's code counts anyway, and `ver` there would break it.)
         if after_a_pipe && only_keeps_some_lines(text) {
             changed = true;
-            out.push_str(" findstr \"^\"");
+            out.push_str(if piped { " findstr \"^\"" } else { PASS_ON_ENDS_WITH_0 });
             return;
         }
         match step_stand_in(text, piped) {
@@ -3982,6 +3984,10 @@ fn with_stand_ins(line: &str) -> String {
     step(&line[start..], false, after_a_pipe, &mut out);
     if changed { out } else { line.to_string() }
 }
+
+/// What a pipe's `head -5` or `tail -20` that ends its pipeline becomes: every line passed on, and 0 at the end as `tail` gives, also when no line came.
+#[cfg(windows)]
+const PASS_ON_ENDS_WITH_0: &str = " findstr \"^\" & ver >nul";
 
 /// `head`, `tail`, `head -5`, `tail -n 20`: nothing but which lines to keep.
 #[cfg(windows)]
@@ -7639,9 +7645,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_pipe_to_head_or_tail_passes_the_output_on_and_nothing_else_is_touched() {
-        assert_eq!(with_stand_ins("set -e & python -m pytest -q 2>&1 | head -60"), "set -e & python -m pytest -q 2>&1 | findstr \"^\"");
+        assert_eq!(with_stand_ins("set -e & python -m pytest -q 2>&1 | head -60"), "set -e & python -m pytest -q 2>&1 | findstr \"^\" & ver >nul");
         for line in ["x | head", "x | tail -5", "x | tail -n 20", "x | head -n5"] {
-            assert_eq!(with_stand_ins(line), "x | findstr \"^\"", "{line}");
+            assert_eq!(with_stand_ins(line), "x | findstr \"^\" & ver >nul", "{line}");
+        }
+        // (`ver` only where the pipeline ends: before another `|` it would take the lines from the next program)
+        assert_eq!(with_stand_ins("x | tail -5 | sort"), "x | findstr \"^\"| sort");
+        assert_eq!(with_stand_ins("x | tail -5 && echo ok"), "x | findstr \"^\" & ver >nul&& echo ok");
+        for made in ["x | findstr \"^\" & ver >nul", "x | findstr \"^\"| sort", "x | findstr \"^\" & ver >nul&& echo ok"] {
+            assert_eq!(with_stand_ins(made), made, "a line this made runs as it is: {made}");
         }
         for same in ["head -5 a.txt", "x | head -c 5", "x | tail -f", "x || head -5", "echo head -5", "x | headline -5", "x | head -5 a.txt"] {
             assert_eq!(with_stand_ins(same), same, "{same}");
@@ -7835,7 +7847,7 @@ mod tests {
         }
         assert_eq!(line_that_runs("del a.txt"), with_stand_ins("del a.txt"));
         assert!(line_that_runs("del a.txt").starts_with("(powershell -NoProfile -NonInteractive -Command "));
-        assert_eq!(line_that_runs("x | head -60"), "x | findstr \"^\"");
+        assert_eq!(line_that_runs("x | head -60"), "x | findstr \"^\" & ver >nul");
         assert_eq!(line_that_runs("dir /s *.js"), with_stand_ins("dir /s *.js"));
         // Lines are joined before the stand-ins go in, so that a `del` on the second one is replaced too.
         let two = line_that_runs("echo a\ndel a.txt");
