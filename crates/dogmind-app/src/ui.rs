@@ -699,6 +699,7 @@ fn always_places(scope: &Option<AlwaysScope>) -> String {
         Some(AlwaysScope::Parts(parts)) => parts.join(", "),
         Some(AlwaysScope::Servers(servers)) => servers.join(", "),
         Some(AlwaysScope::Cargo(folder)) => folder.display().to_string(),
+        Some(AlwaysScope::Outside(folder)) => folder.display().to_string(),
         None => String::new(),
     }
 }
@@ -15424,6 +15425,7 @@ impl App {
                     // (what such a server returned is why it asks: Always takes that away, where the person can see it and turn it back)
                     (_, true) if matches!(approval.scope, Some(AlwaysScope::Servers(_))) => tf("Always trusts what {0} returns, from now on. Settings > Tools turns it off.", &[&always_places(&approval.scope)]),
                     (_, true) if matches!(approval.scope, Some(AlwaysScope::Cargo(_))) => tf("Always allows cargo in this workspace, for this session: {0}", &[&always_places(&approval.scope)]),
+                    (_, true) if matches!(approval.scope, Some(AlwaysScope::Outside(_))) => tf("Always runs this workspace's commands outside the sandbox, as you, for this session: {0}", &[&always_places(&approval.scope)]),
                     (None, true) if approval.tool.starts_with("mcp__") => t("Always allows this tool, whatever it is given, for this session.").to_string(),
                     (Some(rule), true) => tf("Always saves: {0}", &[&t(&rule.label())]),
                     // (in its place, why there is none)

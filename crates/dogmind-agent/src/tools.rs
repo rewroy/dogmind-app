@@ -163,7 +163,7 @@ pub fn schemas() -> Value {
             "timeout_seconds": {"type": "integer", "description": "How long to wait for it, default 180. Past that it goes on in the background."},
             "purpose": {"type": "string", "description": "A few words on why, for the user when they are asked."},
             "network": {"type": "boolean", "description": "Needs the network for what the Environment section does not cover. Asks the user."},
-            "outside_sandbox": {"type": "boolean", "description": "Run as the user: only for what the user asked for outside the workspace, never to check your work. Asks the user each time."},
+            "outside_sandbox": {"type": "boolean", "description": "Run as the user: only for what the user asked for outside the workspace, never to check your work. Asks the user, who can allow it for this workspace for the rest of the session."},
             "background": {"type": "boolean", "description": "Start it and go on, for what takes minutes. Gives an id for command_status; its end wakes you."},
             "wake_on": {"type": "string", "description": "With background: a regex. The first line it prints that matches wakes you, once. A server: \"Listening on\"."}
         }), &["command"]),

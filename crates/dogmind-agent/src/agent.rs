@@ -1315,6 +1315,8 @@ struct Agent {
     always_networks: Vec<String>,
     /// Workspaces where restricted-token `cargo` (`cargo_lifted`) has been allowed for this session.
     always_cargo: Vec<PathBuf>,
+    /// Workspaces whose commands the person allowed to run outside the sandbox, as them, for this session.
+    always_outside: Vec<PathBuf>,
     /// The `create_file` calls of this response that were cut off: their results say so, and go on from there.
     cut_writes: HashMap<String, (String, String)>,
     used: u64,
@@ -1601,6 +1603,7 @@ impl Agent {
             always_folders: Vec::new(),
             always_networks: Vec::new(),
             always_cargo: Vec::new(),
+            always_outside: Vec::new(),
             cut_writes: HashMap::new(),
             used: 0,
             counted: 0,
@@ -2037,6 +2040,7 @@ impl Agent {
         self.always_folders.clear();
         self.always_networks.clear();
         self.always_cargo.clear();
+        self.always_outside.clear();
         self.session_servers.clear();
         self.used = 0;
         self.counted = 0;
@@ -4382,12 +4386,15 @@ impl Agent {
             Some(AlwaysScope::Network(_)) if tool == "web_read" => true,
             Some(AlwaysScope::Network(_)) => !web_seen && risk < Risk::High && reason.as_deref() == Some(safety::REASON_NETWORK),
             Some(AlwaysScope::Cargo(_)) => !web_seen && risk < Risk::High && reason.as_deref() == Some(safety::REASON_CARGO_OUTSIDE),
+            // (high by what it is, and the person's to give: never after a page, nor with another reason beside it, a secret's name or a place off this PC)
+            Some(AlwaysScope::Outside(_)) => !web_seen && reason.as_deref() == Some(safety::REASON_OUTSIDE_SANDBOX),
             Some(_) => !web_seen,
             None => risk < Risk::High && !from_web,
         };
         if let Some(scope) = scope.as_ref().filter(|_| offered) {
             let cargo_covered = matches!(scope, AlwaysScope::Cargo(root) if self.always_cargo.iter().any(|known| safety::inside(known, root)));
-            if cargo_covered || safety::covered(scope, &self.always_files, &self.always_folders, &self.always_networks) {
+            let outside_covered = matches!(scope, AlwaysScope::Outside(root) if self.always_outside.iter().any(|known| safety::inside(known, root)));
+            if cargo_covered || outside_covered || safety::covered(scope, &self.always_files, &self.always_folders, &self.always_networks) {
                 return Permission::Run;
             }
         } else if (offered && self.always.contains(&key)) || (free && rules::allows(&self.rules, &self.gate, &place, tool, arguments, risk)) {
@@ -4450,6 +4457,10 @@ impl Agent {
                         }
                         Some(AlwaysScope::Cargo(root)) => {
                             self.always_cargo.push(root);
+                            break ("always", Permission::Run);
+                        }
+                        Some(AlwaysScope::Outside(root)) => {
+                            self.always_outside.push(root);
                             break ("always", Permission::Run);
                         }
                         Some(AlwaysScope::Servers(servers)) => {
@@ -6342,6 +6353,20 @@ mod tests {
             (None, true, None),
             (Some(AlwaysScope::Parts(vec!["curl 127.0.0.2:9".into()])), true, None),
         ]);
+    }
+
+    /// A command outside the sandbox asks, and "always" there is for this workspace's commands outside the sandbox, for this session: the next one runs with no card. (An old
+    /// game the container cannot start had its person answer the same card ten times in seventeen minutes.)
+    #[cfg(windows)]
+    #[test]
+    fn always_to_a_command_outside_the_sandbox_is_for_this_workspace_and_session() {
+        let dir = folder_for_commands();
+        let outside = |line: &str| calls(&[("execute_command", serde_json::json!({"command": line, "outside_sandbox": true}))]);
+        let (run, _) = scripted(dir.path(), vec![outside("echo one"), outside("echo two"), says("done")], Mode::Default);
+        run.handle.commands.send(Command::Send("run them as me".into())).unwrap();
+        let asked = cards(&run, &[Decision::Always]);
+        assert_eq!(asked.len(), 1, "the second ran with no card: {asked:?}");
+        assert!(matches!(&asked[0], (Some(AlwaysScope::Outside(_)), true, None)), "{asked:?}");
     }
 
     /// In the default mode a line of looks runs with no one asked, and of another line only the part that asks is asked about: "always" saves a rule for it, which answers for that part
