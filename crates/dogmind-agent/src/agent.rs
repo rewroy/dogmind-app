@@ -25,7 +25,6 @@ use crate::tools::{self, Workbench};
 use crate::trajectory::{self, Clock, RequestNote, Trajectory};
 use crate::web::WebSettings;
 
-const MAX_ITERATIONS: usize = 300;
 const TRANSIENT_RETRIES: u32 = 3;
 /// How long in all a turn keeps its request for a server that says it is restarting (a model's load is minutes, and so is a proxy's answer of 502 while one is replaced behind it).
 const RESTART_WAIT: Duration = Duration::from_secs(600);
@@ -2777,7 +2776,8 @@ impl Agent {
         let mut retry: Option<(String, &'static str, u64)> = None;
         // What this turn has waited for a server being restarted, in all; and of that, for one that said nothing.
         let (mut restart_spent, mut quiet_spent) = (Duration::ZERO, Duration::ZERO);
-        for _ in 0..MAX_ITERATIONS {
+        // (no count of rounds ends a turn: a long session stopped at 300 with its work under way, and the person had to send it again. Stop ends one, as it always could.)
+        loop {
             if self.cancelled() {
                 return Ended::Cancelled;
             }
@@ -3256,7 +3256,6 @@ impl Agent {
             }
             return Ended::Done;
         }
-        Ended::Failed(format!("stopped after {MAX_ITERATIONS} iterations"))
     }
 
     /// What in an answer of this turn is worth a word: nothing it was given to read, and nothing where the person's last message is about Chinese.
