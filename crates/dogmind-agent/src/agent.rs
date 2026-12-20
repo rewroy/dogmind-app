@@ -671,12 +671,12 @@ fn retry_pause(attempt: u32, said: &str) -> Duration {
 /// A command call as the sandbox will run it: its arguments with the line that runs in place of the line as written. None for any other call, and for a command
 /// that runs as it was written.
 fn as_run(tool: &str, arguments: &Value, workspace: &Path) -> Option<Value> {
-    // (outside the sandbox the line runs as it was written)
-    if tool != "execute_command" || safety::outside_sandbox(arguments) {
+    if tool != "execute_command" {
         return None;
     }
     let written = arguments.get("command")?.as_str()?;
-    let runs = tools::line_that_runs_at(written, arguments, workspace);
+    // (outside the sandbox `dir` and `del` work as they are, and the line runs almost as it was written)
+    let runs = if safety::outside_sandbox(arguments) { tools::line_that_runs_outside(written) } else { tools::line_that_runs_at(written, arguments, workspace) };
     if runs == written {
         return None;
     }
@@ -701,7 +701,15 @@ fn holds_this_pc(messages: &[Message]) -> bool {
 }
 
 fn weigh(gate: &Gate, tool: &str, arguments: &Value, workspace: &Path) -> (Verdict, Option<Value>) {
-    let written = gate.check(tool, arguments, workspace);
+    // (with the programs a `;` stands between as the commands they will be, for a line that only looks is let through whatever is made of it after: `type a.txt; del b.txt` does not only look)
+    let mut meant = std::borrow::Cow::Borrowed(arguments);
+    if let Some(command) = arguments.get("command").and_then(Value::as_str).filter(|_| tool == "execute_command") {
+        let joined = tools::line_with_programs_joined(command);
+        if joined != command {
+            meant.to_mut()["command"] = Value::String(joined);
+        }
+    }
+    let written = gate.check(tool, &meant, workspace);
     let Some(mut shown) = as_run(tool, arguments, workspace) else { return (written, None) };
     let verdict = both_weighed(written, gate.check(tool, &shown, workspace));
     shown["written_as"] = arguments["command"].clone();
@@ -5584,6 +5592,27 @@ mod tests {
             assert!(call(same).1.is_none(), "{same} runs as it is written");
         }
         assert!(weigh(&gate, "read_file", &serde_json::json!({"path": "del a.txt"}), work).1.is_none());
+    }
+
+    /// What follows a `;` runs, so it is weighed as a command of its own, whatever the program before it is; and the person is shown the line that runs, in the sandbox and outside it.
+    #[cfg(windows)]
+    #[test]
+    fn what_follows_a_semicolon_is_weighed_and_shown_as_the_command_it_is() {
+        let (gate, work) = (Gate::new(), Path::new("C:\\work"));
+        let call = |line: &str, outside: bool| weigh(&gate, "execute_command", &serde_json::json!({"command": line, "outside_sandbox": outside}), work);
+        for look in ["type a.txt", "dir", "git status"] {
+            assert_eq!(call(look, false).0, Verdict::Allow, "the scenario: {look} alone only looks");
+            for (after, least) in [("del /s /q b", Risk::Medium), ("python x.py", Risk::Low), ("git push --force", Risk::High)] {
+                let (written, meant) = (call(&format!("{look}; {after}"), false), call(&format!("{look} & {after}"), false));
+                assert!(matches!(written.0, Verdict::Ask { risk, .. } if risk >= least), "{look}; {after}: {:?}", written.0);
+                assert_eq!(written.0, meant.0, "{look}; {after}: as the same line with `&`");
+            }
+        }
+        for outside in [false, true] {
+            let shown = call("python a.py; python b.py", outside).1.expect("it runs as something else");
+            assert_eq!((&shown["command"], &shown["written_as"]), (&serde_json::json!("python a.py & python b.py"), &serde_json::json!("python a.py; python b.py")));
+        }
+        assert!(call("del a.txt", true).1.is_none(), "outside the sandbox nothing else is changed");
     }
 
     #[test]

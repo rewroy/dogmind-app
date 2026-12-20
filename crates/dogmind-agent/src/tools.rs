@@ -78,6 +78,15 @@ const MATCH_LIMIT: usize = 1000;
 const SEARCH_FILE_LIMIT: u64 = 16 << 20;
 const MOST_READ_WHOLE: u64 = 256 << 20;
 
+/// What a command that ran outside the sandbox says of that.
+const OUTSIDE_NOTE: &str = "note: this ran outside the sandbox, as the user, who allowed it. To see what it did there, use `list_files` or `read_file`, which look anywhere with no one asked.\n";
+/// What a command whose `;` became `&` says of that ([`programs_joined`]).
+const JOINED_NOTE: &str = "note: in cmd.exe `;` does not end a command, and what follows it goes to the program before it: this ran with `&` there. Write `&`, or `&&` to go on only if it worked.\n";
+/// What a command outside the sandbox says where its `| head` found no such program ([`line_that_runs_outside`]).
+const NO_HEAD_NOTE: &str = "note: this PC has no `head` or `tail`: all of the output was passed on. A long one is cut here anyway.\n";
+/// The notes a command's report has that say the same each time: each is told once while it is in the conversation. (146 of the 363 commands of one session told the first.)
+const TOLD_ONCE: [&str; 3] = [OUTSIDE_NOTE, JOINED_NOTE, NO_HEAD_NOTE];
+
 /// The tools every session has. Dogmind's names and meanings, in as few words as still say them: a local model reads all of this before a new session's first word, some 200 tokens a second, and it has no other use for them than knowing what to call.
 /// `assets/dogmind/tools.json` is what Dogmind itself says, to read when it changes.
 /// What create_file asks of a model whose provider gives a call only once it is whole: a long call shows nothing for minutes, and a
@@ -761,6 +770,8 @@ pub struct Workbench {
     cut_file: Option<PathBuf>,
     /// The model has been told, once, that a long span it wrote whole could be named by its lines ([`RANGES_TOLD`]).
     ranges_told: bool,
+    /// Which of [`TOLD_ONCE`] the conversation has.
+    notes_told: [bool; TOLD_ONCE.len()],
     /// What has been read of each file and what it was then, while that is still in the conversation.
     reads: HashMap<PathBuf, (String, HashSet<[u8; 32]>)>,
     /// How many of each file's lines, from its first, the conversation has been shown as it is now: a file written whole over one
@@ -1015,7 +1026,26 @@ impl Workbench {
     }
 
     pub fn run(&mut self, tool: &str, arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<String, String> {
-        with_limits(self.limits, || self.run_tool(tool, arguments, workspace, cancel))
+        let result = with_limits(self.limits, || self.run_tool(tool, arguments, workspace, cancel));
+        // (what a program of run_code is told goes to the program, and is not in the conversation)
+        if matches!(tool, "execute_command" | "command_status") && !self.in_program { result.map(|said| self.notes_once(said)) } else { result }
+    }
+
+    /// A command's report without the notes the conversation has already ([`TOLD_ONCE`]). One is the app's where it begins a line of the report's head, before what the command printed.
+    fn notes_once(&mut self, mut said: String) -> String {
+        for (note, told) in TOLD_ONCE.iter().zip(&mut self.notes_told) {
+            let mut from = 0;
+            while let Some(at) = said[from..].find(note).map(|at| from + at) {
+                let in_the_head = (at == 0 || said[..at].ends_with('\n')) && !said[..at].contains("\nstdout:\n");
+                if in_the_head && std::mem::replace(told, true) {
+                    said.replace_range(at..at + note.len(), "");
+                    from = at;
+                } else {
+                    from = at + note.len();
+                }
+            }
+        }
+        said
     }
 
     fn run_tool(&mut self, tool: &str, arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<String, String> {
@@ -1278,6 +1308,7 @@ impl Workbench {
     pub fn forget_reads(&mut self) {
         self.reads.clear();
         self.covered.clear();
+        self.notes_told = Default::default();
     }
 
     /// The file as this session now has seen it, to be told to its file too.
@@ -3930,17 +3961,122 @@ fn powershell_in_place(line: &str, cwd: &Path, users: Option<&Path>) -> String {
     out
 }
 
+/// `A; B` as cmd has it, `A & B`: a `;` ends nothing in cmd, and gives B to A as words of its own. In 1,157 commands of real sessions 24 were written so: eight or more failed, and eight ended
+/// with 0 and nothing said where B never ran (`python x.py; python y.py`), which the model went on from as done. Only a `;` with a space after it, then a program's name or a word the line
+/// already runs, outside quotes and parentheses: `set LIB=a;b` keeps its own, and so does what a shell named before it is given to run.
+#[cfg(windows)]
+fn programs_joined(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.contains(';') {
+        return line.into();
+    }
+    const PROGRAMS: [&str; 72] = [
+        "echo", "type", "dir", "cd", "chdir", "pushd", "popd", "set", "del", "erase", "copy", "xcopy", "robocopy", "move", "ren", "rename", "md", "mkdir", "rd", "rmdir", "if", "for", "call", "start", "where", "ver",
+        "exit", "timeout", "findstr", "find", "fc", "more", "sort", "tasklist", "taskkill", "whoami", "python", "python3", "py", "pip", "pytest", "uv", "node", "npm", "npx", "pnpm", "yarn", "tsc", "git", "gh", "cargo",
+        "rustc", "dotnet", "go", "cmake", "ninja", "nmake", "msbuild", "curl", "tar", "powershell", "pwsh", "ls", "cat", "grep", "head", "tail", "sed", "rm", "cp", "mv", "touch",
+    ];
+    const SHELLS: [&str; 5] = ["powershell", "pwsh", "bash", "sh", "wsl"];
+    let program = |command: &str| {
+        let first = first_word(command.trim_start().trim_start_matches('@')).0.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+        [".exe", ".cmd", ".bat", ".com"].iter().find_map(|end| first.strip_suffix(end)).map_or((first.clone(), false), |name| (name.to_string(), true))
+    };
+    let (mut out, mut from, mut start, mut depth, mut ran) = (String::new(), 0, 0, 0i32, Vec::new());
+    // (cmd turns at every `"`, and a program's own reading of its words not at one after a `\`: what either has in quotes is in quotes. In `'…'` it is as whoever wrote the `;` meant it)
+    let (mut quoted, mut by_the_program, mut single, mut escaped, mut slashes) = (false, false, false, false, 0);
+    for (at, c) in line.char_indices() {
+        let after_slashes = slashes;
+        slashes = if c == '\\' { slashes + 1 } else { 0 };
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match c {
+            '"' => {
+                quoted = !quoted;
+                by_the_program ^= after_slashes % 2 == 0;
+            }
+            _ if quoted || by_the_program => {}
+            '\'' if single => single = false,
+            '\'' => single = line[..at].ends_with([' ', '\t', '=', '(']) && line[at + 1..].contains('\''),
+            _ if single => {}
+            '^' => escaped = true,
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '&' | '|' | '\n' => {
+                ran.push(program(&line[start..at]).0);
+                start = at + 1;
+            }
+            ';' if depth == 0 && line[at + 1..].starts_with([' ', '\t']) => {
+                let before = program(&line[start..at]).0;
+                let (next, a_file_that_runs) = program(&line[at + 1..]);
+                if SHELLS.contains(&before.as_str()) || before.is_empty() || !(a_file_that_runs || PROGRAMS.contains(&next.as_str()) || next == before || ran.contains(&next)) {
+                    continue;
+                }
+                // (a space before the `&` would be part of the value a `set` gives)
+                let step = &line[from..at];
+                out.push_str(if before == "set" { step } else { step.trim_end() });
+                out.push_str(if before == "set" { "&" } else { " &" });
+                ran.push(before);
+                (from, start) = (at + 1, at + 1);
+            }
+            _ => {}
+        }
+    }
+    if from == 0 {
+        return line.into();
+    }
+    out.push_str(&line[from..]);
+    out.into()
+}
+
+/// The line cmd is given, of one line ([`on_one_line`]) and with its programs joined ([`programs_joined`]), and whether there were any to join. They are joined first, so that code on several
+/// lines after a `;` is seen to be what a `python -c` of its own is given; but not in what may be a heredoc's text, which is no command until it is one line.
+#[cfg(windows)]
+fn one_line_of(line: &str) -> Result<(String, bool), String> {
+    let first = if line.contains("<<") { line.into() } else { programs_joined(line) };
+    let one = on_one_line(&first)?;
+    let all = programs_joined(&one);
+    let joined = matches!(first, std::borrow::Cow::Owned(_)) || matches!(all, std::borrow::Cow::Owned(_));
+    Ok((all.into_owned(), joined))
+}
+
+/// The line as it was written, but for a `;` between programs ([`programs_joined`]): what is weighed as the line as written.
+pub fn line_with_programs_joined(line: &str) -> String {
+    #[cfg(windows)]
+    if let Ok((one, true)) = one_line_of(line) {
+        return one;
+    }
+    line.to_string()
+}
+
+/// The line that runs outside the sandbox: as it was written, but for a `;` between programs, and for a `| head` or `| tail` where the person has none (Git's is on few paths).
+pub fn line_that_runs_outside(line: &str) -> String {
+    #[cfg(windows)]
+    if let Ok((one, joined)) = one_line_of(line) {
+        let runs = outside_form(&one);
+        if joined || runs != one {
+            return runs;
+        }
+    }
+    line.to_string()
+}
+
+#[cfg(windows)]
+fn outside_form(line: &str) -> String {
+    static HAVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let there = *HAVE.get_or_init(|| std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|folder| folder.join("head.exe").is_file())));
+    if there { line.to_string() } else { with_stand_ins_of(line, true) }
+}
+
 /// The line that runs for a line a model wrote: the same, but where `dir`, `del` or `| head` is replaced by what does that in the
-/// sandbox. The gate weighs this one too, and a person who is asked is shown this one, with what was written beside it.
+/// sandbox, and a `;` between programs by `&` ([`programs_joined`]). The gate weighs this one too, and a person who is asked is shown this one, with what was written beside it.
 /// The lines of a command are joined into one first, as `execute_command` does before it puts the stand-ins in. That alone is the same commands in the same order, so a line
 /// that only needed joining comes back as it was written.
 pub fn line_that_runs(line: &str) -> String {
     #[cfg(windows)]
     {
-        match on_one_line(line) {
-            Ok(one) => {
+        match one_line_of(line) {
+            Ok((one, joined)) => {
                 let runs = with_stand_ins(&one);
-                if runs == one.as_ref() { line.to_string() } else { runs }
+                if runs == one && !joined { line.to_string() } else { runs }
             }
             // (a line it refuses is not run at all)
             Err(_) => line.to_string(),
@@ -3957,6 +4093,12 @@ pub fn line_that_runs(line: &str) -> String {
 /// it on its own answer changes nothing, so that what was shown is what runs.
 #[cfg(windows)]
 fn with_stand_ins(line: &str) -> String {
+    with_stand_ins_of(line, false)
+}
+
+/// [`with_stand_ins`], or of them only what a `| head` becomes (`only_pipes`), as `dir` and `del` work outside the sandbox.
+#[cfg(windows)]
+fn with_stand_ins_of(line: &str, only_pipes: bool) -> String {
     if line.contains(['\n', '\r']) {
         return line.to_string();
     }
@@ -3965,7 +4107,7 @@ fn with_stand_ins(line: &str) -> String {
         quoted ^= c == '"';
         !quoted && matches!(c, '(' | ')')
     }) {
-        return dir_stand_ins_around_parentheses(line);
+        return if only_pipes { line.to_string() } else { dir_stand_ins_around_parentheses(line) };
     }
     let (mut out, mut start, mut quoted, mut changed, mut after_a_pipe) = (String::new(), 0, false, false, false);
     let mut step = |text: &str, piped: bool, after_a_pipe: bool, out: &mut String| {
@@ -3977,7 +4119,7 @@ fn with_stand_ins(line: &str) -> String {
             out.push_str(if piped { " findstr \"^\"" } else { PASS_ON_ENDS_WITH_0 });
             return;
         }
-        match step_stand_in(text, piped) {
+        match step_stand_in(text, piped).filter(|_| !only_pipes) {
             Some(stand_in) => {
                 changed = true;
                 out.push_str(&stand_in);
@@ -4989,8 +5131,9 @@ fn should_report_unseen_window(shown: &[String], ended: &str, status: Option<i32
 
 #[cfg(windows)]
 fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, live: Option<Arc<Live>>) -> Result<String, String> {
-    let line = on_one_line(text_arg(arguments, "command")?)?;
-    let line = line.as_ref();
+    // (its programs joined before anything looks at its steps: each of them is a command of its own from here on)
+    let (line, was_joined) = one_line_of(text_arg(arguments, "command")?)?;
+    let line = line.as_str();
     let cwd = resolve(workspace, arguments.get("cwd").and_then(Value::as_str).unwrap_or("."));
     let timeout = Duration::from_secs(arguments.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(180).clamp(1, 3600));
     // Under the user folder `git init` cannot work in the sandbox: it looks at every folder on the way, and a container cannot be let look at C:\\Users. It makes only `.git` in a folder
@@ -5062,7 +5205,7 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
     let started = Instant::now();
     let before = file_states(&cwd);
     // (as line_that_runs_at makes it, which is what the person was shown: the folder here is the one after a leading `cd` was left out)
-    let runs = if as_person { line.to_string() } else { in_sandbox_form(line, &cwd) };
+    let runs = if as_person { outside_form(line) } else { in_sandbox_form(line, &cwd) };
     // The CLI of the skill that comes with the app runs with no one asked, and with the network: from a folder of the app's and with npm's settings the app's, and none of the workspace's.
     let (runs, guidance_from) = if !as_person && crate::safety::the_guidance_cli(text_arg(arguments, "command")?) {
         let (runs, from) = guidance_cli_line(&runs)?;
@@ -5094,7 +5237,13 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
     let mut report = String::new();
     if as_person {
         // (a model that checked what it did with another command there asked the person again for a look: `dir` and `type` are let through, `if exist … (echo …)` is not)
-        report.push_str("note: this ran outside the sandbox, as the user, who allowed it. To see what it did there, use `list_files` or `read_file`, which look anywhere with no one asked.\n");
+        report.push_str(OUTSIDE_NOTE);
+        if runs != line {
+            report.push_str(NO_HEAD_NOTE);
+        }
+    }
+    if was_joined {
+        report.push_str(JOINED_NOTE);
     }
     if restricted {
         report.push_str(&format!("note: cargo ran outside the container, with a restricted token: in the container cargo cannot expand this workspace's `members` pattern under \
@@ -5105,7 +5254,7 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
     if let Some(cd) = cd_left_out {
         report.push_str(&format!("note: `{cd}` was left out: the command runs in that folder already, and in the sandbox `cd` to a full path under the user folder is refused.\n"));
     }
-    if runs != line {
+    if runs != line && !as_person {
         report.push_str(&format!("note: this ran as `{runs}`: in the sandbox `dir`, `del` and `| head` are replaced by what does the same there, cmd takes a `/` for a switch, so a path is written with `\\`, and PowerShell under the users' folder starts on a drive of its own whose root is the folder ({POWERSHELL_PLACE}:), as it cannot start in the folder itself there.\n"));
     }
     let changed = before.as_ref().zip(file_states(&cwd).as_ref()).map(|(before, after)| described_changes(before, after)).unwrap_or_default();
@@ -7904,6 +8053,85 @@ mod tests {
         assert_eq!(two, format!("echo a & {}", with_stand_ins("del a.txt")), "{two}");
         // A line that is refused is not run, so there is nothing else for it to be.
         assert_eq!(line_that_runs("echo \"a\nb\"\ndel x"), "echo \"a\nb\"\ndel x");
+    }
+
+    /// A `;` between programs is cmd's `&`, as whoever wrote it meant, and every other `;` is what it was.
+    #[cfg(windows)]
+    #[test]
+    fn a_semicolon_between_programs_ends_the_first_and_any_other_is_left() {
+        for (written, runs) in [
+            ("python show.py 1 2; python show.py 3 4", "python show.py 1 2 & python show.py 3 4"),
+            ("where gcc; where cl; python -c \"print('ok')\"", "where gcc & where cl & python -c \"print('ok')\""),
+            ("python -c \"a = 1; print(a)\" ; echo DONE", "python -c \"a = 1; print(a)\" & echo DONE"),
+            ("git fetch --all 2>&1; git status", "git fetch --all 2>&1 & git status"),
+            ("my_tool.exe x > out.txt; my_tool y", "my_tool.exe x > out.txt & my_tool y"),
+            ("echo a; .\\build\\run.exe --fast", "echo a & .\\build\\run.exe --fast"),
+            ("grep -n x a.txt | head -30; echo ---; grep -n y b.txt", "grep -n x a.txt | head -30 & echo --- & grep -n y b.txt"),
+            // (a space before the `&` would be part of the value)
+            ("set A=b; echo %A%", "set A=b& echo %A%"),
+        ] {
+            assert_eq!(programs_joined(written), runs);
+            assert_eq!(programs_joined(runs), runs, "gone over again it is the same");
+            assert_eq!(line_with_programs_joined(written), runs);
+        }
+        for same in [
+            "set INCLUDE=%MSVC%\\include;%SDK%\\Include & cl a.c",
+            "set PATH=C:\\a; C:\\b",
+            "python -c \"import time; time.sleep(3)\"",
+            "python -c \"run('a \\\"x; echo y\\\" b')\"",
+            "powershell -NoProfile -Command Get-Date; echo done",
+            "git commit -m \"fix; git is fine\"",
+            "echo 'a; echo b'",
+            "for %f in (a; echo b) do @echo %f",
+            "sqlite3 my.db .tables; nothing_known",
+            "echo a ^; echo b",
+            "python x.py;",
+            "python - <<'EOF'\nx = 1; print(x)\nprint('a; echo b')\nEOF",
+        ] {
+            assert_eq!(programs_joined(same), same);
+            assert_eq!(line_with_programs_joined(same), same);
+        }
+        // Code on several lines after a `;` is its own program's: refused before, as a line break in quotes that nothing was known to read.
+        for before in ["dbg.exe a > out.txt 2>&1", "python a.py | findstr x", "echo a"] {
+            let written = format!("{before}; python -c \"\nprint(1)\nprint(2)\n\"");
+            let runs = line_with_programs_joined(&written);
+            assert_eq!(runs, format!("{before} & python -c \"exec('\\nprint(1)\\nprint(2)\\n')\""));
+            assert_eq!((line_that_runs(&written), line_with_programs_joined(&runs)), (runs.clone(), runs));
+        }
+        // Outside the sandbox a `| head` there is no program for is passed on as in it, and `dir` and `del` are left.
+        assert_eq!(with_stand_ins_of("python a.py 2>&1 | head -40", true), format!("python a.py 2>&1 |{PASS_ON_ENDS_WITH_0}"));
+        assert_eq!(with_stand_ins_of("dir & del a.txt", true), "dir & del a.txt");
+        // In the sandbox as outside it, and with what else is done to a line there.
+        assert_eq!(line_that_runs("echo a; echo b"), "echo a & echo b");
+        assert_eq!(line_that_runs("x; x | head -5"), format!("x & x |{PASS_ON_ENDS_WITH_0}"));
+        assert!(line_that_runs("echo a; del b.txt").starts_with("echo a & (powershell"));
+    }
+
+    /// Both programs run, and the one who wrote the line is told why it is not the line it wrote.
+    #[cfg(windows)]
+    #[test]
+    fn what_follows_a_semicolon_runs_and_the_note_of_it_is_told_once() {
+        let (dir, mut bench, cancel) = bench();
+        let run = |bench: &mut Workbench, line: &str| bench.run("execute_command", &json!({"command": line, "outside_sandbox": true}), dir.path(), &cancel).unwrap();
+        let first = run(&mut bench, "echo one; echo two");
+        assert!(first.contains("one \r\ntwo") && !first.contains("one; echo two"), "{first}");
+        assert_eq!((first.matches(OUTSIDE_NOTE).count(), first.matches(JOINED_NOTE).count()), (1, 1), "{first}");
+        let again = run(&mut bench, "echo three; echo four");
+        assert!(again.contains("four") && !again.contains(OUTSIDE_NOTE) && !again.contains(JOINED_NOTE), "{again}");
+        assert!(again.starts_with("exit_code: 0\n") || again.starts_with("stdout:"), "nothing else of the report went: {again}");
+        // (a compaction may have taken the one that told it)
+        bench.forget_reads();
+        let after = run(&mut bench, "echo five");
+        assert!(after.contains(OUTSIDE_NOTE) && !after.contains(JOINED_NOTE), "{after}");
+    }
+
+    /// Only the app's own note goes: the same words in what a command printed are the command's.
+    #[test]
+    fn a_note_in_what_a_command_printed_is_left() {
+        let mut bench = Workbench::default();
+        let report = format!("exit_code: 0\n{OUTSIDE_NOTE}stdout:\n{OUTSIDE_NOTE}\nstderr:\n");
+        assert_eq!(bench.notes_once(report.clone()), report, "the first time all of it");
+        assert_eq!(bench.notes_once(report), format!("exit_code: 0\nstdout:\n{OUTSIDE_NOTE}\nstderr:\n"));
     }
 
     /// A repository with `pkg` and `other` folders, each with a file committed, and a change to each: the workspace is `pkg`.
