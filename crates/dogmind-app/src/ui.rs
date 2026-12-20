@@ -4926,11 +4926,18 @@ impl App {
             let first = output.strip_prefix("error: ").unwrap_or(output).lines().next().unwrap_or("").chars().take(240).collect();
             self.own_row(entry, Tone::Bad, first);
         } else if let Some(how) = failed_command {
+            // (what a command printed is in its row, closed, failed or not: a Python traceback of thirty lines under every failed try buried the conversation. The row says how it
+            // ended, and a click opens it.)
+            entry.output = toolrun::kept_output(&tool, output);
             self.own_row(entry, Tone::Bad, how);
-            self.show_tool_output(&tool, output);
         } else if asked || warned {
+            if tool == "execute_command" {
+                entry.output = toolrun::kept_output(&tool, output);
+            }
             self.own_row(entry, Tone::Done, String::new());
-            self.show_tool_output(&tool, output);
+            if tool != "execute_command" {
+                self.show_tool_output(&tool, output);
+            }
         } else {
             entry.output = toolrun::kept_output(&tool, output);
             let at = self.open_run();
@@ -5084,15 +5091,13 @@ impl App {
                 self.runs.push(ToolRun::new());
                 let at = self.runs.len() - 1;
                 let run = &mut self.runs[at];
-                run.entries = vec![RunEntry::ended(tool.to_string(), summary.to_string(), Vec::new())];
+                // (a failed command's output is in its row, closed, as it was when the call ended)
+                run.entries = vec![RunEntry::ended(tool.to_string(), summary.to_string(), toolrun::kept_output(tool, result))];
                 run.tone = tone;
                 run.note = note;
                 self.run_follows(at);
                 self.write_run(at);
                 self.line_start = true;
-                if tool == "execute_command" {
-                    self.show_tool_output(tool, result);
-                }
             }
             None if matches!(tool, "web_search" | "web_read") && result.starts_with(WARNING_MARK) => {
                 self.flush_told_calls(told);
