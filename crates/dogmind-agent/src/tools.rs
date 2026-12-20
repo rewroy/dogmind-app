@@ -2118,7 +2118,13 @@ fn read_file(arguments: &Value, workspace: &Path) -> Result<(String, (PathBuf, S
     };
     let hash = sha16(&bytes);
     let text = if encoding == "utf-8" { text.strip_prefix('\u{feff}').unwrap_or(&text) } else { &text };
-    let placed = arguments.get("start_line").is_some() || arguments.get("limit").is_some();
+    // (end_line is not in the schema, but models send it, as apply_patch names a span by start_line and end_line. Left unread, it gave a whole page for a few
+    // lines: in four such reads of eight test sessions 262 KB came back where 42 KB was asked for, and one session ended at 109K tokens, not some 50K)
+    let end = match arguments.get("end_line").filter(|end| !end.is_null()) {
+        None => None,
+        Some(end) => Some(end.as_i64().ok_or("end_line is the number of the last line to read, or -N counted from the end: nothing was read")?),
+    };
+    let placed = arguments.get("start_line").is_some() || arguments.get("limit").is_some() || end.is_some();
     // As in str::lines, a trailing newline terminates the last line.
     let line_count = memchr::memchr_iter(b'\n', text.as_bytes()).count()
         + usize::from(!text.is_empty() && !text.ends_with('\n'));
@@ -2133,6 +2139,17 @@ fn read_file(arguments: &Value, workspace: &Path) -> Result<(String, (PathBuf, S
         out.push_str(&if line_count == 0 { "--- the file is empty ---\n".to_string() } else { format!("--- the file has only {} lines ---\n", line_count) });
         return Ok((out, (path, hash)));
     }
+    // (with a limit as well, whichever ends first)
+    let limit = match end {
+        None => limit,
+        Some(end) => {
+            let last = if end < 0 { (line_count + 1).saturating_sub(end.unsigned_abs() as usize) } else { end as usize };
+            if last <= first {
+                return Err(format!("end_line {last} comes before start_line {}: nothing was read", first + 1));
+            }
+            limit.min(last - first)
+        }
+    };
     let next = append_read_page(&mut text.lines().skip(first).peekable(), first, limit, &mut out);
     // Line numbers and the encoding header count towards the page budget. Check the
     // actual first page before offering an outline. An oversized file with abbreviated
@@ -6470,6 +6487,39 @@ mod tests {
         assert!(tail.contains("3|three") && !tail.contains("2|two"), "{tail}");
         std::fs::write(dir.path().join("b.bin"), [0u8, 1, 2]).unwrap();
         assert!(bench.run("read_file", &json!({"path": "b.bin"}), dir.path(), &cancel).is_err());
+    }
+
+    /// The span named as apply_patch names one: those lines and no page after them, however large the file.
+    #[test]
+    fn a_read_ends_at_its_end_line() {
+        let (dir, mut bench, cancel) = bench();
+        let source = (1..=3000).map(|at| format!("pub fn part_{at}(x: u32) -> u32 {{ x + {at} }}\n")).collect::<String>();
+        std::fs::write(dir.path().join("big.rs"), source).unwrap();
+        let mut read = |mut arguments: Value| {
+            arguments["path"] = json!("big.rs");
+            bench.run("read_file", &arguments, dir.path(), &cancel)
+        };
+        let numbers = |out: &str| out.lines().filter_map(|line| line.split_once('|')?.0.parse::<usize>().ok()).collect::<Vec<_>>();
+        let out = read(json!({"start_line": 1184, "end_line": 1210})).unwrap();
+        assert_eq!(numbers(&out), (1184..=1210).collect::<Vec<_>>());
+        assert!(out.contains("--- 1790 more lines; continue with start_line=1211 ---"), "{out}");
+        assert_eq!(numbers(&read(json!({"start_line": 7, "end_line": 7})).unwrap()), [7]);
+        // With no start_line, from the top, and not the outline of a file this long.
+        assert_eq!(numbers(&read(json!({"end_line": 3})).unwrap()), [1, 2, 3]);
+        // With a limit too, whichever ends first; past the end of the file, its end; and from the end, as start_line counts.
+        assert_eq!(numbers(&read(json!({"start_line": 10, "end_line": 20, "limit": 2})).unwrap()), [10, 11]);
+        assert_eq!(numbers(&read(json!({"start_line": 20, "end_line": 21, "limit": 50})).unwrap()), [20, 21]);
+        assert_eq!(numbers(&read(json!({"start_line": 2999, "end_line": 9000})).unwrap()), [2999, 3000]);
+        assert_eq!(numbers(&read(json!({"start_line": -3, "end_line": -2})).unwrap()), [2998, 2999]);
+        // The most one read brings back holds still, and where to go on is said.
+        let most = read(json!({"start_line": 1, "end_line": 3000})).unwrap();
+        assert!(most.len() <= MAX_READ + 100 && most.contains("continue with start_line="), "{}", most.len());
+        // A span that cannot be is refused in a line, where a page of something else would stay in the context.
+        assert!(read(json!({"start_line": 20, "end_line": 10})).unwrap_err().contains("end_line 10 comes before start_line 20"));
+        assert!(read(json!({"end_line": 0})).unwrap_err().contains("end_line 0 comes before start_line 1"));
+        assert!(read(json!({"start_line": 5, "end_line": "ten"})).unwrap_err().contains("end_line is the number"));
+        // One left empty is one not given.
+        assert_eq!(numbers(&read(json!({"start_line": 5, "limit": 1, "end_line": null})).unwrap()), [5]);
     }
 
     /// `edit` is apply_patch with one edit: once, or every time old_string is there with replace_all.
