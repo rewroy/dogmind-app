@@ -4385,8 +4385,9 @@ impl Agent {
             Some(AlwaysScope::Network(_)) if tool == "web_read" => true,
             Some(AlwaysScope::Network(_)) => !web_seen && risk < Risk::High && reason.as_deref() == Some(safety::REASON_NETWORK),
             Some(AlwaysScope::Cargo(_)) => !web_seen && risk < Risk::High && reason.as_deref() == Some(safety::REASON_CARGO_OUTSIDE),
-            // (high by what it is, and the person's to give: never after a page, nor with another reason beside it, a secret's name or a place off this PC)
-            Some(AlwaysScope::Outside(_)) => !web_seen && reason.as_deref() == Some(safety::REASON_OUTSIDE_SANDBOX),
+            // (high by what it is, and the person's to give. With web content here a command that uses the network asks each time, as the notice says, and only that one;
+            // never with another reason beside it, a secret's name or a place off this PC)
+            Some(AlwaysScope::Outside(_)) => (!web_seen || !safety::wants_network(arguments)) && reason.as_deref() == Some(safety::REASON_OUTSIDE_SANDBOX),
             Some(_) => !web_seen,
             None => risk < Risk::High && !from_web,
         };
