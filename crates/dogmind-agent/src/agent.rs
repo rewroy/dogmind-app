@@ -4238,8 +4238,10 @@ impl Agent {
                 output.push_str(&format!("\nnote: this call was cut off here, before its end. The file ends with this line: `{tail}`. Go straight on with the next line, in create_file with the same path (not in your answer's text, which writes nothing), and write only what is missing: there is no need to think it over again."));
             }
         }
+        // (an applied diff is told to the model without the lines its call held, and shown to the person whole)
+        let shown = self.bench.take_shown(&output);
         self.tool_ended(id, ok, declined, &output, elapsed);
-        self.emit(Event::ToolEnded { id: id.to_string(), ok, declined, elapsed, output: output.clone(), images: images.clone() });
+        self.emit(Event::ToolEnded { id: id.to_string(), ok, declined, elapsed, output: shown.clone().unwrap_or_else(|| output.clone()), images: images.clone() });
         // (what the call read or wrote, kept with the conversation for when it is opened again)
         let seen = self.bench.take_seen();
         if let Some(session) = &mut self.session {
@@ -4247,7 +4249,7 @@ impl Agent {
                 let _ = session.note_seen(path, hash);
             }
         }
-        self.push(Message { images, ..Message::tool_result(id, output) });
+        self.push(Message { images, shown, ..Message::tool_result(id, output) });
         // (a command may have been started, ended or stopped by this call, or a wait set)
         self.tell_waiting();
     }
@@ -9376,6 +9378,32 @@ Body").unwrap();
 
     fn whole_call(arguments: Value) -> Vec<Value> {
         vec![piece_of_call(&arguments.to_string(), Some("tool_calls"))]
+    }
+
+    /// A patch's result tells the model the lines its call held by their count, and the person sees them: live, and in the session that opens again.
+    #[test]
+    fn a_patch_tells_the_model_less_and_shows_the_person_all_of_it() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let lines: Vec<String> = (1..=8).map(|at| format!("let value_{at} = compute_something_long({at}, rate, offset);")).collect();
+        std::fs::write(dir.path().join("notes.txt"), format!("{}\n", lines.join("\n"))).unwrap();
+        let old = lines[2..5].join("\n");
+        let new = old.replace("rate", "rate * 2");
+        let arguments = serde_json::json!({"edits": [{"path": "notes.txt", "old_string": old, "new_string": new}]});
+        let (client, bodies) = server(vec![call_answer("apply_patch", arguments), text_answer("The rate in notes.txt is doubled.")]);
+        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
+        run.handle.commands.send(Command::Send("double the rate".into())).unwrap();
+        let (log, _) = until_end(&run, Decision::Approve);
+        let doubled = format!("+{}", lines[3].replace("rate", "rate * 2"));
+        let live = log.iter().find(|line| line.starts_with("tool:true:")).expect("the patch ended");
+        assert!(live.contains(&doubled) && !live.contains("of new_string]"), "{log:?}");
+        let told = bodies.lock().unwrap()[1]["messages"].as_array().unwrap().iter().find(|message| message["role"] == "tool").cloned().unwrap();
+        let told_text = told["content"].as_str().unwrap();
+        assert!(told_text.contains("-[3 lines of old_string]\n+[3 lines of new_string]") && !told_text.contains(&doubled) && told.get("shown").is_none(), "{told}");
+        let file = std::fs::read_dir(run._sessions.path()).unwrap().filter_map(Result::ok).map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl") && !path.to_string_lossy().contains("trajectory")).unwrap();
+        let kept = crate::session::transcript(&file).unwrap();
+        let result = kept.iter().find(|message| message.role == "tool").unwrap();
+        assert!(result.content.as_deref().is_some_and(|text| text == told_text) && result.shown_text().is_some_and(|text| text.contains(&doubled)), "{result:?}");
     }
 
     /// Long code in reasoning is never interrupted by the harness: the model finishes its own request and issues its tool call.

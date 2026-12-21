@@ -84,8 +84,10 @@ const OUTSIDE_NOTE: &str = "note: this ran outside the sandbox, as the user, who
 const JOINED_NOTE: &str = "note: in cmd.exe `;` does not end a command, and what follows it goes to the program before it: this ran with `&` there. Write `&`, or `&&` to go on only if it worked.\n";
 /// What a command outside the sandbox says where its `| head` found no such program ([`line_that_runs_outside`]).
 const NO_HEAD_NOTE: &str = "note: this PC has no `head` or `tail`: all of the output was passed on. A long one is cut here anyway.\n";
+/// Why a command in the sandbox ran as other words than its own, after the words it ran as. (`DogmindWork` is [`POWERSHELL_PLACE`].)
+const RAN_AS_WHY: &str = "note: in the sandbox `dir`, `del` and `| head` are replaced by what does the same there, cmd takes a `/` for a switch, so a path is written with `\\`, and PowerShell under the users' folder starts on a drive of its own whose root is the folder (DogmindWork:), as it cannot start in the folder itself there.\n";
 /// The notes a command's report has that say the same each time: each is told once while it is in the conversation. (146 of the 363 commands of one session told the first.)
-const TOLD_ONCE: [&str; 3] = [OUTSIDE_NOTE, JOINED_NOTE, NO_HEAD_NOTE];
+const TOLD_ONCE: [&str; 4] = [OUTSIDE_NOTE, JOINED_NOTE, NO_HEAD_NOTE, RAN_AS_WHY];
 
 /// The tools every session has. Dogmind's names and meanings, in as few words as still say them: a local model reads all of this before a new session's first word, some 200 tokens a second, and it has no other use for them than knowing what to call.
 /// `assets/dogmind/tools.json` is what Dogmind itself says, to read when it changes.
@@ -783,6 +785,8 @@ pub struct Workbench {
     pub scratch: Option<PathBuf>,
     /// A `run_code` program is making the calls: what they read goes to the program, not into the conversation.
     pub in_program: bool,
+    /// The diffs of the call that just ran as the model is told of them and as the person sees them, where those differ ([`diff_as_told`]).
+    patch_shown: Vec<(String, String)>,
 }
 
 fn sha16(bytes: &[u8]) -> String {
@@ -907,6 +911,67 @@ fn same_patch_path(one: &Path, other: &Path) -> bool {
 /// Head and tail, with what is left out said between them.
 const MAX_APPLIED_DIFF: usize = 3000;
 
+/// What a command printed, with its lines ended by `\n` alone: a Windows program ends them with `\r\n`, and the `\r` tells the model nothing while it is
+/// read again with every later request. A `\r` alone, as a line of progress is drawn over, stays.
+fn lf_lines(text: String) -> String {
+    if text.contains("\r\n") { text.replace("\r\n", "\n") } else { text }
+}
+
+/// A command report's `stderr:` section, none where it printed nothing there: the header and its empty line were in each of 1,158 commands.
+fn err_section(err: &str) -> String {
+    if err.trim().is_empty() { String::new() } else { format!("stderr:\n{err}\n") }
+}
+
+/// How long a run of a diff's lines has to be, in characters, to be told by its count ([`diff_as_told`]).
+const TOLD_BY_COUNT: usize = 40;
+
+/// What an edit that was not found is told when its old_string has a line an applied diff put for lines the call held ([`diff_as_told`]).
+const BY_COUNT_IN_OLD: &str = " old_string has a line such as `[3 lines of new_string]`: that is how an applied diff tells of lines its call held, and no file has it. Write those lines themselves.";
+
+/// A diff as the model is told of it. A run of removed lines that is, whole, in an old_string of the call, and a run of added lines that is in its
+/// new_string, are told by how many there are: the model wrote them in the call it just made, and a local model reads them again with every later
+/// request. Over 424 patches in 38 of the user's sessions they were 59% of what the diffs said, and this tells 45% less. Where the change is and the
+/// lines around it stay, as does a line the call held only a part of. The person sees the diff whole ([`Workbench::take_shown`]).
+fn diff_as_told(diff: &str, sent_old: &[String], sent_new: &[String]) -> String {
+    let lines: Vec<&str> = diff.split_inclusive('\n').collect();
+    let mut told = String::with_capacity(diff.len());
+    let mut at = 0;
+    while at < lines.len() {
+        let sign = match lines[at].chars().next() {
+            Some(sign @ ('-' | '+')) => sign,
+            _ => {
+                told.push_str(&lf_line(lines[at]));
+                at += 1;
+                continue;
+            }
+        };
+        let end = (at..lines.len()).find(|&next| !lines[next].starts_with(sign)).unwrap_or(lines.len());
+        let run = lines[at..end].iter().map(|line| line[1..].trim_end_matches('\n').trim_end_matches('\r')).collect::<Vec<_>>().join("\n");
+        let (sent, field) = if sign == '-' { (sent_old, "old_string") } else { (sent_new, "new_string") };
+        if run.chars().count() > TOLD_BY_COUNT && sent.iter().any(|text| text.contains(&run)) {
+            let count = end - at;
+            told.push_str(&format!("{sign}[{count} line{} of {field}]\n", if count == 1 { "" } else { "s" }));
+        } else {
+            lines[at..end].iter().for_each(|line| told.push_str(&lf_line(line)));
+        }
+        at = end;
+    }
+    told
+}
+
+/// A diff's line as the model is told of it: ended by `\n` alone, as a command's lines are ([`lf_lines`]).
+fn lf_line(line: &str) -> std::borrow::Cow<'_, str> {
+    line.strip_suffix("\r\n").map_or(line.into(), |body| format!("{body}\n").into())
+}
+
+/// Whether this has a line [`diff_as_told`] puts for lines a call held, as a model copying from a diff would bring it.
+fn has_lines_told_by_count(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim().trim_start_matches(['-', '+']);
+        line.starts_with('[') && (line.ends_with(" of old_string]") || line.ends_with(" of new_string]")) && line[1..].starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
 pub fn cap(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_string();
@@ -1029,6 +1094,17 @@ impl Workbench {
         let result = with_limits(self.limits, || self.run_tool(tool, arguments, workspace, cancel));
         // (what a program of run_code is told goes to the program, and is not in the conversation)
         if matches!(tool, "execute_command" | "command_status") && !self.in_program { result.map(|said| self.notes_once(said)) } else { result }
+    }
+
+    /// The result of the call that just ran as the person sees it, where the model is told less of it: its applied diffs whole. None where they are the same.
+    pub fn take_shown(&mut self, said: &str) -> Option<String> {
+        let mut shown = said.to_string();
+        for (told, whole) in std::mem::take(&mut self.patch_shown) {
+            if let Some(at) = shown.find(&told) {
+                shown.replace_range(at..at + told.len(), &whole);
+            }
+        }
+        (shown != said).then_some(shown)
     }
 
     /// A command's report without the notes the conversation has already ([`TOLD_ONCE`]). One is the app's where it begins a line of the report's head, before what the command printed.
@@ -1672,6 +1748,10 @@ impl Workbench {
         let expected: Vec<&str> = arguments.get("expected_files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
         let total = edits.len();
         let has_real_edit = total > 1 && edits.iter().any(|edit| !is_empty_noop_edit(edit));
+        // (what the call itself holds, with the line ends a diff has: an edit by line numbers has no old_string, and what it took out is told whole)
+        let sent = |field: &str| -> Vec<String> { edits.iter().filter_map(|edit| edit.get(field).and_then(Value::as_str)).map(|text| text.replace("\r\n", "\n")).collect() };
+        let (sent_old, sent_new) = (sent("old_string"), sent("new_string"));
+        self.patch_shown.clear();
         // (validate independent files in the batch before refusing, while stopping per file at its first failure so
         // dependent edits on the same file are never falsely blamed; disk writes remain all-or-nothing)
         let mut errors: Vec<String> = Vec::new();
@@ -1825,7 +1905,10 @@ impl Workbench {
             if found != count {
                 // (edit 1 is the first: a model takes it either way, and goes looking in the wrong one)
                 let start: String = old.trim().chars().take(40).collect();
-                let hint = patch_count_hint(text, &old, found, count);
+                let mut hint = patch_count_hint(text, &old, found, count);
+                if found == 0 && has_lines_told_by_count(&old) {
+                    hint.push_str(BY_COUNT_IN_OLD);
+                }
                 mark_failed_file(&mut failed_files, &path);
                 errors.push(format!("edit {} of {total} (`{start}`): old_string occurs {found} times in {given}, not {count}: nothing was changed. {hint}", number + 1));
                 continue;
@@ -1869,7 +1952,13 @@ impl Workbench {
             // (the model wrote this change itself: enough to see that it landed where it meant, and a local model pays for every token of it, again in each later request's prefix)
             let diff = similar::TextDiff::from_lines(before, after).unified_diff().context_radius(2).to_string();
             let name = path.strip_prefix(workspace).unwrap_or(path).display().to_string();
-            report.push_str(&format!("--- applied_diff {name} ---\n{}\n", cap(&diff, MAX_APPLIED_DIFF)));
+            let shown = format!("--- applied_diff {name} ---\n{}\n", cap(&diff, MAX_APPLIED_DIFF));
+            // (a program reads the diff as it is; the conversation has the call, and is told what it does not have)
+            let told = if self.in_program { shown.clone() } else { format!("--- applied_diff {name} ---\n{}\n", cap(&diff_as_told(&diff, &sent_old, &sent_new), MAX_APPLIED_DIFF)) };
+            if told != shown {
+                self.patch_shown.push((told.clone(), shown));
+            }
+            report.push_str(&told);
             if bytes.starts_with(UTF8_MARK) && !file.original.starts_with(UTF8_MARK) {
                 report.push_str(&format!("{name} was{}\n", POWERSHELL_MARK_NOTE.trim_start_matches(" (written").trim_end_matches(')')));
             }
@@ -5067,6 +5156,29 @@ fn escaped_for_a_string(code: &str) -> String {
     out
 }
 
+/// The line a command ran as, as its note tells it: code given on several lines to `python -c` or `node -e` ran as `exec('…')` or `eval('…')`, told
+/// without its text, which is the model's own. Told whole, it came back in 83 of 1,158 commands of the user's sessions, at some 1,000 characters each.
+#[cfg(windows)]
+fn without_its_code(runs: &str) -> String {
+    const LONGEST_TOLD: usize = 60;
+    let mut told = String::with_capacity(runs.len().min(400));
+    let mut rest = runs;
+    while let Some((at, open)) = ["\"exec('", "\"eval('"].iter().filter_map(|open| rest.find(open).map(|at| (at, open.len()))).min() {
+        let body = at + open;
+        told.push_str(&rest[..body]);
+        // (a quote in the code is `\x22` there: the first one after it is its end)
+        match rest[body..].find('"').filter(|&end| rest[body..body + end].ends_with("')") && end - 2 > LONGEST_TOLD) {
+            Some(end) => {
+                told.push_str("…')\"");
+                rest = &rest[body + end + 1..];
+            }
+            None => rest = &rest[body..],
+        }
+    }
+    told.push_str(rest);
+    told
+}
+
 /// That one step of a line was refused says nothing of the steps before it, and the exit code is only the last one's.
 #[cfg(windows)]
 const DRIVE_ROOT_NOTE: &str = "note: the refusal of access and the exit code below come from `dir` or a command like it, and not from anything else in this line: what ran before it did run, and it is not about your file or your rights. {}\n";
@@ -5195,7 +5307,7 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
         if rest.is_empty() {
             // (and if the line goes on, what the rest of it does there is a command's like any other)
             crate::sandbox::note_made_by_the_app(&crate::sandbox::writable_root(&cwd, &resolve(workspace, "."), home.as_deref())?, &cwd);
-            return Ok(format!("stdout:\n{said_by_init}\nstderr:\n\nexit_code: 0"));
+            return Ok(format!("stdout:\n{said_by_init}\nexit_code: 0"));
         }
         rest
     } else {
@@ -5233,7 +5345,7 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
         let started = if started_with_init.is_some() { "`git init` ran, and made .git there; the rest of the line was not started" } else { "The command was not started" };
         format!("{error}. {started}; changing its spelling cannot repair this")
     })?;
-    let (out, err) = (crate::sandbox::decode(&done.stdout), crate::sandbox::decode(&done.stderr));
+    let (out, err) = (lf_lines(crate::sandbox::decode(&done.stdout)), lf_lines(crate::sandbox::decode(&done.stderr)));
     let mut report = String::new();
     if as_person {
         // (a model that checked what it did with another command there asked the person again for a look: `dir` and `type` are let through, `if exist … (echo …)` is not)
@@ -5255,7 +5367,7 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
         report.push_str(&format!("note: `{cd}` was left out: the command runs in that folder already, and in the sandbox `cd` to a full path under the user folder is refused.\n"));
     }
     if runs != line && !as_person {
-        report.push_str(&format!("note: this ran as `{runs}`: in the sandbox `dir`, `del` and `| head` are replaced by what does the same there, cmd takes a `/` for a switch, so a path is written with `\\`, and PowerShell under the users' folder starts on a drive of its own whose root is the folder ({POWERSHELL_PLACE}:), as it cannot start in the folder itself there.\n"));
+        report.push_str(&format!("note: this ran as `{}`.\n{RAN_AS_WHY}", without_its_code(&runs)));
     }
     let changed = before.as_ref().zip(file_states(&cwd).as_ref()).map(|(before, after)| described_changes(before, after)).unwrap_or_default();
     if should_report_unseen_window(&done.shown, done.ended, done.status, &out, &changed) {
@@ -5305,7 +5417,7 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
     report.push_str(&if restricted { notes.replace(OUTSIDE_READ_NOTE, OUTSIDE_WRITE_NOTE) } else { notes });
     let most_err = if no_network.is_some() { limits().command_err / 6 } else { limits().command_err };
     let whole = (out.len() > limits().command_out || err.len() > most_err).then(|| kept_whole(&out, &err)).flatten();
-    let printed = format!("stdout:\n{said_by_init}{}\nstderr:\n{}\n", cap_evenly(&out, limits().command_out, whole.as_deref()), cap_evenly(&err, most_err, whole.as_deref()));
+    let printed = format!("stdout:\n{said_by_init}{}\n{}", cap_evenly(&out, limits().command_out, whole.as_deref()), err_section(&cap_evenly(&err, most_err, whole.as_deref())));
     // (what a command that reached the network printed may be what a server sent it: data in a block, as a page is; not counted as the web's, or every
     // command with the network after it would ask)
     report.push_str(&if network { format!("{}
@@ -5366,7 +5478,7 @@ fn execute_command(arguments: &Value, workspace: &Path, cancel: &AtomicBool, liv
     let mut report = String::from("sandbox: none (the person approved or allowed this command)\n");
     // (all of it kept, as a sandboxed command's is: the part cut out is read back, not run again)
     let whole = (out.len() > limits().output || err.len() > limits().output / 2).then(|| kept_whole(&out, &err)).flatten();
-    let printed = format!("stdout:\n{}\nstderr:\n{}\n", cap_evenly(&out, limits().output, whole.as_deref()), cap_evenly(&err, limits().output / 2, whole.as_deref()));
+    let printed = format!("stdout:\n{}\n{}", cap_evenly(&out, limits().output, whole.as_deref()), err_section(&cap_evenly(&err, limits().output / 2, whole.as_deref())));
     report.push_str(&if crate::safety::wants_network(arguments) { format!("{}
 ", crate::web::envelope(crate::web::NETWORK_OUTPUT, &printed)) } else { printed });
     let ended = match status {
@@ -8114,7 +8226,7 @@ mod tests {
         let (dir, mut bench, cancel) = bench();
         let run = |bench: &mut Workbench, line: &str| bench.run("execute_command", &json!({"command": line, "outside_sandbox": true}), dir.path(), &cancel).unwrap();
         let first = run(&mut bench, "echo one; echo two");
-        assert!(first.contains("one \r\ntwo") && !first.contains("one; echo two"), "{first}");
+        assert!(first.contains("one \ntwo") && !first.contains("one; echo two"), "{first}");
         assert_eq!((first.matches(OUTSIDE_NOTE).count(), first.matches(JOINED_NOTE).count()), (1, 1), "{first}");
         let again = run(&mut bench, "echo three; echo four");
         assert!(again.contains("four") && !again.contains(OUTSIDE_NOTE) && !again.contains(JOINED_NOTE), "{again}");
@@ -8132,6 +8244,62 @@ mod tests {
         let report = format!("exit_code: 0\n{OUTSIDE_NOTE}stdout:\n{OUTSIDE_NOTE}\nstderr:\n");
         assert_eq!(bench.notes_once(report.clone()), report, "the first time all of it");
         assert_eq!(bench.notes_once(report), format!("exit_code: 0\nstdout:\n{OUTSIDE_NOTE}\nstderr:\n"));
+    }
+
+    /// The lines of a diff that the call held are told to the model by their count, and the person is shown them; a line the call held only a part of,
+    /// and the lines around the change, are told whole.
+    #[test]
+    fn an_applied_diff_tells_the_lines_its_call_held_by_their_count() {
+        let (dir, mut bench, cancel) = bench();
+        let lines: Vec<String> = (1..=12).map(|at| format!("    let value_{at} = compute_something_long({at}, rate, offset);")).collect();
+        std::fs::write(dir.path().join("a.rs"), format!("{}\n", lines.join("\r\n"))).unwrap();
+        let old = lines[4..8].join("\n");
+        let new = lines[4..8].iter().map(|line| line.replace("rate", "rate * 2")).collect::<Vec<_>>().join("\n");
+        let edit = json!({"edits": [{"path": "a.rs", "old_string": old, "new_string": new}, {"path": "a.rs", "old_string": "value_11 =", "new_string": "eleven ="}]});
+        let said = bench.run("apply_patch", &edit, dir.path(), &cancel).unwrap();
+        assert!(said.contains("-[4 lines of old_string]\n+[4 lines of new_string]\n"), "{said}");
+        assert!(said.contains(&format!(" {}", lines[3])) && said.contains(&format!(" {}", lines[8])), "the lines around it: {said}");
+        assert!(said.contains(&format!("-{}", lines[10])) && said.contains("+    let eleven = compute"), "a line it held a part of: {said}");
+        let shown = bench.take_shown(&format!("{said}\nnote: after it")).expect("the person's form");
+        assert!(shown.contains(&format!("-{}", lines[5])) && shown.contains(&format!("+{}", lines[5].replace("rate", "rate * 2"))), "{shown}");
+        assert!(!shown.contains("of old_string]") && shown.ends_with("\nnote: after it"), "{shown}");
+        assert_eq!(bench.take_shown(&said), None, "taken once");
+        // (an edit that copied what the diff said, and not the lines)
+        let copied = json!({"edits": [{"path": "a.rs", "old_string": format!("{}\n[4 lines of new_string]", lines[3]), "new_string": "x"}]});
+        let refused = bench.run("apply_patch", &copied, dir.path(), &cancel).unwrap_err();
+        assert!(refused.contains(BY_COUNT_IN_OLD.trim()), "{refused}");
+        // (a program reads the diff as it is)
+        bench.in_program = true;
+        let back = json!({"edits": [{"path": "a.rs", "old_string": new, "new_string": old}]});
+        let said = bench.run("apply_patch", &back, dir.path(), &cancel).unwrap();
+        assert!(!said.contains("of new_string]") && bench.take_shown(&said).is_none(), "{said}");
+    }
+
+    #[test]
+    fn a_line_run_as_other_words_is_told_without_its_code_and_why_once() {
+        let code = format!("\\nimport sys\\n{}print(1)\\n", "x = 1\\n".repeat(20));
+        let runs = format!("cd sub & python -c \"exec('{code}')\" | findstr \"^\" & ver >nul");
+        assert_eq!(without_its_code(&runs), "cd sub & python -c \"exec('…')\" | findstr \"^\" & ver >nul");
+        let short = "python -c \"exec('print(1)\\n')\" & node -e \"eval('1')\"";
+        assert_eq!(without_its_code(short), short, "short code is told as it ran");
+        assert!(without_its_code(&format!("node -e \"eval('{code}')\"")).ends_with("eval('…')\""));
+        assert!(RAN_AS_WHY.contains(&format!("({POWERSHELL_PLACE}:)")));
+        let mut bench = Workbench::default();
+        let report = |line: &str| format!("exit_code: 0\nnote: this ran as `{line}`.\n{RAN_AS_WHY}stdout:\nok\nexit_code: 0");
+        assert_eq!(bench.notes_once(report("dir /b")), report("dir /b"));
+        assert_eq!(bench.notes_once(report("del a.txt")), "exit_code: 0\nnote: this ran as `del a.txt`.\nstdout:\nok\nexit_code: 0");
+    }
+
+    #[test]
+    fn a_report_has_no_stderr_section_for_nothing_and_its_lines_end_with_lf() {
+        assert_eq!(err_section(""), "");
+        assert_eq!(err_section("\r\n"), "");
+        assert_eq!(err_section("warning: x"), "stderr:\nwarning: x\n");
+        assert_eq!(lf_lines("a\r\nb\r\n10%\r20%\n".to_string()), "a\nb\n10%\r20%\n", "a line drawn over stays");
+        let (dir, mut bench, cancel) = bench();
+        let said = bench.run("execute_command", &json!({"command": "echo one& echo two", "outside_sandbox": true}), dir.path(), &cancel).unwrap();
+        assert!(said.contains("one\ntwo") && !said.contains('\r') && !said.contains("stderr:"), "{said}");
+        assert!(said.ends_with("\nexit_code: 0"), "{said}");
     }
 
     /// A repository with `pkg` and `other` folders, each with a file committed, and a change to each: the workspace is `pkg`.

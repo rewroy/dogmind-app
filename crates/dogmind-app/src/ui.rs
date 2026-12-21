@@ -12145,7 +12145,7 @@ impl App {
             let items: Vec<serde_json::Value> = opened.transcript.iter().filter(|m| m.role != "system" && dogmind_agent::compaction::told_of_summary(m).is_none()).map(|m| {
                 serde_json::json!({
                     "role": m.role,
-                    "content": m.content.as_deref().map(|s| crate::mask::hide_keys(s).into_owned()),
+                    "content": m.shown_text().map(|s| crate::mask::hide_keys(s).into_owned()),
                 })
             }).collect();
             serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
@@ -12165,7 +12165,7 @@ impl App {
                     "tool" => "## Tool",
                     other => other,
                 };
-                if let Some(text) = msg.content.as_deref().filter(|t| !t.trim().is_empty()) {
+                if let Some(text) = msg.shown_text().filter(|t| !t.trim().is_empty()) {
                     md.push_str(heading);
                     md.push_str("\n\n");
                     md.push_str(&crate::mask::hide_keys(text));
@@ -14925,7 +14925,7 @@ impl App {
                             let summary: String = crate::mask::hide_keys(&markdown::show_hidden(&dogmind_agent::tools::summary(&call.function.name, &arguments))).chars().take(160).collect();
                             let pictures = self.pictures_of(&result.images);
                             if self.settings.compact_tools {
-                                self.told_call(&call.function.name, &summary, &crate::mask::hide_keys(&markdown::show_hidden(result.content.as_deref().unwrap_or(""))), &mut told);
+                                self.told_call(&call.function.name, &summary, &crate::mask::hide_keys(&markdown::show_hidden(result.shown_text().unwrap_or(""))), &mut told);
                                 if !pictures.is_empty() {
                                     self.flush_told_calls(&mut told);
                                     self.show_tool_pictures(&pictures);
