@@ -625,18 +625,19 @@ fn utf8_so_far(bytes: &[u8]) -> bool {
 
 /// A command's output as far as it has come, as the final output is read (`sandbox::decode`: UTF-8, as asked for, or for what ignored that the console's code page), and how many of its bytes
 /// that is. A character that has come in part, at the end, is left out and left for the next time: UTF-8 that ends in one, or a double-byte character of the code page whose second byte has
-/// not come.
+/// not come. The last line, which has no end yet, is looked at on its own, as each line is read as what it is.
 fn decode_so_far(bytes: &[u8]) -> (String, usize) {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => return (text.to_string(), bytes.len()),
-        Err(error) if error.error_len().is_none() => {
-            let upto = error.valid_up_to();
-            return (String::from_utf8_lossy(&bytes[..upto]).into_owned(), upto);
-        }
-        Err(_) => {}
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return (text.to_string(), bytes.len());
     }
-    let whole = whole_characters(bytes);
-    (decode_text(&bytes[..whole]), whole)
+    let ended = bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
+    let (lines, last) = bytes.split_at(ended);
+    let whole = match std::str::from_utf8(last) {
+        Ok(_) => last.len(),
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        Err(_) => whole_characters(last),
+    };
+    (decode_text(lines) + &decode_text(&last[..whole]), ended + whole)
 }
 
 /// The length of these bytes without a lead byte of the console's code page at its end, which a second byte has still to follow.
@@ -7837,6 +7838,39 @@ mod tests {
         assert_eq!(split.since(next, LIVE_SHOWN).0, "りがとう");
         // (a look that nothing new has come to is empty, and does not move)
         assert_eq!(split.since(utf8.len() as u64, LIVE_SHOWN), (String::new(), utf8.len() as u64));
+    }
+
+    /// A program's UTF-8 and cmd.exe's own words in the console's code page come on one stream: each line is read as what it is, in the final output and in a look
+    /// while the command runs, and the end of a line that has come in part waits as before.
+    #[cfg(windows)]
+    #[test]
+    fn a_line_in_the_consoles_code_page_does_not_garble_the_utf8_lines_beside_it() {
+        use windows_sys::Win32::Globalization::GetOEMCP;
+        if unsafe { GetOEMCP() } != 932 {
+            return;
+        }
+        let shift_jis = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+        let all = ["File \"C:\\作業\\a.py\"\r\n".as_bytes(), &shift_jis, b"\r\n", "定義されていません".as_bytes()].concat();
+        let whole = "File \"C:\\作業\\a.py\"\r\n日本語\r\n定義されていません";
+        assert_eq!(crate::sandbox::decode(&all), whole);
+        for cut in 0..=all.len() {
+            let live = Live::default();
+            live.push(&all[..cut]);
+            let (first, next) = live.since(0, LIVE_SHOWN);
+            assert!(whole.starts_with(&first), "cut at {cut}: {first:?}");
+            live.push(&all[cut..]);
+            assert!(next <= cut as u64);
+        }
+        let live = Live::default();
+        live.push(&all);
+        assert_eq!(live.since(0, LIVE_SHOWN), (whole.to_string(), all.len() as u64));
+        // (the last character of a UTF-8 line, after one of the code page, has come in part)
+        let live = Live::default();
+        live.push(&all[..all.len() - 1]);
+        let (first, next) = live.since(0, LIVE_SHOWN);
+        assert_eq!((first.as_str(), next), (whole.strip_suffix('ん').unwrap(), all.len() as u64 - 3));
+        live.push(&all[all.len() - 1..]);
+        assert_eq!(live.since(next, LIVE_SHOWN).0, "ん");
     }
 
     /// Plain text and UTF-8 are read as they were, whatever the code page.
