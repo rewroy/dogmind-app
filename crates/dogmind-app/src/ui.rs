@@ -369,6 +369,28 @@ const WAITING_LISTED: usize = 6;
 const RECONNECT_MS: u32 = 5000;
 /// How often the ring turns while there is work.
 const SPINNER_MS: u32 = 33;
+/// How long the ring-only activity line stays quiet (with no answer text arriving or waiting to reveal) before naming that it is still waiting.
+const QUIET_ACTIVITY_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What text and elapsed seconds to show beside the spinner ring, if any.
+/// When `activity` is blank (ring-only while prose streams), falls back to `"Waiting for a response…"`
+/// once `quiet_elapsed` reaches `QUIET_ACTIVITY_AFTER` so a silent pause never looks frozen.
+fn activity_label(activity: &str, elapsed: f32, quiet_elapsed: Option<f32>) -> Option<String> {
+    if !activity.trim().is_empty() {
+        let text = if elapsed >= 3.0 {
+            format!("{activity}   {}", tf("{0} s", &[&(elapsed as u32)]))
+        } else {
+            activity.to_string()
+        };
+        return Some(text);
+    }
+    let quiet = quiet_elapsed?;
+    if quiet >= QUIET_ACTIVITY_AFTER.as_secs_f32() {
+        Some(format!("{}   {}", t("Waiting for a response…"), tf("{0} s", &[&(quiet as u32)])))
+    } else {
+        None
+    }
+}
 /// How often text goes into the transcript as an answer comes. The view moves on every frame; to insert costs a millisecond or more, and
 /// nobody reads the difference between thirty insertions a second and more of them.
 const REVEAL_EVERY_MS: u128 = 30;
@@ -2795,6 +2817,8 @@ struct App {
     activity: String,
     /// When the work the activity line tells of began: what it shows, with a turning ring, so that waiting is seen to be waiting.
     activity_since: Option<std::time::Instant>,
+    /// When the ring-only activity line last went quiet (no answer text arriving or waiting to reveal).
+    activity_quiet_since: Option<std::time::Instant>,
     /// What the request's text came to when it began (its first report), and how many tokens it has written since, while no word of its answer has come:
     /// shown small beside "Thinking…", which says nothing else of thinking that is not shown.
     thinking_base: Option<u64>,
@@ -6941,11 +6965,18 @@ impl App {
         let text = if self.stop_asked && !text.is_empty() { t("Stopping…").to_string() } else { text };
         if text.is_empty() {
             self.activity_since = None;
-        } else if self.activity_since.is_none() {
-            self.activity_since = Some(std::time::Instant::now());
+            self.activity_quiet_since = None;
+        } else {
+            if self.activity_since.is_none() {
+                self.activity_since = Some(std::time::Instant::now());
+            }
+            if !text.trim().is_empty() {
+                self.activity_quiet_since = None;
+            }
         }
         if self.activity != text {
             self.activity = text;
+            self.activity_second = 0;
             InvalidateRect(self.window, &self.activity_area, 0);
         }
     }
@@ -9365,7 +9396,11 @@ impl App {
         if self.activity.is_empty() || self.panel != Panel::Chat || self.waits_for_person() {
             return;
         }
-        let second = self.activity_since.map_or(0, |since| since.elapsed().as_secs());
+        let second = if !self.activity.trim().is_empty() {
+            self.activity_since.map_or(0, |since| since.elapsed().as_secs())
+        } else {
+            self.activity_quiet_since.map_or(0, |since| since.elapsed().as_secs())
+        };
         if second != self.activity_second {
             self.activity_second = second;
             InvalidateRect(self.window, &self.activity_area, 0);
@@ -9427,13 +9462,15 @@ impl App {
                 let elapsed = self.activity_since.map_or(0.0, |since| since.elapsed().as_secs_f32());
                 spinner(device, self.spinner_area(), (elapsed * 300.0) % 360.0, theme::line(), theme::accent(), s(ds::space::HAIR) as f32);
                 let words = RECT { left: area.left + s(30), ..area };
-                if overlaps(&words, &dirty) && !self.activity.trim().is_empty() {
-                    let text = if elapsed >= 3.0 { format!("{}   {}", self.activity, tf("{0} s", &[&(elapsed as u32)])) } else { self.activity.clone() };
-                    draw_text(device, &text, words, self.fonts.body, theme::text(), ONE_LINE);
-                    // (how far the thinking has come, small, as nothing else says it where it is not shown)
-                    if self.thinking_tokens > 0 && self.activity == t("Thinking…") {
-                        let after = RECT { left: words.left + text_width(self.fonts.body, &text) + s(ds::space::M), ..words };
-                        draw_text(device, &tf("{0} tokens", &[&cards::token_count_words(self.thinking_tokens)]), after, self.fonts.small, theme::faint(), ONE_LINE);
+                let quiet = self.activity_quiet_since.map(|since| since.elapsed().as_secs_f32());
+                if overlaps(&words, &dirty) {
+                    if let Some(text) = activity_label(&self.activity, elapsed, quiet) {
+                        draw_text(device, &text, words, self.fonts.body, theme::text(), ONE_LINE);
+                        // (how far the thinking has come, small, as nothing else says it where it is not shown)
+                        if self.thinking_tokens > 0 && self.activity == t("Thinking…") {
+                            let after = RECT { left: words.left + text_width(self.fonts.body, &text) + s(ds::space::M), ..words };
+                            draw_text(device, &tf("{0} tokens", &[&cards::token_count_words(self.thinking_tokens)]), after, self.fonts.small, theme::faint(), ONE_LINE);
+                        }
                     }
                 }
             }
@@ -15135,6 +15172,9 @@ impl App {
             let text = std::mem::take(&mut self.reveal);
             self.append_answer(&text);
         }
+        if !self.activity.is_empty() && self.activity.trim().is_empty() && self.activity_quiet_since.is_none() {
+            self.activity_quiet_since = Some(std::time::Instant::now());
+        }
     }
 
     /// A frame: some more of the answer if it is time, and the view some way nearer its end. All of it is on screen when this returns, in time for
@@ -15159,6 +15199,9 @@ impl App {
             self.revealing = true;
             self.append_answer(&chunk);
             self.revealing = false;
+            if self.reveal.is_empty() && !self.activity.is_empty() && self.activity.trim().is_empty() && self.activity_quiet_since.is_none() {
+                self.activity_quiet_since = Some(std::time::Instant::now());
+            }
         }
         if let Some(trace) = &mut trace {
             trace.part(0);
@@ -15364,6 +15407,14 @@ impl App {
                 // (what is shown of it has its keys hidden: the reply stays as the model wrote it)
                 let shown = self.stream_mask.push(&text);
                 self.reveal.push_str(&shown);
+                if !self.activity.is_empty() && self.activity.trim().is_empty() {
+                    let was_showing_quiet = self.activity_quiet_since.is_some_and(|since| since.elapsed() >= QUIET_ACTIVITY_AFTER);
+                    self.activity_quiet_since = self.reveal.is_empty().then(std::time::Instant::now);
+                    self.activity_second = 0;
+                    if was_showing_quiet {
+                        InvalidateRect(self.window, &self.activity_area, 0);
+                    }
+                }
                 self.want_frames();
             }
             Event::AssistantEnded => {
@@ -20950,6 +21001,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             thinking: String::new(),
             activity: String::new(),
             activity_since: None,
+            activity_quiet_since: None,
             thinking_base: None,
             thinking_tokens: 0,
             activity_second: 0,
@@ -23399,5 +23451,24 @@ mod crypt_tests {
         assert!(diff_path_in_workspace(&ws, "../outside.txt").is_none());
         assert!(diff_path_in_workspace(&ws, &outside.display().to_string()).is_none());
         assert!(diff_path_in_workspace(&ws, "missing.txt").is_none());
+    }
+
+    #[test]
+    fn ring_only_activity_falls_back_to_waiting_label_after_three_quiet_seconds() {
+        // Active non-blank label shows itself, adding seconds from 3 s on.
+        assert_eq!(activity_label("Thinking…", 1.2, None), Some("Thinking…".into()));
+        assert_eq!(activity_label("Thinking…", 5.8, None), Some(format!("Thinking…   {}", tf("{0} s", &[&5u32]))));
+        // Ring-only while text is still revealing (quiet = None) or quiet < 3 s shows no text.
+        assert_eq!(activity_label(" ", 20.0, None), None);
+        assert_eq!(activity_label(" ", 20.0, Some(2.9)), None);
+        // Once quiet >= 3 s, shows localized waiting label with quiet seconds.
+        assert_eq!(
+            activity_label(" ", 20.0, Some(3.0)),
+            Some(format!("{}   {}", t("Waiting for a response…"), tf("{0} s", &[&3u32])))
+        );
+        assert_eq!(
+            activity_label(" ", 45.0, Some(12.7)),
+            Some(format!("{}   {}", t("Waiting for a response…"), tf("{0} s", &[&12u32])))
+        );
     }
 }

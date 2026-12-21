@@ -383,6 +383,7 @@ const JA: &[(&str, &str)] = &[
     ("Waiting for the server to restart…", "サーバーの再起動を待っています…"),
     ("Waiting for the server: {0}", "サーバーを待っています: {0}"),
     ("Writing…", "書いています…"),
+    ("Waiting for a response…", "応答を待っています…"),
     ("Waiting for the engine…", "エンジンの起動を待っています…"),
     ("{0} s", "{0} 秒"),
     ("{0} so far", "{0} 件目"),
