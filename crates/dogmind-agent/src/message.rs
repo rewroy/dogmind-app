@@ -28,6 +28,10 @@ pub struct Message {
     /// A reader that does not know the field leaves it out, and reads the message as one the app wrote and the person did not (its text begins as such messages do, [`crate::prompt::DRAFT_NOTE`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<Vec<Wake>>,
+    /// A tool's result as the person sees it, where the model is told less of it (an applied diff whose lines the call itself held, told by their
+    /// count): the window shows this, and `content` is what every request carries. Kept in the session; no request carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<String>,
 }
 
 /// What woke a session by itself.
@@ -138,9 +142,14 @@ impl Message {
         self.content.as_deref().map_or(0, str::len) + reasoning + calls + pictures + thinking
     }
 
-    /// As an OpenAI-compatible server or Codex reads it: without Claude's own form, nor when it was written.
+    /// As an OpenAI-compatible server or Codex reads it: without Claude's own form, nor when it was written, nor what only the person is shown.
     pub fn without_provider_blocks(&self) -> Message {
-        Message { provider_blocks: None, at: None, notice: None, ..self.clone() }
+        Message { provider_blocks: None, at: None, notice: None, shown: None, ..self.clone() }
+    }
+
+    /// What the window shows of it: its text, or the person's form of a tool's result where there is one ([`Message::shown`]).
+    pub fn shown_text(&self) -> Option<&str> {
+        self.shown.as_deref().or(self.content.as_deref())
     }
 }
 

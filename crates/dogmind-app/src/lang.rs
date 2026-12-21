@@ -450,6 +450,7 @@ const JA: &[(&str, &str)] = &[
     ("This Straydog does not set up a model that it finds too big for this PC. A newer Straydog does.", "この Straydog は、この PC には大きすぎると判断したモデルを設定しません。新しい Straydog なら設定できます。"),
     ("Branch from here: a new session with the conversation up to this answer", "ここから分岐: この回答までの会話で新しいセッションを始めます"),
     ("This answer is not in the saved session yet, so there is nothing to branch from. Try again once it is.", "この回答はまだセッションに保存されていないため、分岐できません。保存されてからもう一度試してください。"),
+    ("That part of the conversation was compacted, so there is nothing to branch from.", "その部分の会話は圧縮済みのため、分岐できません。"),
     ("{0} (branch)", "{0} (分岐)"),
     ("Try again", "再試行"),
     ("Remove remaining session files", "会話の残りのファイルを削除"),

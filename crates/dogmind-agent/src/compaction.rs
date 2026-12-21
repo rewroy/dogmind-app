@@ -17,6 +17,26 @@ const RECENT: usize = 8;
 /// What is kept of a request whose turn went with the oldest messages.
 const MOST_OF_A_REQUEST: usize = 4000;
 
+/// How the person is told that the earlier conversation became a checkpoint, and that the oldest turns went with none.
+pub const SUMMARIZED: &str = "Session compacted: the earlier conversation is now a summary";
+pub const DROPPED: &str = "Session compacted: the oldest turns were dropped";
+/// What a summary says, after how many, where no checkpoint stands for the messages that went.
+const WERE_DROPPED: &str = " earlier messages were dropped to fit the context.";
+
+/// What the person is told in the place of a message that is a compaction's summary: those words are for the model, which goes on from them, and the person has the conversation itself. None:
+/// any other message.
+pub fn told_of_summary(message: &Message) -> Option<&'static str> {
+    let summary = message.content.as_deref().filter(|_| message.role == "assistant")?.strip_prefix(SUMMARY_HEADER)?;
+    let dropped = summary.trim_start_matches(|c: char| c.is_ascii_digit());
+    Some(if dropped.len() < summary.len() && dropped.starts_with(WERE_DROPPED) { DROPPED } else { SUMMARIZED })
+}
+
+/// The summary `after` has and `before` did not, where a compaction made the one of the other. None: it was rewritten for another reason (a rewind, a trim).
+pub fn new_summary<'a>(before: &[Message], after: &'a [Message]) -> Option<&'a Message> {
+    let times = |messages: &[Message], summary: &Message| messages.iter().filter(|message| message.role == summary.role && message.content == summary.content).count();
+    after.iter().rev().filter(|message| told_of_summary(message).is_some()).find(|summary| times(after, summary) > times(before, summary))
+}
+
 /// The output a turn may still need, of the context.
 pub fn reserve(window: u64) -> u64 {
     16384u64.min(window / 4).max(1024)
@@ -275,7 +295,7 @@ pub fn truncate(messages: &[Message], target_chars: usize) -> Vec<Message> {
     let mut out = messages[..head_end].to_vec();
     if cut > head_end {
         // No checkpoint says what the work is for, so the request it answers does not go with the rest.
-        let summary = format!("{SUMMARY_HEADER}{} earlier messages were dropped to fit the context.{}", cut - head_end, latest_request(&messages[head_end..cut], &messages[cut..]));
+        let summary = format!("{SUMMARY_HEADER}{}{WERE_DROPPED}{}", cut - head_end, latest_request(&messages[head_end..cut], &messages[cut..]));
         out.push(Message::text("assistant", summary));
     }
     out.extend_from_slice(&messages[cut..]);
@@ -300,6 +320,21 @@ mod tests {
             messages.push(Message::text("assistant", format!("answer {turn}")));
         }
         messages
+    }
+
+    /// Only a summary is told of and not shown, in the words the person was told of it by; and a summary is new only where there was none like it before.
+    #[test]
+    fn a_summary_is_told_of_as_what_it_was() {
+        let before = conversation(12);
+        let checkpointed = apply_lean_checkpoint(&before, "12 files were read");
+        let dropped = truncate(&before, 20_000);
+        let told = |messages: &[Message]| messages.iter().filter_map(told_of_summary).collect::<Vec<_>>();
+        assert_eq!((told(&before), told(&checkpointed), told(&dropped)), (vec![], vec![SUMMARIZED], vec![DROPPED]));
+        assert!(told_of_summary(&Message::text("user", format!("{SUMMARY_HEADER}pasted"))).is_none(), "the person's own words");
+        assert!(new_summary(&before, &checkpointed).is_some() && new_summary(&before, &dropped).is_some());
+        assert!(new_summary(&checkpointed, &checkpointed[..3]).is_none(), "a rewind makes none");
+        let again = apply_lean_checkpoint(&checkpointed, "12 files were read, and one written");
+        assert!(new_summary(&checkpointed, &again).unwrap().content.as_deref().unwrap().ends_with("one written"));
     }
 
     fn no_orphans(messages: &[Message]) {

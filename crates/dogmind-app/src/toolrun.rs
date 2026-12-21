@@ -556,7 +556,11 @@ pub fn command_failed(output: &str) -> Option<String> {
 /// The last lines of what a command wrote, and how many there were above them.
 pub fn command_lines(output: &str) -> (usize, Vec<String>) {
     let body = output.split_once("stdout:\n").map_or("", |(_, rest)| rest);
-    let (out, rest) = body.split_once("\nstderr:\n").unwrap_or((body, ""));
+    let (out, rest) = match body.split_once("\nstderr:\n") {
+        Some(parts) => parts,
+        // (a command that printed nothing on its error stream has no section for it)
+        None => (body.rsplit_once("\nexit_code:").map_or(body, |(text, _)| text), ""),
+    };
     let err = rest.rsplit_once("\nexit_code:").map_or(rest, |(text, _)| text);
     let lines: Vec<&str> = out.lines().chain(err.lines()).filter(|line| !line.trim().is_empty()).collect();
     let from = lines.len().saturating_sub(6);
@@ -690,6 +694,10 @@ mod tests {
         assert_eq!(above, 5);
         assert_eq!(lines.last().map(String::as_str), Some("warned"));
         assert_eq!(lines.len(), 6);
+        // (nothing on the error stream: no section for it, and the exit code is no line it printed)
+        let (above, lines) = command_lines(&format!("exit_code: 0\nstdout:\n{}\nexit_code: 0", many.join("\n")));
+        assert_eq!((above, lines.last().map(String::as_str)), (4, Some("line 9")));
+        assert_eq!(command_failed(&format!("exit_code: 2\nstdout:\n{}\nexit_code: 2", many.join("\n"))).is_some(), true);
     }
 
     /// A run with a failure opens, and its row names the call that failed and how many did.

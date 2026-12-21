@@ -327,7 +327,7 @@ pub struct PlanReview {
 pub const UNGUARDED_REPOSITORIES: &str = "Some folders of this workspace are deeper, or more, than the app looks through before and after a command: a git repository there is not guarded, and a command could change its hooks, which git would run outside the sandbox when you use it there.";
 
 pub enum Event {
-    SessionStarted { path: PathBuf, workspace: PathBuf, transcript: Vec<Message> },
+    SessionStarted { path: PathBuf, workspace: PathBuf, transcript: crate::session::Transcript },
     /// A new session's first message has given it a file.
     SessionFile(PathBuf),
     TurnStarted,
@@ -671,12 +671,12 @@ fn retry_pause(attempt: u32, said: &str) -> Duration {
 /// A command call as the sandbox will run it: its arguments with the line that runs in place of the line as written. None for any other call, and for a command
 /// that runs as it was written.
 fn as_run(tool: &str, arguments: &Value, workspace: &Path) -> Option<Value> {
-    // (outside the sandbox the line runs as it was written)
-    if tool != "execute_command" || safety::outside_sandbox(arguments) {
+    if tool != "execute_command" {
         return None;
     }
     let written = arguments.get("command")?.as_str()?;
-    let runs = tools::line_that_runs_at(written, arguments, workspace);
+    // (outside the sandbox `dir` and `del` work as they are, and the line runs almost as it was written)
+    let runs = if safety::outside_sandbox(arguments) { tools::line_that_runs_outside(written) } else { tools::line_that_runs_at(written, arguments, workspace) };
     if runs == written {
         return None;
     }
@@ -701,7 +701,15 @@ fn holds_this_pc(messages: &[Message]) -> bool {
 }
 
 fn weigh(gate: &Gate, tool: &str, arguments: &Value, workspace: &Path) -> (Verdict, Option<Value>) {
-    let written = gate.check(tool, arguments, workspace);
+    // (with the programs a `;` stands between as the commands they will be, for a line that only looks is let through whatever is made of it after: `type a.txt; del b.txt` does not only look)
+    let mut meant = std::borrow::Cow::Borrowed(arguments);
+    if let Some(command) = arguments.get("command").and_then(Value::as_str).filter(|_| tool == "execute_command") {
+        let joined = tools::line_with_programs_joined(command);
+        if joined != command {
+            meant.to_mut()["command"] = Value::String(joined);
+        }
+    }
+    let written = gate.check(tool, &meant, workspace);
     let Some(mut shown) = as_run(tool, arguments, workspace) else { return (written, None) };
     let verdict = both_weighed(written, gate.check(tool, &shown, workspace));
     shown["written_as"] = arguments["command"].clone();
@@ -2047,7 +2055,7 @@ impl Agent {
         self.changed_code = false;
         self.failed_check = None;
         self.unchecked_code.clear();
-        self.emit(Event::SessionStarted { path: PathBuf::new(), workspace: self.workspace.clone(), transcript: Vec::new() });
+        self.emit(Event::SessionStarted { path: PathBuf::new(), workspace: self.workspace.clone(), transcript: Default::default() });
         self.emit(Event::SessionUsage(self.traj.usage));
         self.report_usage(None);
     }
@@ -2059,7 +2067,7 @@ impl Agent {
             return self.failed(crate::conversation_key::LOCKED.to_string());
         }
         match Session::open_checked(path) {
-            Ok(crate::session::Opened { session, workspace, messages, damaged, remembered }) => {
+            Ok(crate::session::Opened { session, workspace, messages, transcript, damaged, remembered }) => {
                 self.move_to(&workspace);
                 self.workspace = workspace;
                 self.background.reset();
@@ -2118,7 +2126,7 @@ impl Agent {
                 self.always_networks.clear();
                 self.session_servers.clear();
                 self.use_estimate();
-                self.emit(Event::SessionStarted { path: path.to_path_buf(), workspace: self.workspace.clone(), transcript: self.messages.clone() });
+                self.emit(Event::SessionStarted { path: path.to_path_buf(), workspace: self.workspace.clone(), transcript });
                 self.emit(Event::SessionUsage(self.traj.usage));
                 self.emit(Event::RequestCache(self.traj.usage.last_cache_percent));
                 self.emit(Event::RequestTimings(None));
@@ -2667,7 +2675,9 @@ impl Agent {
                     self.use_estimate();
                     self.save_snapshot();
                     let (path, workspace) = (self.session.as_ref().map_or(PathBuf::new(), |session| session.path.clone()), self.workspace.clone());
-                    self.emit(Event::SessionStarted { path, workspace, transcript: self.messages.clone() });
+                    // (from its file, which has what came before a compaction too)
+                    let transcript = crate::session::transcript(&path).unwrap_or_else(|_| self.messages.clone().into());
+                    self.emit(Event::SessionStarted { path, workspace, transcript });
                     self.replay_todos();
                     self.report_usage(None);
                 }
@@ -4228,8 +4238,10 @@ impl Agent {
                 output.push_str(&format!("\nnote: this call was cut off here, before its end. The file ends with this line: `{tail}`. Go straight on with the next line, in create_file with the same path (not in your answer's text, which writes nothing), and write only what is missing: there is no need to think it over again."));
             }
         }
+        // (an applied diff is told to the model without the lines its call held, and shown to the person whole)
+        let shown = self.bench.take_shown(&output);
         self.tool_ended(id, ok, declined, &output, elapsed);
-        self.emit(Event::ToolEnded { id: id.to_string(), ok, declined, elapsed, output: output.clone(), images: images.clone() });
+        self.emit(Event::ToolEnded { id: id.to_string(), ok, declined, elapsed, output: shown.clone().unwrap_or_else(|| output.clone()), images: images.clone() });
         // (what the call read or wrote, kept with the conversation for when it is opened again)
         let seen = self.bench.take_seen();
         if let Some(session) = &mut self.session {
@@ -4237,7 +4249,7 @@ impl Agent {
                 let _ = session.note_seen(path, hash);
             }
         }
-        self.push(Message { images, ..Message::tool_result(id, output) });
+        self.push(Message { images, shown, ..Message::tool_result(id, output) });
         // (a command may have been started, ended or stopped by this call, or a wait set)
         self.tell_waiting();
     }
@@ -4719,7 +4731,7 @@ impl Agent {
         }
         compaction::strip_thinking(&mut self.messages);
         self.use_estimate();
-        self.emit(Event::Notice("Session compacted: the oldest turns were dropped".into()));
+        self.emit(Event::Notice(compaction::DROPPED.into()));
         self.save_snapshot();
         self.report_usage(None);
         Ok(())
@@ -4773,7 +4785,7 @@ impl Agent {
                 compaction::strip_thinking(&mut self.messages);
                 self.use_estimate();
                 let trimmed = self.fit_what_a_checkpoint_kept(!forced);
-                let mut notice = "Session compacted: the earlier conversation is now a summary".to_string();
+                let mut notice = compaction::SUMMARIZED.to_string();
                 if trimmed > 0 {
                     notice.push_str(&format!(", and the tool outputs it kept were shortened by {} KB, to fit", trimmed / 1024));
                 }
@@ -5582,6 +5594,27 @@ mod tests {
             assert!(call(same).1.is_none(), "{same} runs as it is written");
         }
         assert!(weigh(&gate, "read_file", &serde_json::json!({"path": "del a.txt"}), work).1.is_none());
+    }
+
+    /// What follows a `;` runs, so it is weighed as a command of its own, whatever the program before it is; and the person is shown the line that runs, in the sandbox and outside it.
+    #[cfg(windows)]
+    #[test]
+    fn what_follows_a_semicolon_is_weighed_and_shown_as_the_command_it_is() {
+        let (gate, work) = (Gate::new(), Path::new("C:\\work"));
+        let call = |line: &str, outside: bool| weigh(&gate, "execute_command", &serde_json::json!({"command": line, "outside_sandbox": outside}), work);
+        for look in ["type a.txt", "dir", "git status"] {
+            assert_eq!(call(look, false).0, Verdict::Allow, "the scenario: {look} alone only looks");
+            for (after, least) in [("del /s /q b", Risk::Medium), ("python x.py", Risk::Low), ("git push --force", Risk::High)] {
+                let (written, meant) = (call(&format!("{look}; {after}"), false), call(&format!("{look} & {after}"), false));
+                assert!(matches!(written.0, Verdict::Ask { risk, .. } if risk >= least), "{look}; {after}: {:?}", written.0);
+                assert_eq!(written.0, meant.0, "{look}; {after}: as the same line with `&`");
+            }
+        }
+        for outside in [false, true] {
+            let shown = call("python a.py; python b.py", outside).1.expect("it runs as something else");
+            assert_eq!((&shown["command"], &shown["written_as"]), (&serde_json::json!("python a.py & python b.py"), &serde_json::json!("python a.py; python b.py")));
+        }
+        assert!(call("del a.txt", true).1.is_none(), "outside the sandbox nothing else is changed");
     }
 
     #[test]
@@ -9345,6 +9378,32 @@ Body").unwrap();
 
     fn whole_call(arguments: Value) -> Vec<Value> {
         vec![piece_of_call(&arguments.to_string(), Some("tool_calls"))]
+    }
+
+    /// A patch's result tells the model the lines its call held by their count, and the person sees them: live, and in the session that opens again.
+    #[test]
+    fn a_patch_tells_the_model_less_and_shows_the_person_all_of_it() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let lines: Vec<String> = (1..=8).map(|at| format!("let value_{at} = compute_something_long({at}, rate, offset);")).collect();
+        std::fs::write(dir.path().join("notes.txt"), format!("{}\n", lines.join("\n"))).unwrap();
+        let old = lines[2..5].join("\n");
+        let new = old.replace("rate", "rate * 2");
+        let arguments = serde_json::json!({"edits": [{"path": "notes.txt", "old_string": old, "new_string": new}]});
+        let (client, bodies) = server(vec![call_answer("apply_patch", arguments), text_answer("The rate in notes.txt is doubled.")]);
+        let run = run_agent(dir.path(), client, Mode::AcceptEdits);
+        run.handle.commands.send(Command::Send("double the rate".into())).unwrap();
+        let (log, _) = until_end(&run, Decision::Approve);
+        let doubled = format!("+{}", lines[3].replace("rate", "rate * 2"));
+        let live = log.iter().find(|line| line.starts_with("tool:true:")).expect("the patch ended");
+        assert!(live.contains(&doubled) && !live.contains("of new_string]"), "{log:?}");
+        let told = bodies.lock().unwrap()[1]["messages"].as_array().unwrap().iter().find(|message| message["role"] == "tool").cloned().unwrap();
+        let told_text = told["content"].as_str().unwrap();
+        assert!(told_text.contains("-[3 lines of old_string]\n+[3 lines of new_string]") && !told_text.contains(&doubled) && told.get("shown").is_none(), "{told}");
+        let file = std::fs::read_dir(run._sessions.path()).unwrap().filter_map(Result::ok).map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl") && !path.to_string_lossy().contains("trajectory")).unwrap();
+        let kept = crate::session::transcript(&file).unwrap();
+        let result = kept.iter().find(|message| message.role == "tool").unwrap();
+        assert!(result.content.as_deref().is_some_and(|text| text == told_text) && result.shown_text().is_some_and(|text| text.contains(&doubled)), "{result:?}");
     }
 
     /// Long code in reasoning is never interrupted by the harness: the model finishes its own request and issues its tool call.

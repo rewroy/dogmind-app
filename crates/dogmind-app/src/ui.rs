@@ -1504,7 +1504,7 @@ fn is_builtin_command(word: &str) -> bool {
 /// A built-in typed with text its handler cannot use. Skills accept their whole line.
 fn command_with_unused_text(line: &str) -> Option<&str> {
     let (name, _) = line.trim().split_once(char::is_whitespace)?;
-    if matches!(name, "/find" | "/search" | "/rename" | "/goal" | "/attach" | "/model" | "/effort" | "/mode" | "/preview" | "/browse" | "/mcp") {
+    if matches!(name, "/find" | "/search" | "/rename" | "/goal" | "/attach" | "/model" | "/effort" | "/mode" | "/preview" | "/browse" | "/mcp" | "/export") {
         return None;
     }
     is_builtin_command(name).then_some(name)
@@ -4060,8 +4060,13 @@ impl App {
         bar.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
         bar.fMask = SIF_ALL;
         GetScrollInfo(edit, SB_VERT, &mut bar);
-        let at_bottom = bar.nPage == 0 || bar.nPos + bar.nPage as i32 + 4 >= bar.nMax;
-        let share = f64::from(bar.nPos) / f64::from(bar.nMax.max(1));
+        let at_bottom = self.follow_end || bar.nPage == 0 || bar.nPos + bar.nPage as i32 + 4 >= bar.nMax;
+        // The character at the top of the view, and where it stands: the same text is written again, so it is the same character there, at whatever height it comes to. (Where the view is, as a
+        // share of the whole, is not: how tall the whole is is the control's estimate until it has laid it all out, and the view went two pages off the words being read.)
+        let top = POINT { x: self.transcript_rect.0 + 1, y: 1 };
+        let top_char = SendMessageW(edit, EM_CHARFROMPOS_RICH, 0, std::ptr::addr_of!(top) as LPARAM);
+        let mut stood = POINT { x: 0, y: 0 };
+        SendMessageW(edit, EM_POSFROMCHAR_RICH, std::ptr::addr_of_mut!(stood) as WPARAM, top_char);
         let held = std::mem::take(&mut self.shown);
         let para = self.para;
         self.replaying = true;
@@ -4115,12 +4120,14 @@ impl App {
         self.para = para;
         self.shown = held;
         hold_layout(self.transcript_document, false);
-        GetScrollInfo(edit, SB_VERT, &mut bar);
         if at_bottom {
             SendMessageW(edit, WM_VSCROLL, SB_BOTTOM as WPARAM, 0);
         } else {
-            let mut position = POINT { x: 0, y: (share * f64::from(bar.nMax)) as i32 };
-            SendMessageW(edit, EM_SETSCROLLPOS, 0, std::ptr::addr_of_mut!(position) as LPARAM);
+            let (mut stands, mut position) = (POINT { x: 0, y: 0 }, POINT { x: 0, y: 0 });
+            SendMessageW(edit, EM_POSFROMCHAR_RICH, std::ptr::addr_of_mut!(stands) as WPARAM, top_char);
+            SendMessageW(edit, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(position) as LPARAM);
+            position.y = (position.y + stands.y - stood.y).max(0);
+            SendMessageW(edit, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
         }
         redraw(edit, true);
         InvalidateRect(edit, std::ptr::null(), 0);
@@ -4679,6 +4686,7 @@ impl App {
                 self.open_session(branch);
             }
             Ok(None) => self.say(t("This answer is not in the saved session yet, so there is nothing to branch from. Try again once it is.")),
+            Err(error) if error == session::ANSWER_COMPACTED => self.say(t(session::ANSWER_COMPACTED)),
             Err(error) => self.say(&tf("The branch could not be made: {0}", &[&error])),
         }
     }
@@ -6959,6 +6967,12 @@ impl App {
     }
 
     unsafe fn layout(&mut self) {
+        // A minimized window has no room to lay anything out in. Given none, the transcript wrapped the whole conversation again at about a letter a line, and lost its place: a person who
+        // had scrolled up to read while an answer came found the view at its end when the window was back. What is in the window keeps the size it had, and is laid out as the window comes
+        // back, whose WM_SIZE asks for it.
+        if IsIconic(self.window) != 0 {
+            return;
+        }
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(self.window, &mut client);
         let (width, height) = (client.right, client.bottom);
@@ -7415,8 +7429,7 @@ impl App {
             let (text_left, text_column) = (left + inset, column - 2 * inset);
             // The width text goes in at, whether or not there is any yet: what is written first would have to be written again, as soon as it had gone in.
             let twips = (i64::from(text_column) * 1440 / i64::from(self.dpi)) as i32;
-            // (a minimized window has no width to lay anything out in: what comes while it is so is written at the column it had, and is not all written again twice)
-            if twips != self.text_twips && IsIconic(self.window) == 0 {
+            if twips != self.text_twips {
                 self.text_twips = twips;
                 // Once the window has stopped moving: it writes the whole conversation again.
                 if self.has_messages {
@@ -12128,17 +12141,22 @@ impl App {
         let ext = if as_json { "json" } else { "md" };
         let dest = self.folder.join(format!("export-{stamp}.{ext}"));
         let content = if as_json {
-            let items: Vec<serde_json::Value> = opened.messages.iter().filter(|m| m.role != "system").map(|m| {
+            // (all that was said, as the window shows it: a compaction's summary is the model's, and what it stands for is here itself)
+            let items: Vec<serde_json::Value> = opened.transcript.iter().filter(|m| m.role != "system" && dogmind_agent::compaction::told_of_summary(m).is_none()).map(|m| {
                 serde_json::json!({
                     "role": m.role,
-                    "content": m.content.as_deref().map(|s| crate::mask::hide_keys(s).into_owned()),
+                    "content": m.shown_text().map(|s| crate::mask::hide_keys(s).into_owned()),
                 })
             }).collect();
             serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
         } else {
             let mut md = format!("# Conversation Export ({stamp})\n\n");
-            for msg in &opened.messages {
+            for msg in opened.transcript.iter() {
                 if msg.role == "system" {
+                    continue;
+                }
+                if let Some(told_of) = dogmind_agent::compaction::told_of_summary(msg) {
+                    md.push_str(&format!("> {told_of}\n\n"));
                     continue;
                 }
                 let heading = match msg.role.as_str() {
@@ -12147,7 +12165,7 @@ impl App {
                     "tool" => "## Tool",
                     other => other,
                 };
-                if let Some(text) = msg.content.as_deref().filter(|t| !t.trim().is_empty()) {
+                if let Some(text) = msg.shown_text().filter(|t| !t.trim().is_empty()) {
                     md.push_str(heading);
                     md.push_str("\n\n");
                     md.push_str(&crate::mask::hide_keys(text));
@@ -12968,7 +12986,7 @@ impl App {
         self.changes.clear();
         self.refresh_changes();
         self.look_at_workspace();
-        let messages = self.current_session.as_deref().map_or(Ok(Vec::new()), session::read).unwrap_or_default();
+        let messages = self.current_session.as_deref().map_or(Ok(session::Transcript::default()), session::transcript).unwrap_or_default();
         self.set_panel(Panel::Chat);
         self.show_transcript(&messages);
         // (what it said when a turn of its own ended, in its time out of sight, and what it says now)
@@ -13000,6 +13018,8 @@ impl App {
                 self.plain_writing = parked.writing;
             }
         }
+        // (what is on its way went in below the view, pages of it in a long answer: the end is there from the first that is drawn, and is not run down to)
+        self.view_to_end();
         let activity = if !parked.running || parked.pending.is_some() || parked.question.is_some() || parked.plan_review.is_some()
             || (self.settings.compact_tools && (has_writing || !self.tools_running.is_empty())) {
             String::new()
@@ -14790,7 +14810,7 @@ impl App {
         self.focus_composer();
     }
 
-    unsafe fn show_transcript(&mut self, messages: &[Message]) {
+    unsafe fn show_transcript(&mut self, messages: &session::Transcript) {
         set_text(self.transcript, "");
         self.last_answer.clear();
         // (what the panel on the right showed of the session before is of it)
@@ -14854,8 +14874,11 @@ impl App {
                             continue;
                         }
                         self.flush_told_calls(&mut told);
-                        // (what the turn before it changed has its card here; a turn may begin with what the app said and not the person, which is not shown but is a place)
-                        self.turn_slots.push((index, self.shown.len()));
+                        // (what the turn before it changed has its card here; a turn may begin with what the app said and not the person, which is not shown but is a place.
+                        // One from before a compaction has no number any more: the marks of its turn have none either)
+                        if let Some(sent) = messages.sent_at(index) {
+                            self.turn_slots.push((sent, self.shown.len()));
+                        }
                         // (what woke the session with no one writing: the app's notice, in a row of its own)
                         if let Some(wakes) = &message.notice {
                             self.write_card(&Card::Notice { wakes: wakes.clone(), at: written_words(message) });
@@ -14869,6 +14892,13 @@ impl App {
                     }
                 }
                 "assistant" => {
+                    // (a compaction's summary is the model's, to go on from: the person is told there was one, in the line they were told it in then)
+                    if let Some(told_of) = dogmind_agent::compaction::told_of_summary(message) {
+                        self.flush_told_calls(&mut told);
+                        self.end_line();
+                        self.append(&format!("{}\n", lang::notice(told_of)), Style::Warn);
+                        continue;
+                    }
                     // (a tool call it wrote out as text, which ran nothing, is not shown as words, as it was not while it streamed)
                     if let Some(text) = message.content.as_deref().map(dogmind_agent::agent::shown_answer) {
                         if !text.trim().is_empty() {
@@ -14877,7 +14907,7 @@ impl App {
                         self.append_answer(&crate::mask::hide_keys(text));
                         self.finish_answer();
                         self.last_answer = text.to_string();
-                        self.mark_answer(text, &written_words(message), Some(index));
+                        self.mark_answer(text, &written_words(message), messages.sent_at(index));
                     }
                     for call in message.tool_calls.iter().flatten() {
                         // A question put to the person and a plan are cards of their own, with what came of them.
@@ -14895,7 +14925,7 @@ impl App {
                             let summary: String = crate::mask::hide_keys(&markdown::show_hidden(&dogmind_agent::tools::summary(&call.function.name, &arguments))).chars().take(160).collect();
                             let pictures = self.pictures_of(&result.images);
                             if self.settings.compact_tools {
-                                self.told_call(&call.function.name, &summary, &crate::mask::hide_keys(&markdown::show_hidden(result.content.as_deref().unwrap_or(""))), &mut told);
+                                self.told_call(&call.function.name, &summary, &crate::mask::hide_keys(&markdown::show_hidden(result.shown_text().unwrap_or(""))), &mut told);
                                 if !pictures.is_empty() {
                                     self.flush_told_calls(&mut told);
                                     self.show_tool_pictures(&pictures);
@@ -15178,6 +15208,28 @@ impl App {
         }
     }
 
+    /// How far the last line is below the view, in pixels.
+    unsafe fn behind_the_end(&self) -> i32 {
+        // Where the last line really is. The scrollbar's range is the control's estimate of a text it has not all laid out, and it jumps by
+        // hundreds of pixels as the estimate is corrected: a view that followed it leapt a page at a time.
+        let last = self.end_point();
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(self.transcript, &mut client);
+        last.y + scale(self.dpi, LAST_LINE) - client.bottom
+    }
+
+    /// The view at the end, at once, however much has just gone in below it.
+    unsafe fn view_to_end(&mut self) {
+        let behind = self.behind_the_end();
+        if behind > 0 {
+            let mut position = POINT { x: 0, y: 0 };
+            SendMessageW(self.transcript, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(position) as LPARAM);
+            position.y += behind;
+            SendMessageW(self.transcript, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
+        }
+        self.place_thumb();
+    }
+
     /// True once the view is at the end, or does not follow it.
     unsafe fn scroll_toward_end(&mut self) -> bool {
         // (a window held up for long does not leap for it: the spring is told of a frame no longer than this)
@@ -15189,14 +15241,9 @@ impl App {
             return true;
         }
         let edit = self.transcript;
-        // Where the last line really is. The scrollbar's range is the control's estimate of a text it has not all laid out, and it jumps by
-        // hundreds of pixels as the estimate is corrected: a view that followed it leapt a page at a time.
-        let last = self.end_point();
-        let mut client: RECT = std::mem::zeroed();
-        GetClientRect(edit, &mut client);
+        let behind = self.behind_the_end();
         let mut position = POINT { x: 0, y: 0 };
         SendMessageW(edit, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(position) as LPARAM);
-        let behind = last.y + scale(self.dpi, LAST_LINE) - client.bottom;
         let (step, speed, carried) = follow_step(behind, self.follow_speed, self.follow_carried, seconds, scale(self.dpi, FOLLOW_LEAST) as f32);
         self.follow_speed = speed;
         self.follow_carried = carried;
@@ -22420,7 +22467,7 @@ mod tests {
             assert_eq!(command_with_unused_text(&format!("{command}\n動作を説明して")), Some(command));
             assert_eq!(command_with_unused_text(&format!("{command}  ")), None);
         }
-        for command in ["/find", "/search", "/rename", "/goal", "/attach", "/model", "/effort", "/mode", "/preview", "/mcp", "/my-skill", "/unknown"] {
+        for command in ["/find", "/search", "/rename", "/goal", "/attach", "/model", "/effort", "/mode", "/preview", "/mcp", "/export", "/my-skill", "/unknown"] {
             assert_eq!(command_with_unused_text(&format!("{command} example")), None, "{command}");
         }
     }

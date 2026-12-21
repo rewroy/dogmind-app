@@ -13,11 +13,11 @@
   "sha3_256": "c2d09c8babb9399277055c057c97a53f1ffd7c5f11d0c1f2118ffdfa39f2daa4"
  },
  "node": {
-  "version": "26.15.0",
-  "file": "node-v26.15.0-win-x64.zip",
-  "url": "https://nodejs.org/dist/v26.15.0/node-v26.15.0-win-x64.zip",
-  "sha256": "879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53",
-  "patched_sha256": "d15cf4a2b13b33371293f520f816dbf8546704b9c4cfa2e4c3f981d74c4b6caa"
+  "version": "26.15.1",
+  "file": "node-v26.15.1-win-x64.zip",
+  "url": "https://nodejs.org/dist/v26.15.1/node-v26.15.1-win-x64.zip",
+  "sha256": "d2547f11d5f9b9d227c73ae32ce7c47ea9acfdf1fe77421268909c5e0c37de1e",
+  "patched_sha256": "57d4dafdd6c302138a26c8e9940c55c7ab6d7cb24e2df6fae5594703516e0f58"
  },
  "git": {
   "version": "2.56.1.windows.1",
