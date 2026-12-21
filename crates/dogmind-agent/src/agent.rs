@@ -1025,6 +1025,46 @@ fn looks_like_a_try(path: &str) -> bool {
     file.starts_with('_') || ["tmp", "temp", "probe", "scratch", "debug"].iter().any(|word| file.contains(word))
 }
 
+/// The files that make a folder a project whose build takes in its sources by where they are, with no file naming them, and those sources' extensions.
+/// (one that begins with a dot is the end of a name)
+const BUILT_BY_FOLDER: [(&str, &[&str]); 7] = [
+    (".csproj", &["cs", "xaml", "resx", "razor", "cshtml"]),
+    (".vbproj", &["vb", "xaml", "resx"]),
+    ("cargo.toml", &["rs"]),
+    ("go.mod", &["go"]),
+    ("pom.xml", &["java", "kt"]),
+    ("build.gradle", &["java", "kt", "groovy"]),
+    ("build.gradle.kts", &["java", "kt", "groovy"]),
+];
+
+/// Whether a file is a source that a project of the workspace takes in by its folder, or such a project's own file: the work's own, though nothing names it.
+/// (A C# project's six sources were told of as files to delete.) Not one whose name, or a folder of it, is a try's: whole words here, as a Template.cs is none.
+fn source_of_a_project(workspace: &Path, file: &Path) -> bool {
+    let Ok(relative) = file.strip_prefix(workspace) else { return false };
+    let names: Vec<String> = relative.iter().map(|part| part.to_string_lossy().to_lowercase()).collect();
+    let Some(name) = names.last() else { return false };
+    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    // (Razor's own files begin with an underscore: _Layout.cshtml, _Imports.razor)
+    let razor = matches!(extension, "razor" | "cshtml");
+    let a_try = names.iter().enumerate().any(|(at, part)| {
+        part.starts_with('_') && !(razor && at + 1 == names.len()) || part.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word, "tmp" | "temp" | "probe" | "scratch"))
+    });
+    if a_try {
+        return false;
+    }
+    let is_project = |name: &str, project: &str| name == project || project.starts_with('.') && name.ends_with(project);
+    if BUILT_BY_FOLDER.iter().any(|(project, _)| is_project(name, project)) {
+        return true;
+    }
+    let projects: Vec<&str> = BUILT_BY_FOLDER.iter().filter(|(_, sources)| sources.contains(&extension)).map(|(project, _)| *project).collect();
+    !projects.is_empty() && file.ancestors().skip(1).take_while(|folder| folder.starts_with(workspace)).any(|folder| {
+        std::fs::read_dir(folder).into_iter().flatten().flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            projects.iter().any(|project| is_project(&name, project))
+        })
+    })
+}
+
 
 
 /// The picture a check_page result says it took: the path after its `read_file`.
@@ -3634,7 +3674,11 @@ impl Agent {
         let file_of = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
         // What a file the answer or the request names takes in, by name in its text (a page's src and href, a script's import), and what those take in: the work's
         // own. (A lottery page's three.min.js and style.css were told of as files to delete, the page needing both.)
-        let mut kept: Vec<String> = self.made_this_turn.iter().filter(|path| { let file = file_of(path); !file.is_empty() && (named.contains(&file) || asked.contains(&file)) }).cloned().collect();
+        // And what a project's build takes in by its folder, which no text names.
+        let mut kept: Vec<String> = self.made_this_turn.iter().filter(|path| {
+            let file = file_of(path);
+            !file.is_empty() && (named.contains(&file) || asked.contains(&file) || source_of_a_project(&self.workspace, &resolve(&self.workspace, path)))
+        }).cloned().collect();
         let mut at = 0;
         while at < kept.len() {
             let text = dependency_text(&resolve(&self.workspace, &kept[at])).unwrap_or_default().to_lowercase();
@@ -10609,6 +10653,53 @@ Body").unwrap();
         for kept in ["index.html", "style.css", "vendor/three.min.js", "app.js", "lib/draw.js"] {
             assert!(dir.path().join(kept).is_file(), "{kept}");
         }
+    }
+
+    /// A C# project's build takes in its sources by their folder, and no file names them: they are the work's own. A try among them, and a script the build
+    /// does not take in, are told of.
+    #[test]
+    fn the_sources_of_a_project_are_not_told_of_as_made_for_checking() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (client, _) = server(vec![
+            call_answer("set_goal", json!({"objective": "make a clock"})),
+            call_answer("create_file", json!({"path": "Clock/Clock.csproj", "content": "<Project><PropertyGroup><ApplicationManifest>app.manifest</ApplicationManifest></PropertyGroup></Project>\n"})),
+            call_answer("create_file", json!({"path": "Clock/app.manifest", "content": "<assembly/>\n"})),
+            call_answer("create_file", json!({"path": "Clock/src/Program.cs", "content": "class Program { static void Main() { } }\n"})),
+            call_answer("create_file", json!({"path": "Clock/src/Theme.cs", "content": "class Theme { }\n"})),
+            call_answer("create_file", json!({"path": "Clock/_probe/Try.cs", "content": "class Try { }\n"})),
+            call_answer("create_file", json!({"path": "Clock/tools/compose.py", "content": "print(1)\n"})),
+            call_answer("execute_command", json!({"command": "echo checked"})),
+            call_answer("finish_goal", json!({"result": "done", "evidence": "the build passed"})),
+            call_answer("finish_goal", json!({"result": "done", "evidence": "the build passed"})),
+            text_answer("The clock is ready."),
+        ]);
+        let run = run_agent(dir.path(), client, Mode::Auto);
+        run.handle.commands.send(Command::Send("make a clock".into())).unwrap();
+        let (log, _) = until_end(&run, Decision::Approve);
+        let lines = trajectory_of(&run);
+        let told: Vec<&Value> = of_kind(&lines, "intervention").into_iter().filter(|line| line["kind"] == "scratch_files").collect();
+        assert_eq!(told.len(), 1, "{log:?}");
+        assert_eq!(told[0]["files"], json!(["Clock/_probe/Try.cs", "Clock/tools/compose.py"]));
+    }
+
+    #[test]
+    fn a_source_is_a_projects_where_its_build_takes_it_in_by_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        for folder in ["app/src", "app/_try", "svc", "plain"] {
+            std::fs::create_dir_all(work.join(folder)).unwrap();
+        }
+        std::fs::write(work.join("app/App.csproj"), "<Project/>").unwrap();
+        std::fs::write(work.join("svc/go.mod"), "module svc").unwrap();
+        let own = |path: &str| source_of_a_project(work, &work.join(path));
+        for path in ["app/App.csproj", "app/src/Theme.cs", "app/src/Template.cs", "app/Pages/_Layout.cshtml", "svc/main.go", "svc/go.mod"] {
+            assert!(own(path), "{path}");
+        }
+        for path in ["app/_try/Program.cs", "app/src/tmp_look.cs", "app/src/_Look.cs", "app/tools/compose.py", "svc/Main.cs", "plain/main.go", "plain/shot.png"] {
+            assert!(!own(path), "{path}");
+        }
+        // (a project above the workspace says nothing of what is in it)
+        assert!(!source_of_a_project(&work.join("app/src"), &work.join("app/src/Theme.cs")));
     }
 
     /// The answer names the bundled directory, including files that no entry page imports.
