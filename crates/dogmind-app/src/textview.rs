@@ -146,6 +146,8 @@ struct Host {
     unlocked: Cell<bool>,
     /// A plain text, by EM_SETTEXTMODE: what is pasted into it is its words, and no table or face of where they were.
     plain: Cell<bool>,
+    /// The rectangle the text services last laid the text out in.
+    laid_out: Cell<Option<RECT>>,
     /// What the fades are drawn with, and the page's colour they are of. Of the target, and goes with it.
     fade_stops: std::cell::RefCell<Option<(u32, windows::Win32::Graphics::Direct2D::ID2D1GradientStopCollection)>>,
     /// The window's element in UI Automation, once it is asked for: what a screen reader reads (`access`).
@@ -269,6 +271,7 @@ impl Host {
             document: Cell::new(std::ptr::null_mut()),
             unlocked: Cell::new(false),
             plain: Cell::new(false),
+            laid_out: Cell::new(None),
             fade_stops: std::cell::RefCell::new(None),
             access: std::cell::RefCell::new(None),
             name: Cell::new("Conversation"),
@@ -381,11 +384,35 @@ impl Host {
     }
 
     /// The text's rectangle has changed: the services are told, and activated in place again over it, which is what they lay out from.
+    ///
+    /// Activated, they lay out all of the text anew, whatever has changed and if nothing has: 140 ms for a conversation of 150,000 characters, twice for each line the composer gained or
+    /// lost. A new height moves no line: it reaches them with the next drawing, which is given the rectangle, and one pixel is drawn for that (0.7 ms).
     unsafe fn rect_changed(&self) {
+        let rect = self.text_rect();
+        let as_wide = |was: &RECT| (was.left, was.top, was.right) == (rect.left, rect.top, rect.right) && was.bottom > was.top && rect.bottom > rect.top;
+        if let Some(was) = self.laid_out.get().filter(as_wide) {
+            if was.bottom == rect.bottom {
+                return;
+            }
+            self.bits_changed(CLIENTRECTCHANGE);
+            let device = GetDC(self.window);
+            let drawn = self.text_of(device, RECT { right: rect.left + 1, bottom: rect.top + 1, ..rect }).is_some();
+            ReleaseDC(self.window, device);
+            if drawn {
+                self.laid_out.set(Some(rect));
+                return;
+            }
+        }
+        self.lay_out();
+    }
+
+    /// All of the text laid out anew in its rectangle.
+    unsafe fn lay_out(&self) {
         self.bits_changed(CLIENTRECTCHANGE);
         let activate: unsafe extern "system" fn(*mut c_void, *const RECT) -> i32 = self.slot(slot::IN_PLACE_ACTIVATE);
         let rect = self.text_rect();
         activate(self.services.get(), &rect);
+        self.laid_out.set(Some(rect));
     }
 
     /// A part to be drawn again once the window draws: added to what is missed already.
@@ -474,6 +501,7 @@ impl Host {
         let activate: unsafe extern "system" fn(*mut c_void, *const RECT) -> i32 = self.slot(slot::IN_PLACE_ACTIVATE);
         let rect = self.text_rect();
         activate(services, &rect);
+        self.laid_out.set(Some(rect));
         true
     }
 
@@ -1285,7 +1313,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         WM_DPICHANGED_AFTERPARENT => {
             // (laid out again at the new size of things, as when the rect changes: drawing reads the DPI each time, and the layout did not)
             if !host.services.get().is_null() {
-                host.rect_changed();
+                host.lay_out();
             }
             InvalidateRect(window, std::ptr::null(), 0);
             return 0;
@@ -2283,6 +2311,47 @@ mod tests {
             for window in [from, plain, rich] {
                 DestroyWindow(window);
             }
+        }
+    }
+
+    #[test]
+    fn a_view_made_taller_or_lower_has_its_text_where_a_whole_layout_would() {
+        unsafe {
+            register(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()));
+            let (class, title) = (crate::paint::wide(CLASS), crate::paint::wide(""));
+            let window = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_POPUP | ES_MULTILINE | ES_READONLY | WS_VSCROLL, 0, 0, 700, 600, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let words = crate::paint::wide(&"a line of the text that is wrapped where its column ends, 折り返される行 \r".repeat(200));
+            SendMessageW(window, 0xC2, 0, words.as_ptr() as LPARAM);
+            let host = host_of(window).unwrap();
+            let scroll_to = |y: i32| SendMessageW(window, WM_USER + 222, 0, [0i32, y].as_ptr() as LPARAM); // EM_SETSCROLLPOS
+            let places = || {
+                let mut places = vec![];
+                for at in [0isize, 500, 3000, 9000] {
+                    let mut place = [0i32; 2];
+                    SendMessageW(window, WM_USER + 38, place.as_mut_ptr() as WPARAM, at); // EM_POSFROMCHAR
+                    places.push(place);
+                }
+                let call: unsafe extern "system" fn(*mut c_void, *mut i32, *mut i32, *mut i32, *mut i32, *mut i32) -> i32 = host.slot(slot::GET_VSCROLL);
+                let mut bar = [0i32; 5];
+                call(host.services.get(), &mut bar[0], &mut bar[1], &mut bar[2], &mut bar[3], &mut bar[4]);
+                (places, bar)
+            };
+            let set = |right: i32, bottom: i32| {
+                let area = RECT { left: 20, top: 0, right, bottom };
+                SendMessageW(window, EM_SETRECT, 0, std::ptr::addr_of!(area) as LPARAM)
+            };
+            set(500, 600);
+            // (the width too, the last time: laid out anew, by the same way as ever)
+            for (right, bottom) in [(500, 400), (500, 560), (500, 120), (400, 300)] {
+                set(right, bottom);
+                scroll_to(1500);
+                let given = places();
+                assert_eq!(given.1[3], bottom, "the page is as tall as the view");
+                host.lay_out();
+                scroll_to(1500);
+                assert_eq!(given, places(), "{right} {bottom}");
+            }
+            DestroyWindow(window);
         }
     }
 
