@@ -72,6 +72,7 @@ pub mod tools;
 pub mod trajectory;
 pub mod trajectory_report;
 pub mod web;
+pub(crate) mod slides;
 pub(crate) mod word;
 #[cfg(windows)]
 pub mod workspace_grants;

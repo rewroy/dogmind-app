@@ -1,7 +1,7 @@
-//! The text of a document that is no text file, for `read_file`: a PDF, a Word document, an Excel workbook. It is made into lines that are then read, numbered and
+//! The text of a document that is no text file, for `read_file`: a PDF, a Word document, an Excel workbook, a PowerPoint presentation. It is made into lines that are then read, numbered and
 //! outlined as a file's are (`tools::read_file`), with a heading for each page, sheet or section, and a line above them that says what was taken from what.
 //!
-//! A document may be anyone's. Word's and Excel's are zips of XML, or streams of records from before 2007, read here with every size bounded (`word`, `office`, `old_office`). A PDF is a language of its own, and what reads it is
+//! A document may be anyone's. Office's are zips of XML, or Word's and Excel's from before 2007 streams of records, read here with every size bounded (`word`, `office`, `slides`, `old_office`). A PDF is a language of its own, and what reads it is
 //! the Python that comes with the app, in the sandbox with no network, given a copy it cannot change: a file made to break its reader breaks that and nothing else.
 
 use std::collections::VecDeque;
@@ -28,6 +28,7 @@ pub enum Kind {
     Pdf,
     Word,
     Excel,
+    Slides,
     /// Word's or Excel's from before 2007, or a newer one that a password locks: which, is told when it is read.
     Old,
 }
@@ -42,7 +43,8 @@ pub fn kind_of(path: &Path, bytes: &[u8]) -> Option<Kind> {
         return Some(Kind::Pdf);
     }
     if bytes.starts_with(b"PK\x03\x04") {
-        return if word { Some(Kind::Word) } else { excel.then_some(Kind::Excel) };
+        let slides = matches!(extension.as_str(), "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm");
+        return if word { Some(Kind::Word) } else if slides { Some(Kind::Slides) } else { excel.then_some(Kind::Excel) };
     }
     let old = bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
     (old && (word || excel)).then_some(Kind::Old)
@@ -97,6 +99,18 @@ pub fn text_of(path: &Path, bytes: &[u8], kind: Kind, hash: &str, cancel: &Atomi
         Kind::Excel => {
             let (text, sheets) = crate::office::workbook_text(bytes, MOST_TEXT, cancel).map_err(|error| format!("{name}: {error}"))?;
             (about_workbook(sheets), text, true)
+        }
+        Kind::Slides => {
+            let read = crate::slides::text_of(bytes, MOST_TEXT, cancel).map_err(|error| format!("{name}: {error}"))?;
+            let mut about = format!("text of a PowerPoint presentation, {} {}; pictures, colours and movement are not in it", read.slides, if read.slides == 1 { "slide" } else { "slides" });
+            about.push_str(&match read.faults {
+                0 => "; nothing looks wrong with its layout, by an estimate".to_string(),
+                faults => format!("; {faults} (layout: ...) {} of what looks wrong, by an estimate", if faults == 1 { "line" } else { "lines" }),
+            });
+            if read.cut {
+                about.push_str("; TOO LONG TO BE READ WHOLE: its last slides are missing");
+            }
+            (about, read.text, true)
         }
         Kind::Pdf => {
             let (said, ended) = run_reader(bytes, hash, cancel)?;
@@ -265,8 +279,8 @@ mod tests {
     fn a_document_is_told_by_what_it_holds_and_its_name() {
         let kind = |name: &str, bytes: &[u8]| kind_of(Path::new(name), bytes);
         let old = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
-        assert_eq!([kind("a.PDF", b"\r\n%PDF-1.7"), kind("a", b"%PDF-1.4"), kind("a.docx", b"PK\x03\x04"), kind("a.XLSM", b"PK\x03\x04"), kind("a.xls", &old), kind("a.docx", &old)],
-                   [Some(Kind::Pdf), Some(Kind::Pdf), Some(Kind::Word), Some(Kind::Excel), Some(Kind::Old), Some(Kind::Old)]);
+        assert_eq!([kind("a.PDF", b"\r\n%PDF-1.7"), kind("a", b"%PDF-1.4"), kind("a.docx", b"PK\x03\x04"), kind("a.XLSM", b"PK\x03\x04"), kind("a.pptx", b"PK\x03\x04"), kind("a.xls", &old), kind("a.docx", &old)],
+                   [Some(Kind::Pdf), Some(Kind::Pdf), Some(Kind::Word), Some(Kind::Excel), Some(Kind::Slides), Some(Kind::Old), Some(Kind::Old)]);
         for (name, bytes) in [("a.zip", &b"PK\x03\x04"[..]), ("a.txt", b"about %PDF-1.7"), ("a.docx", b"plain words"), ("a.msi", &old)] {
             assert_eq!(kind(name, bytes), None, "{name}");
         }

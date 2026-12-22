@@ -184,7 +184,7 @@ pub fn schemas() -> Value {
             "path": {"type": "string"},
             "recursive": {"type": "boolean", "description": "Skips node_modules, .venv and the like."}
         }), &[]),
-        function("read_file", "Read a text file, or the text of a PDF, Word or Excel file, as numbered lines, or see a picture where this model can be shown one.", json!({
+        function("read_file", "Read a text file, or the text of a PDF, Word, Excel or PowerPoint file, as numbered lines, or see a picture where this model can be shown one.", json!({
             "path": {"type": "string"},
             "start_line": {"type": "integer", "description": "1-based. -N starts N lines from the end."},
             "limit": {"type": "integer", "description": "Lines. Default and max 2000."}
@@ -1505,7 +1505,7 @@ impl Workbench {
             }
             // (what it was shown of a document is the text taken from it, and the file is no text, but for a PDF written by hand)
             if crate::documents::kind_of(&path, &before).is_some() && std::str::from_utf8(&before).is_err() {
-                return Err(format!("{given} is a document, and text written there would ruin it: make the new one with a program (Python has docx, openpyxl), or write a text file of another name. Nothing was written"));
+                return Err(format!("{given} is a document, and text written there would ruin it: make the new one with a program (Python has docx, openpyxl, pptx), or write a text file of another name. Nothing was written"));
             }
             // Written whole, it takes the place of all of it: what the conversation has not been shown of it would go without a word.
             let total = file_text(&before).0.lines().count();
@@ -6675,7 +6675,7 @@ mod tests {
         for gone in ["spreadsheet", "queries", "`del` not", "risk_level", "expected_files", "if_exists", "allow_empty_file"] {
             assert!(!text.contains(gone), "{gone}");
         }
-        assert!(text.contains("the text of a PDF, Word or Excel file") && text.contains("see a picture") && text.contains("append=true"));
+        assert!(text.contains("the text of a PDF, Word, Excel or PowerPoint file") && text.contains("see a picture") && text.contains("append=true"));
     }
 
     #[test]

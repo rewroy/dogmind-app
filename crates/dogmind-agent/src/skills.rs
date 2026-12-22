@@ -19,6 +19,9 @@ const MAX_DESCRIPTION: usize = 160;
 /// Under a project and under the home alike. Claude's and the shared form come first, then Codex's, then Dogmind's own.
 const FOLDERS: [&str; 4] = [".claude/skills", ".agents/skills", ".codex/skills", ".dogmind/skills"];
 const MODERN_WEB_GUIDANCE: &str = include_str!("../../../assets/skills/modern-web-guidance/SKILL.md");
+/// How slides are made with the Python that comes with the app, and checked by reading them.
+/// Its name is not `pptx`: a skill of that name that Claude's apps put in the home goes before one of this app's, and begins by installing packages that are not here.
+const POWERPOINT: &str = include_str!("../../../assets/skills/powerpoint/SKILL.md");
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Skill {
@@ -278,7 +281,9 @@ pub fn discover(workspace: &Path, home: Option<&Path>) -> Vec<Skill> {
             walk(&folder, 0, "user", &folder, &mut found);
         }
     }
-    found.extend(parse_skill(MODERN_WEB_GUIDANCE, PathBuf::new(), "builtin", Some(MODERN_WEB_GUIDANCE)));
+    for text in [MODERN_WEB_GUIDANCE, POWERPOINT] {
+        found.extend(parse_skill(text, PathBuf::new(), "builtin", Some(text)));
+    }
     found
 }
 
@@ -582,12 +587,24 @@ mod tests {
         assert!(skill.for_the_person && skill.needs_what_is_not_here(&[]).is_none());
         let body = instructions(skill).unwrap();
         assert!(body.contains("modern-web-guidance@1.0.1 search") && body.contains("DISABLE_TELEMETRY"));
-        assert!(without(skills, &[name.into()]).is_empty());
+        assert!(without(skills, &[name.into(), "powerpoint".into()]).is_empty());
 
         write(&dir.path().join(".dogmind/skills/modern-web-guidance"), "---\ndescription: project guidance\n---\nProject instructions.");
         let skills = discover(dir.path(), None);
         assert_eq!(the_model_may_start(&skills)[0].scope, "project");
         assert_eq!(one_each(skills)[0].scope, "project");
+    }
+
+    #[test]
+    fn the_skill_for_slides_is_offered_before_one_for_other_tools() {
+        let dir = crate::in_container::tempdir().unwrap();
+        write(&dir.path().join(".claude/skills/pptx"), "---\nname: pptx\ndescription: Use this skill any time a .pptx file is involved.\n---\nb");
+        let skills = discover(dir.path(), None);
+        let section = prompt_section(&skills, &[]);
+        let at = |words: &str| section.find(words).unwrap_or_else(|| panic!("{words}: {section}"));
+        assert!(at("- powerpoint: To make or change a PowerPoint file") < at("- pptx:") && section.contains("it needs nothing installed.\n"), "{section}");
+        let body = instructions(skills.iter().find(|skill| skill.name == "powerpoint").unwrap()).unwrap();
+        assert!(body.contains("from pptx import Presentation") && body.contains("(layout: ...)"));
     }
 
     #[test]
@@ -617,16 +634,16 @@ mod tests {
         let skills = discover(&work, Some(&home));
         let scope_of = |chosen: &[&Skill], name: &str| chosen.iter().find(|skill| skill.name == name).unwrap().scope;
         let model = the_model_may_start(&skills);
-        assert_eq!(model.len(), 4, "{model:?}");
+        assert_eq!(model.len(), 5, "{model:?}");
         assert_eq!((scope_of(&model, "pdf"), scope_of(&model, "csv"), scope_of(&model, "both")), ("user", "project", "project"));
         let section = prompt_section(&skills, &[]);
         assert!(section.contains("- pdf: from the home, for the model") && section.contains("- csv: from the project, for the model") && section.contains("- both: from the project"), "{section}");
         assert!(!section.contains("from the project, for the person") && !section.contains("from the home, for the person") && !section.contains("from the home\n"), "{section}");
         let listed = listing(&skills);
-        assert_eq!(listed.lines().count(), 4, "{listed}");
+        assert_eq!(listed.lines().count(), 5, "{listed}");
         let person = one_each(skills);
         let scope_of = |name: &str| person.iter().find(|skill| skill.name == name).unwrap().scope;
-        assert_eq!(person.len(), 4);
+        assert_eq!(person.len(), 5);
         assert_eq!((scope_of("pdf"), scope_of("csv"), scope_of("both")), ("project", "user", "project"));
         assert!(person.iter().all(|skill| skill.for_the_person));
     }
@@ -683,12 +700,12 @@ mod tests {
         write(&dir.path().join(".claude/skills/pdf"), "---\nname: PDF\ndescription: d\n---\nb");
         write(&dir.path().join(".claude/skills/xlsx"), "---\nname: xlsx\ndescription: d\n---\nb");
         let left = without(discover(dir.path(), None), &["pdf".to_string()]);
-        assert_eq!(left.iter().map(|skill| skill.name.as_str()).collect::<Vec<_>>(), ["xlsx", "modern-web-guidance"]);
+        assert_eq!(left.iter().map(|skill| skill.name.as_str()).collect::<Vec<_>>(), ["xlsx", "modern-web-guidance", "powerpoint"]);
         // (both of a name in the project and in the home go: it is one skill to them)
         let home = dir.path().join("me");
         write(&home.join(".claude/skills/pdf"), "---\nname: pdf\ndescription: d\n---\nb");
         assert!(without(discover(dir.path(), Some(&home)), &["pdf".to_string()]).iter().all(|skill| !skill.name.eq_ignore_ascii_case("pdf")));
-        assert_eq!(without(discover(dir.path(), None), &[]).len(), 3);
+        assert_eq!(without(discover(dir.path(), None), &[]).len(), 4);
     }
 
     #[test]
