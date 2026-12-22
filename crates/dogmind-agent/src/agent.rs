@@ -199,6 +199,8 @@ pub enum Command {
     SetSecrets(Vec<PathBuf>),
     /// Have a local engine read what every new session begins with, before the first message needs it.
     WarmPrefix,
+    /// Have it read the conversation as it stands, while the person writes the next message. A conversation it has just been asked to read is not read again.
+    WarmConversation,
     /// The provider to use from now on, its model and its context (0: not known yet).
     Provider(Arc<dyn Provider>, String, u64),
     /// How this agent waits for a server that restarts or stays away, from now on (a test shortens them for its own agent alone).
@@ -1414,7 +1416,14 @@ struct Agent {
     program_calls: Vec<crate::message::ToolCall>,
     /// What the last warm-up sent, for the conversation that begins next (see [`Agent::ensure_session`]).
     warmed: Option<Warmed>,
+    /// How many messages the conversation had when it was last read ahead: nothing is new to the server until there are others.
+    read_ahead: Option<usize>,
+    /// What came while a conversation was read ahead, to be done before anything that comes later.
+    held: std::collections::VecDeque<Command>,
 }
+
+/// How often a conversation being read ahead looks for what the person does meanwhile.
+const READ_AHEAD_LOOK: Duration = Duration::from_millis(20);
 
 /// The prefix a warm-up had the engine read: its folder, its system prompt, its tools, and the skills they were made with.
 struct Warmed {
@@ -1680,6 +1689,8 @@ impl Agent {
             program: None,
             program_calls: Vec::new(),
             warmed: None,
+            read_ahead: None,
+            held: Default::default(),
         }
     }
 
@@ -1695,11 +1706,11 @@ impl Agent {
         self.emit(Event::Failed(error));
     }
 
-    fn run(&mut self, inbox: Receiver<Command>) {
+    fn run(&mut self, mut inbox: Receiver<Command>) {
         use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
         loop {
             // What the person sent comes before anything that woke the session.
-            let command = match inbox.try_recv() {
+            let command = match self.held.pop_front().map_or_else(|| inbox.try_recv(), Ok) {
                 Ok(command) => command,
                 Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => {
@@ -1725,6 +1736,7 @@ impl Agent {
                     crate::page_check::engine_on_this_machine(provider.on_this_machine());
                     self.provider = Some(provider);
                     self.server_answered = false;
+                    self.read_ahead = None;
                     // (a wait for the server there was is a wait for another one)
                     if self.background.cancel_server_waits() {
                         self.tell_waiting();
@@ -1774,6 +1786,7 @@ impl Agent {
                 Command::SetCodeMode(on) => self.set_code_mode(on),
                 Command::NewSession(workspace) => self.new_session(workspace),
                 Command::WarmPrefix => self.warm_prefix(),
+                Command::WarmConversation => self.warm_conversation(&mut inbox),
                 Command::Resume(path) => self.resume(&path),
                 Command::Compact => {
                     self.cancel.store(false, Ordering::Relaxed);
@@ -2102,6 +2115,7 @@ impl Agent {
 
     fn resume(&mut self, path: &Path) {
         self.server_answered = false;
+        self.read_ahead = None;
         // (nothing is opened until the key is: a plain session too, as what the person sees of the conversations is all or none)
         if self.policy.is_locked() {
             return self.failed(crate::conversation_key::LOCKED.to_string());
@@ -2332,6 +2346,77 @@ impl Agent {
         self.server_answered |= answered;
         if answered {
             self.cancel.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// The conversation read by the server now, for the message being written to go on from: a server that has been restarted, or has answered others since,
+    /// reads all of it again, and the person waited for that after sending (17 times in two weeks of sessions, 914 s in all, 179 s the longest).
+    /// It is sent as it stands, with no message made up after it, and as a request the conversation goes on from: Straydog keeps its state where the last
+    /// generation prompt begins, which is then the place the next message begins, and keeps none there for a request that says `checkpoint: false`.
+    /// A message sent meanwhile waits for it, as it would have to read the same. Anything else the person does ends it: the server has kept what it read.
+    fn warm_conversation(&mut self, inbox: &mut Receiver<Command>) {
+        use std::sync::mpsc::RecvTimeoutError;
+        let Some(provider) = self.provider.clone() else { return };
+        if self.messages.is_empty() || self.read_ahead == Some(self.messages.len()) || !provider.idle() {
+            return;
+        }
+        let req_id = self.traj.request_id();
+        let folder = self.picture_folder();
+        let request = Request { model: &self.model, messages: &self.messages, tools: Some(&self.tool_schemas), effort: self.effort.as_deref(), images: folder.as_deref(), japanese_letters: false, request_id: Some(&req_id) };
+        self.cancel.store(false, Ordering::Relaxed);
+        let (ended, message_waits) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut answered = false;
+        let mut clock = Clock::start();
+        let (streamed, came) = std::thread::scope(|scope| {
+            let (cancel, ended, message_waits) = (&self.cancel, &ended, &message_waits);
+            let watch = scope.spawn(move || {
+                let mut came = Vec::new();
+                while !ended.load(Ordering::Relaxed) {
+                    match inbox.recv_timeout(READ_AHEAD_LOOK) {
+                        Ok(command) => {
+                            let goes_on_from_it = matches!(command, Command::Send(_) | Command::SendWith(..));
+                            // (the window asks again while the person writes on)
+                            if matches!(command, Command::WarmConversation) {
+                                continue;
+                            }
+                            came.push(command);
+                            if !goes_on_from_it {
+                                cancel.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            message_waits.store(true, Ordering::Relaxed);
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => {
+                            cancel.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                came
+            });
+            let streamed = provider.stream(&request, cancel, &mut |delta| {
+                if let Delta::Prefill(done, total) = delta {
+                    // (nobody waits for it until a message has been sent)
+                    if message_waits.load(Ordering::Relaxed) {
+                        self.emit(Event::Reading { done, total });
+                    }
+                    return;
+                }
+                clock.word();
+                answered = true;
+                cancel.store(true, Ordering::Relaxed);
+            });
+            ended.store(true, Ordering::Relaxed);
+            (streamed, watch.join().unwrap_or_default())
+        });
+        self.held.extend(came);
+        self.cancel.store(false, Ordering::Relaxed);
+        self.traced("warm", &req_id, &clock, &streamed);
+        self.server_answered |= answered;
+        // (one that was cut short is worth asking for again; one the server refused is not)
+        if answered || !matches!(streamed, Err(LlmError::Cancelled)) {
+            self.read_ahead = Some(self.messages.len());
         }
     }
 
@@ -7526,6 +7611,8 @@ mod tests {
         streams: bool,
         /// An answer's words come in pieces of five characters, as a stream's do.
         streams_text: bool,
+        /// While set, a request is told of as being read, and not answered.
+        reading: AtomicBool,
     }
 
     impl Scripted {
@@ -7540,6 +7627,13 @@ mod tests {
     impl llm::Provider for Scripted {
         fn stream(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<llm::Completion, LlmError> {
             self.seen.lock().unwrap().push((request.messages.to_vec(), request.tools.cloned().unwrap_or(Value::Null)));
+            while self.reading.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(LlmError::Cancelled);
+                }
+                on(Delta::Prefill(1, 2));
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let step = self.steps.lock().unwrap().pop_front();
             let answer = match step {
                 Some(step) => step(cancel),
@@ -7818,6 +7912,110 @@ Body").unwrap();
         assert!(cut.load(Ordering::Relaxed), "the warm-up ended by Stop, and the message came after it");
         assert!(!cancelled, "the flag is the warm-up's to have ended by: the turn clears it as it begins");
         assert_eq!(provider.requests(), 2);
+    }
+
+    fn until_asked(provider: &Scripted, requests: usize) {
+        for _ in 0..4000 {
+            if provider.requests() >= requests {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("request {requests} was never made");
+    }
+
+    /// Nothing is made up after the conversation: a server whose state cannot go back would have kept it past the place the next message begins.
+    #[test]
+    fn a_conversation_is_read_ahead_as_it_stands_once_and_the_next_message_goes_on_from_it() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (run, provider) = scripted_as(dir.path(), Scripted { steps: Mutex::new(vec![says("one"), says("x"), says("two"), says("x")].into()), streams_text: true, ..Scripted::default() }, Mode::Default);
+        run.handle.commands.send(Command::WarmConversation).unwrap();
+        run.handle.commands.send(Command::Send("first".into())).unwrap();
+        until_end(&run, Decision::Approve);
+        assert_eq!(provider.requests(), 1, "a conversation with nothing in it has nothing to read");
+        for _ in 0..3 {
+            run.handle.commands.send(Command::WarmConversation).unwrap();
+        }
+        run.handle.commands.send(Command::Send("second".into())).unwrap();
+        let (_, cancelled) = until_end(&run, Decision::Approve);
+        assert!(!cancelled);
+        assert_eq!(provider.requests(), 3, "read ahead once, however often it is asked for");
+        let said = |at: usize| -> Vec<(String, Option<String>)> { provider.messages(at).into_iter().map(|message| (message.role, message.content)).collect() };
+        let (ahead, turn) = (said(1), said(2));
+        assert_eq!(ahead.last().unwrap(), &("assistant".to_string(), Some("one".to_string())), "it ends with the last answer");
+        assert_eq!(turn[..ahead.len()], ahead[..], "the message's request begins with all of it");
+        assert_eq!(turn.len(), ahead.len() + 2, "and nothing of the reading joined the conversation");
+        {
+            let seen = provider.seen.lock().unwrap();
+            assert_eq!(seen[1].1, seen[2].1, "with the same tools");
+        }
+        run.handle.commands.send(Command::WarmConversation).unwrap();
+        until_asked(&provider, 4);
+        assert_eq!(said(3).last().unwrap().1.as_deref(), Some("two"), "there is more to read after another turn");
+    }
+
+    #[test]
+    fn a_conversation_is_not_read_ahead_on_a_server_that_answers_someone_else() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (run, provider) = scripted_as(dir.path(), Scripted { steps: Mutex::new(vec![says("one"), says("two")].into()), busy: true, ..Scripted::default() }, Mode::Default);
+        run.handle.commands.send(Command::Send("first".into())).unwrap();
+        until_end(&run, Decision::Approve);
+        run.handle.commands.send(Command::WarmConversation).unwrap();
+        run.handle.commands.send(Command::Send("second".into())).unwrap();
+        until_end(&run, Decision::Approve);
+        assert_eq!(provider.requests(), 2);
+    }
+
+    #[test]
+    fn a_message_sent_while_the_conversation_is_read_ahead_waits_for_it_and_is_told_how_far_it_is() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (run, provider) = scripted(dir.path(), vec![says("one"), says("x"), says("two")], Mode::Default);
+        run.handle.commands.send(Command::Send("first".into())).unwrap();
+        until_end(&run, Decision::Approve);
+        provider.reading.store(true, Ordering::Relaxed);
+        run.handle.commands.send(Command::WarmConversation).unwrap();
+        until_asked(&provider, 2);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!run.events.try_iter().any(|event| matches!(event, Event::Reading { .. })), "nobody waits for it yet");
+        run.handle.commands.send(Command::Send("second".into())).unwrap();
+        loop {
+            if let Event::Reading { done, total } = run.events.recv_timeout(Duration::from_secs(20)).expect("how far it is") {
+                assert_eq!((done, total), (1, 2));
+                break;
+            }
+        }
+        assert_eq!(provider.requests(), 2, "the message waits");
+        provider.reading.store(false, Ordering::Relaxed);
+        let (log, cancelled) = until_end(&run, Decision::Approve);
+        assert!(!cancelled && !log.iter().any(|line| line.starts_with("failed:")), "{log:?}");
+        assert_eq!(provider.requests(), 3);
+    }
+
+    /// Opening another conversation, or anything else, does not wait for minutes of reading; what came is done in its order.
+    #[test]
+    fn what_is_no_message_ends_the_reading_ahead_and_is_done_at_once() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (run, provider) = scripted(dir.path(), vec![says("one"), says("two")], Mode::Default);
+        run.handle.commands.send(Command::Send("first".into())).unwrap();
+        until_end(&run, Decision::Approve);
+        provider.reading.store(true, Ordering::Relaxed);
+        run.handle.commands.send(Command::WarmConversation).unwrap();
+        until_asked(&provider, 2);
+        run.handle.commands.send(Command::ListTurns).unwrap();
+        loop {
+            if matches!(run.events.recv_timeout(Duration::from_secs(20)).expect("the turns, while the server would read on"), Event::Turns(_)) {
+                break;
+            }
+        }
+        // One cut short is asked for again.
+        run.handle.commands.send(Command::WarmConversation).unwrap();
+        until_asked(&provider, 3);
+        run.handle.commands.send(Command::NewSession(dir.path().to_path_buf())).unwrap();
+        run.handle.commands.send(Command::Send("elsewhere".into())).unwrap();
+        provider.reading.store(false, Ordering::Relaxed);
+        let (_, cancelled) = until_end(&run, Decision::Approve);
+        assert!(!cancelled, "the message after it is not ended with it");
+        assert!(!provider.messages(3).iter().any(|message| user_text(message) == "first"), "and it went to the new conversation");
     }
 
     #[test]

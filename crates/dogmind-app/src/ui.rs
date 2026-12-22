@@ -1378,6 +1378,16 @@ fn warms_on_connect(straydog: bool, nothing_waits: bool) -> bool {
     straydog && nothing_waits
 }
 
+/// How long after asking for a conversation to be read ahead it is asked for again while the person writes on: a server that was busy, or still loading, may be free by then.
+/// (The agent reads a conversation once, however often it is asked.)
+const READ_AHEAD_ASKED_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether what the person writes has the open conversation read ahead: `ready` is a connected Straydog with nothing at work or waiting to go. `asked`: how long ago it was
+/// last asked for in this conversation. Never when a conversation is only opened, which would have the GPU read each one the person looks through.
+fn reads_ahead(ready: bool, asked: Option<std::time::Duration>) -> bool {
+    ready && asked.map_or(true, |ago| ago >= READ_AHEAD_ASKED_AGAIN)
+}
+
 /// What the dog says on an empty chat, one to each new chat. In English whatever the display language: it is the dog's own voice, not a label.
 const GREETINGS: [&str; 8] = [
     "What are we sniffing out today?",
@@ -2733,6 +2743,8 @@ struct App {
     restoring_draft: bool,
     /// When a key last went to the composer.
     composer_typed_at: Option<std::time::Instant>,
+    /// When the open conversation was last asked to be read ahead ([`reads_ahead`]).
+    read_ahead_asked: Option<std::time::Instant>,
     // Pictures.
     attach_button: HWND,
     /// What goes with the next message, and the windows that show it.
@@ -12989,6 +13001,7 @@ impl App {
         self.totals = SessionUsage::default();
         self.rate = None;
         self.current_session = Some(path.clone());
+        self.read_ahead_asked = None;
         let _ = self.agent.commands.send(Command::Resume(path));
         self.set_panel(Panel::Chat);
         InvalidateRect(self.side, std::ptr::null(), 0);
@@ -13002,6 +13015,7 @@ impl App {
         let _ = free.commands.send(Command::Quit);
         self.events = parked.events;
         self.current_session = parked.path;
+        self.read_ahead_asked = None;
         self.workspace = parked.workspace;
         self.preview_follows_workspace();
         self.session_title = parked.title;
@@ -14391,6 +14405,26 @@ impl App {
         if starts_the_engine(self.engine_waits, self.setup_holds_off_the_engine(), self.engine_failed_at.map(|at| at.elapsed())) {
             self.connect();
         }
+        self.read_ahead();
+    }
+
+    /// Whether the composer holds the beginning of a message.
+    unsafe fn writes_a_message(&self) -> bool {
+        let text = get_text(self.composer);
+        !text.trim().is_empty() && !text.trim_start().starts_with('/')
+    }
+
+    fn can_read_ahead(&self) -> bool {
+        let ready = self.connected && !self.running && !self.server_checking && self.current_session.is_some() && warms_on_connect(self.straydog, self.queued.is_empty());
+        reads_ahead(ready, self.read_ahead_asked.map(|at| at.elapsed()))
+    }
+
+    /// The open conversation is read by the server while its next message is written.
+    fn read_ahead(&mut self) {
+        if self.can_read_ahead() {
+            self.read_ahead_asked = Some(std::time::Instant::now());
+            let _ = self.agent.commands.send(Command::WarmConversation);
+        }
     }
 
     /// Starts using the active provider: stops what the last one needed and connects on another thread.
@@ -14734,6 +14768,7 @@ impl App {
         self.timeline_will_ask(&out.card);
         self.running = true;
         self.stop_asked = false;
+        self.read_ahead_asked = None;
         self.update_buttons();
         let _ = self.agent.commands.send(send_command(out));
     }
@@ -15924,6 +15959,11 @@ impl App {
                 // (the agent looks for itself whether its session has begun: words on the page here may be only an earlier failure)
                 if warms_on_connect(straydog, self.queued.is_empty()) {
                     let _ = self.agent.commands.send(Command::WarmPrefix);
+                }
+                // (what is written started the engine, or was written while it was away: the conversation it is for is read now)
+                self.read_ahead_asked = None;
+                if self.writes_a_message() {
+                    self.read_ahead();
                 }
                 self.dispatch_queued_now();
             }
@@ -18972,7 +19012,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     app.composer_grow();
                     app.update_send_enabled();
                     // (a command is no message, and has no use for the GPU)
-                    if app.engine_waits && !app.restoring_draft && !get_text(app.composer).trim().is_empty() && !get_text(app.composer).trim_start().starts_with('/') {
+                    if (app.engine_waits || app.can_read_ahead()) && !app.restoring_draft && app.writes_a_message() {
                         app.message_begun();
                     }
                 }
@@ -20943,6 +20983,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             last_connect_error: String::new(),
             restoring_draft: false,
             composer_typed_at: None,
+            read_ahead_asked: None,
             attach_button: make_button(window, ID_ATTACH, "paperclip", ButtonKind::Icon, theme::surface()),
             attachments: Vec::new(),
             shown_plain: None,
@@ -22268,6 +22309,15 @@ mod tests {
         assert!(warms_on_connect(true, true));
         assert!(!warms_on_connect(true, false), "the message's own request reads it, once");
         assert!(!warms_on_connect(false, true), "a server that is not Straydog keeps prompts its own way, if at all");
+    }
+
+    #[test]
+    fn a_conversation_is_read_ahead_as_its_message_is_begun_and_not_at_every_key() {
+        let second = std::time::Duration::from_secs(1);
+        assert!(reads_ahead(true, None), "the first key");
+        assert!(!reads_ahead(true, Some(second)), "the next one");
+        assert!(reads_ahead(true, Some(READ_AHEAD_ASKED_AGAIN)), "a server that was busy may be free");
+        assert!(!reads_ahead(false, None) && !reads_ahead(false, Some(READ_AHEAD_ASKED_AGAIN)), "nothing to ask, or work under way");
     }
 
     #[test]
