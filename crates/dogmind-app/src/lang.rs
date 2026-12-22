@@ -629,7 +629,7 @@ const JA: &[(&str, &str)] = &[
     ("{0} min", "{0} 分"),
     ("running for {0}", "実行中 {0}"),
     ("goes on in {0}", "再開まで {0}"),
-    ("It runs with what \"When to ask\" is set to at the time. What needs your approval waits for you.", "実行するときの「確認のタイミング」の設定に従います。承認が要るものは、あなたを待ちます。"),
+    ("It runs in Auto, whatever \"When to ask\" is set to. What Auto still asks about, such as a command that needs the network, waits for you.", "「確認のタイミング」の設定にかかわらず「自動」で実行します。ネットワークを使うコマンドなど、「自動」でも確認するものは、あなたを待ちます。"),
     ("Press again to delete", "もう一度押すと削除"),
     ("There can be {0} tasks. Delete one first.", "タスクは {0} 個までです。先にどれかを削除してください。"),
     ("Write what the task is to do.", "タスクにやらせることを書いてください。"),

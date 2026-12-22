@@ -198,7 +198,7 @@ the tray says when it has finished. *Run now* starts one at once, *Open the last
 background commands and waits of every session, each with a button that opens its session and one that stops it.
 
 Dogmind has to be running, and the tray is enough: it is not started for a task. A task missed while it was closed runs once at the next start, however many times were missed. One task runs at a
-time, and a time that comes while the same task is still running is let go by. A run follows *When to ask* as it is set then, and what needs your approval waits for you. A task whose folder is not there
+time, and a time that comes while the same task is still running is let go by. A run is always in *Auto*, whatever *When to ask* is set to, and what *Auto* still asks about, such as a dangerous command or one that needs the network, waits for you; once you have opened its session and its turn has ended, it asks as your other sessions do. A task whose folder is not there
 does not run, and the tray and the page say so. Tasks are kept in the app's data folder, in `tasks\tasks.json`, encrypted when conversations are; while those are locked, no task starts.
 
 ## Straydog

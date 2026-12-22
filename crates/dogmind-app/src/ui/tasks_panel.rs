@@ -1,6 +1,6 @@
 //! The Tasks page, opened from the sidebar: the tasks the person set (`dogmind_agent::schedule`), and what every session has going or waiting in the background. And the clock
 //! that starts a task when its time comes: a session of its own, out of sight like any session at work that is not the one shown, in the task's folder, with the task's words as
-//! its first message. It asks what any session asks, and what it asks waits for the person.
+//! its first message. It runs in Auto, and what Auto still asks waits for the person.
 
 use super::*;
 use dogmind_agent::schedule::{self, How, NaiveDay, Repeat, Run, Task};
@@ -49,6 +49,8 @@ pub(super) struct Tasks {
     asked: Vec<u64>,
     /// The task whose run is the session on screen.
     pub(super) on_screen: Option<u64>,
+    /// The turn on screen is one a task began, and runs in Auto until it ends.
+    pub(super) by_itself: bool,
     asked_to_connect: Option<std::time::Instant>,
     going: Vec<Going>,
     /// What the page says of each task and of what goes on, to know when it is to be laid out again.
@@ -66,7 +68,7 @@ pub(super) struct Tasks {
 impl Tasks {
     pub(super) unsafe fn new(window: HWND, pane: HWND, prompt: HWND) -> Tasks {
         Tasks {
-            kept: Vec::new(), loaded: false, problem: None, read_at: std::time::Instant::now(), asked: Vec::new(), on_screen: None, asked_to_connect: None, going: Vec::new(), said: Vec::new(), form: None,
+            kept: Vec::new(), loaded: false, problem: None, read_at: std::time::Instant::now(), asked: Vec::new(), on_screen: None, by_itself: false, asked_to_connect: None, going: Vec::new(), said: Vec::new(), form: None,
             task_buttons: Vec::new(), going_buttons: Vec::new(),
             button: make_button(window, ID_TASKS, "", ButtonKind::Nav, theme::sidebar()),
             prompt,
@@ -198,6 +200,7 @@ impl App {
         // (the session of a run was taken off the screen for good while it was at work)
         if let Some(id) = self.tasks.on_screen.filter(|_| !self.running) {
             self.tasks.on_screen = None;
+            self.mode_given_back();
             self.task_ended(id, How::Stopped);
         }
         let now = schedule::now();
@@ -246,7 +249,7 @@ impl App {
             self.attention_note(&task.name, &tf("This task did not run: its folder {0} is not there.", &[&shown_path(&task.workspace)]));
             return;
         }
-        let (agent, events) = self.spawn_agent_in(task.workspace.clone());
+        let (agent, events) = self.spawn_agent_in(task.workspace.clone(), Mode::Auto);
         let _ = agent.commands.send(Command::NewSession(task.workspace.clone()));
         let _ = agent.commands.send(Command::Send(task.prompt));
         self.parked.push(Parked {
@@ -279,8 +282,17 @@ impl App {
             waiting: Waiting::default(),
             waiting_taken: std::time::Instant::now(),
             task: Some(id),
+            by_itself: true,
         });
         self.tasks_changed();
+    }
+
+    /// A session a task began, which the person looks at now, and whose turn has ended: from here it asks as any session of theirs does.
+    pub(super) unsafe fn mode_given_back(&mut self) {
+        if std::mem::take(&mut self.tasks.by_itself) {
+            self.agent.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mode = self.current_mode();
+            self.update_status();
+        }
     }
 
     /// The conversation of a task's run has its file: it is named after the task, and the task leads to it.
@@ -465,7 +477,7 @@ impl App {
             _ => {}
         }
         form.field(t(if asked.repeat == Repeat::Hourly { "Minutes past the hour" } else { "Time" }), self.fields[TIME_FIELD]);
-        form.note(t("It runs with what \"When to ask\" is set to at the time. What needs your approval waits for you."), theme::muted());
+        form.note(t("It runs in Auto, whatever \"When to ask\" is set to. What Auto still asks about, such as a command that needs the network, waits for you."), theme::muted());
         form.buttons(0, if asked.id.is_some() { &self.buttons[..3] } else { &self.buttons[..2] });
         form.note(&self.panel_log, if self.panel_problem { theme::bad() } else { theme::muted() });
     }

@@ -1665,6 +1665,8 @@ struct Parked {
     waiting_taken: std::time::Instant,
     /// The task this is a run of, until its first turn has ended.
     task: Option<u64>,
+    /// A task began it, and the person has not looked at it since: it runs in Auto, whatever the mode is set to.
+    by_itself: bool,
 }
 
 #[derive(Clone)]
@@ -7030,7 +7032,7 @@ impl App {
         let label = if self.model.is_empty() { provider } else { self.model.clone() };
         // (said again for every note of a download that goes by on the status line: a chip given the words it has is drawn again for nothing)
         set_text_if_changed(self.model_chip, &label);
-        let mode = self.current_mode();
+        let mode = if self.tasks.by_itself { Mode::Auto } else { self.current_mode() };
         let name = MODES.iter().find(|(known, _)| *known == mode).map_or("", |(_, name)| name);
         set_text_if_changed(self.mode_chip, t(name));
         let efforts = self.efforts();
@@ -12955,14 +12957,14 @@ impl App {
 
     /// An agent for what comes on screen next, connected as the others are.
     unsafe fn spawn_agent(&self) -> (Handle, Receiver<Event>) {
-        self.spawn_agent_in(self.workspace.clone())
+        self.spawn_agent_in(self.workspace.clone(), self.current_mode())
     }
 
-    unsafe fn spawn_agent_in(&self, workspace: PathBuf) -> (Handle, Receiver<Event>) {
+    unsafe fn spawn_agent_in(&self, workspace: PathBuf, mode: Mode) -> (Handle, Receiver<Event>) {
         let (sender, events) = channel();
         let waker = self.poster.clone();
         let handle = agent::start(
-            agent_config(&self.settings, &self.folder, workspace, self.current_mode(), self.mcp.clone(), self.policy.clone()),
+            agent_config(&self.settings, &self.folder, workspace, mode, self.mcp.clone(), self.policy.clone()),
             sender,
             Box::new(move || waker.wake()),
         );
@@ -13085,6 +13087,7 @@ impl App {
             waiting: std::mem::take(&mut self.waiting),
             waiting_taken: self.waiting_taken,
             task: self.tasks.on_screen.take(),
+            by_itself: std::mem::take(&mut self.tasks.by_itself),
         });
         self.running = false;
         self.stop_asked = false;
@@ -13142,6 +13145,10 @@ impl App {
         self.running = parked.running;
         self.woken_turn = parked.woken;
         self.tasks.on_screen = parked.task;
+        self.tasks.by_itself = parked.by_itself;
+        if !parked.running {
+            self.mode_given_back();
+        }
         self.waiting = parked.waiting;
         self.waiting_taken = parked.waiting_taken;
         self.todos = parked.todos;
@@ -16025,6 +16032,7 @@ impl App {
                 self.interjected.clear();
                 self.stop_asked = false;
                 let failed = std::mem::take(&mut self.turn_failed);
+                self.mode_given_back();
                 if let Some(task) = self.tasks.on_screen.take() {
                     self.task_ended(task, if cancelled { How::Stopped } else if failed { How::Failed } else { How::Done });
                 }
@@ -17344,7 +17352,11 @@ impl App {
                 let (mode, _) = MODES[id - M_MODE];
                 self.settings.mode = mode.name().to_string();
                 let _ = self.agent.commands.send(Command::SetMode(mode));
-                self.every_agent(|live| live.mode = mode);
+                // (what the person chooses is for the session they look at, and those they began)
+                self.tasks.by_itself = false;
+                for handle in std::iter::once(&self.agent).chain(self.parked.iter().filter(|parked| !parked.by_itself).map(|parked| &parked.agent)) {
+                    handle.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mode = mode;
+                }
                 self.save();
                 self.update_status();
             }
