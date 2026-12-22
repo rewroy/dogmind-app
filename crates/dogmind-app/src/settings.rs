@@ -670,7 +670,7 @@ pub fn same_or_inside(path: &Path, folder: &Path) -> bool {
 }
 
 /// The folders this app makes in its data folder, by name.
-const MADE_FOLDERS: [&str; 10] = ["sessions", "memory", "preview", "crashes", "attachments", "models", "updates", "engine-updates", "for-sandbox", "browser"];
+const MADE_FOLDERS: [&str; 11] = ["sessions", "memory", "tasks", "preview", "crashes", "attachments", "models", "updates", "engine-updates", "for-sandbox", "browser"];
 /// The beginnings of the names of the files it makes there: each as it is, written beside itself first (`.part`, `.partial`), or
 /// moved aside when it could not be read (`.broken`, `.unreadable-TIME.json`), or the engine's copies of its own (`engine.toml.old`).
 const MADE_FILES: [&str; 15] = ["settings.json", "engine.toml", "engine.log", "engine-error.txt", "instructions.md", "permissions.json", "permissions.partial", "permissions.unreadable-", "workspace-grants.json", "read-folders.json", "mcp.json", "mcp.partial", "report.txt", "conversation-key.json", "workspace-sids.txt"];
@@ -897,7 +897,7 @@ mod tests {
     fn remove_takes_what_this_app_makes_and_leaves_what_another_put_there() {
         let dir = crate::in_container::tempdir().unwrap();
         let data = dir.path().join("DogmindApp");
-        for folder in ["sessions", "memory", "preview", "crashes", "attachments", "updates", "my photos", "settings.json.d"] {
+        for folder in ["sessions", "memory", "tasks", "preview", "crashes", "attachments", "updates", "my photos", "settings.json.d"] {
             std::fs::create_dir_all(data.join(folder)).unwrap();
         }
         let made = ["settings.json", "settings.json.broken", "settings.json.part", "engine.toml", "engine.toml.old", "engine.toml.before-drafter", "engine.log", "permissions.json", "permissions.partial", "permissions.unreadable-20261104-093000.json", "workspace-grants.json", "read-folders.json", "mcp.json", "report.txt"];
@@ -911,7 +911,7 @@ mod tests {
             names.sort();
             names
         };
-        let mut expected: Vec<String> = made.iter().chain(&["sessions", "memory", "preview", "crashes", "attachments", "updates"]).map(|name| name.to_string()).collect();
+        let mut expected: Vec<String> = made.iter().chain(&["sessions", "memory", "tasks", "preview", "crashes", "attachments", "updates"]).map(|name| name.to_string()).collect();
         expected.sort();
         assert_eq!(names(what_remove_takes(&data, None, None).unwrap()), expected);
         assert_eq!(names(what_remove_leaves(&data, None)), ["Sessions.lnk", "my photos", "notes.txt", "permissions.txt", "settings.ini", "settings.json.d"], "a file of a folder's name is not the folder, nor a folder of a file's");

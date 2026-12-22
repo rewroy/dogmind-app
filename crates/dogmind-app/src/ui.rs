@@ -21,6 +21,7 @@ use dogmind_agent::prompt::typed_text;
 use dogmind_agent::rules;
 use dogmind_agent::read_folders;
 use dogmind_agent::safety::{AlwaysScope, Mode};
+use dogmind_agent::schedule::How;
 use dogmind_agent::session;
 use dogmind_agent::trajectory::SessionUsage;
 use dogmind_agent::tools::{FileChange, GitInfo};
@@ -65,6 +66,7 @@ use crate::markdown;
 use crate::settings::{self, Kind, ProviderConfig, Settings, TEXT_SIZES};
 
 mod files_panel;
+mod tasks_panel;
 mod term_panel;
 mod timeline_view;
 
@@ -278,6 +280,8 @@ const M_DISPLAY: usize = 9310; // ..+ 3
 const M_THEME: usize = 9320; // ..+ 3
 const M_ANSWERS: usize = 9330; // ..+ 3
 const M_WEB_CHOICE: usize = 9350; // ..+ 2
+const M_TASK_REPEAT: usize = 9360; // ..+ 6
+const M_TASK_WEEKDAY: usize = 9370; // ..+ 7
 const DISPLAY_LANGUAGES: [(&str, &str); 3] = [("system", "As Windows is set"), ("en", "English"), ("ja", "日本語")];
 const THEMES: [(&str, &str); 3] = [("system", "As Windows is set"), ("dark", "Dark"), ("light", "Light")];
 const ANSWER_LANGUAGES: [(&str, &str); 3] = [("auto", "As you write: Japanese on this system"), ("ja", "Japanese, always"), ("en", "English, always")];
@@ -305,6 +309,11 @@ const ID_TEXT_SIZE: isize = 9630; // ..+ TEXT_SIZES
 const ID_SKILL_TOGGLE: isize = 10000; // ..+ as many skills as there are
 const ID_MEMORY_REMOVE: isize = 10400; // ..+ as many notes as there are
 const ID_MODE_SELECT: isize = 9614;
+const ID_TASKS: isize = 9660;
+const ID_TASK_REPEAT: isize = 9661;
+const ID_TASK_WEEKDAY: isize = 9662;
+const ID_TASK: isize = 12000; // ..+ 4 for each task there is
+const ID_TASK_GOING: isize = 12400; // ..+ 2 for each thing going on
 const ID_KEY_REPLACE: isize = 9615;
 const ID_KEY_REMOVE: isize = 9616;
 const ID_ADVANCED: isize = 9617;
@@ -564,7 +573,7 @@ const M_PROVIDER: usize = 200; // and on
 const M_MODEL_CHOICE: usize = 9500; // and on
 
 /// What `/` offers, in this order.
-const COMMANDS: [(&str, &str); 51] = [
+const COMMANDS: [(&str, &str); 52] = [
     ("/setup", "Go through the first setup again"),
     ("/report", "Write what can be sent about a problem"),
     ("/export", "Export this conversation as Markdown or JSON: /export [json]"),
@@ -597,6 +606,7 @@ const COMMANDS: [(&str, &str); 51] = [
     ("/plan", "Look and plan first, and change nothing until you say"),
     ("/skills", "The skills of this folder, from Claude's and Codex's folders too"),
     ("/memory", "What is kept between sessions"),
+    ("/tasks", "What runs by itself: tasks you set, and what goes on in the background"),
     ("/mcp", "MCP server status, /mcp candidates, /mcp import [NAME]"),
     ("/permissions", "What may always run in this folder"),
     ("/think", "Show or hide the thinking"),
@@ -1653,6 +1663,8 @@ struct Parked {
     /// What it has going or waiting in the background, as its agent last said, and when that was said.
     waiting: Waiting,
     waiting_taken: std::time::Instant,
+    /// The task this is a run of, until its first turn has ended.
+    task: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -1713,6 +1725,10 @@ enum Panel {
     Tools,
     /// What the model keeps between sessions, for `/memory`.
     Memory,
+    /// What runs by itself: the tasks the person set, and what every session has going in the background.
+    Tasks,
+    /// A task, new or to be changed.
+    TaskEdit,
     /// Whether conversations are encrypted, and the passphrase and the recovery code that go with it.
     Privacy,
     /// The choice to encrypt, with the passphrase it asks for.
@@ -2436,6 +2452,7 @@ struct App {
     /// What the model keeps between sessions, as the Memory page last read it, and a button to take out each.
     memory_notes: Vec<(&'static str, String)>,
     memory_remove: Vec<HWND>,
+    tasks: tasks_panel::Tasks,
     /// The app's own file and its engine's, as they were when it started: a new build changes them.
     builds: Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)>,
     /// A new build seen once, to be seen the same again before it is offered.
@@ -6963,6 +6980,7 @@ impl App {
             }
             "plan" => self.on_menu(M_MODE + 3),
             "memory" => self.set_panel(Panel::Memory),
+            "tasks" => self.set_panel(Panel::Tasks),
             "tools" => {
                 let closed = dogmind_agent::sandbox::closed_tool_folders();
                 if closed.is_empty() {
@@ -7122,7 +7140,9 @@ impl App {
         let side_width = sidebar - 2 * inset;
         let new_top = s(ds::space::S);
         place(self.new_session, inset, new_top, side_width, side_row);
-        let search_top = new_top + side_row + s(ds::space::HAIR);
+        let tasks_top = new_top + side_row + s(ds::space::HAIR);
+        place(self.tasks.button, inset, tasks_top, side_width, side_row);
+        let search_top = tasks_top + side_row + s(ds::space::HAIR);
         if !bare && !squeezed {
             shapes.push(Shape::Icon { name: "search", area: rect(inset + s(ds::space::M), search_top, s(ds::size::ICON), side_row), size: s(ds::size::ICON), color: theme::soft() });
         }
@@ -7142,6 +7162,7 @@ impl App {
         place(self.settings_button, inset, foot, side_width - side_row - s(ds::space::XS), side_row);
         place(self.help_button, sidebar - inset - side_row, foot, side_row, side_row);
         show(self.new_session, !bare && !squeezed);
+        show(self.tasks.button, !bare && !squeezed);
         show(self.side, !bare && !squeezed);
         show(self.settings_button, !bare && !squeezed);
 
@@ -7891,7 +7912,7 @@ impl App {
 
     /// Whether this panel is shown as a dialog over the app. The first run has the window to itself.
     fn is_dialog(&self, panel: Panel) -> bool {
-        matches!(panel, Panel::Rename | Panel::ConfirmDelete | Panel::RemoveRemaining | Panel::ConfirmRemove | Panel::Sessions | Panel::Rewind | Panel::CryptoOn | Panel::CryptoPassphrase | Panel::CryptoCode | Panel::CryptoOff | Panel::CryptoWork | Panel::Unlock) || (!self.onboarding && (matches!(panel, Panel::Help | Panel::About) || is_settings_place(panel)))
+        matches!(panel, Panel::Tasks | Panel::TaskEdit | Panel::Rename | Panel::ConfirmDelete | Panel::RemoveRemaining | Panel::ConfirmRemove | Panel::Sessions | Panel::Rewind | Panel::CryptoOn | Panel::CryptoPassphrase | Panel::CryptoCode | Panel::CryptoOff | Panel::CryptoWork | Panel::Unlock) || (!self.onboarding && (matches!(panel, Panel::Help | Panel::About) || is_settings_place(panel)))
     }
 
     /// The controls that move between the window and a dialog as they are needed, and those that only a dialog has.
@@ -7912,6 +7933,7 @@ impl App {
         all.extend([self.mcp_add, self.mcp_save, self.mcp_remove, self.mcp_cancel, self.mcp_vars]);
         all.extend(self.skill_toggles.iter().copied());
         all.extend(self.memory_remove.iter().copied());
+        all.extend(self.tasks.controls());
         all.push(self.vision_delete);
         all.push(self.about_report);
         all.extend(self.read_folder_remove.iter().copied());
@@ -8022,7 +8044,7 @@ impl App {
         let (rows, chosen) = self.nav_rows();
         let (card_width, wanted_height) = match self.panel {
             Panel::Rename | Panel::ConfirmDelete | Panel::RemoveRemaining | Panel::ConfirmRemove | Panel::CryptoPassphrase | Panel::CryptoCode | Panel::CryptoOff => (s(ds::size::SHORT_DIALOG).min(width - 2 * margin), 0),
-            Panel::Sessions | Panel::Rewind => (s(ds::size::LIST_DIALOG).min(width - 2 * margin), 0),
+            Panel::Sessions | Panel::Rewind | Panel::TaskEdit => (s(ds::size::LIST_DIALOG).min(width - 2 * margin), 0),
             Panel::Help => ds::dialog_size((width, height), 80, (s(640), s(420)), (s(800), s(640)), margin),
             // (the settings are as large as their largest page, the models' three panes: the pages, the list of models and the one chosen in it; the
             // dialog keeps its size from page to page)
@@ -8081,7 +8103,7 @@ impl App {
         let close = s(ds::size::ICON_BUTTON);
         place(self.modal_close, card.right - s(ds::space::M) - close, card.top + s(ds::space::M), close, close);
         // (what has its own way out needs no cross)
-        show(self.modal_close, nav > 0);
+        show(self.modal_close, nav > 0 || self.panel == Panel::Tasks);
         let row_height = s(ds::size::NAV_ROW);
         for (at, button) in self.nav_buttons.iter().enumerate() {
             match rows.get(at) {
@@ -8505,6 +8527,8 @@ impl App {
                 form.used.push(self.doc);
                 form.y = 0;
             }
+            Panel::Tasks => self.build_tasks_page(form),
+            Panel::TaskEdit => self.build_task_form(form),
             Panel::Rename => {
                 form.frame(0, form.width, self.fields[0]);
                 form.end_row(s(ds::size::CONTROL));
@@ -10218,6 +10242,8 @@ impl App {
                 }
                 self.panel_log = t("Only the agent's own edits come back. What this overwrites is saved first.").into();
             }
+            Panel::Tasks => self.tasks_page_opened(),
+            Panel::TaskEdit => self.task_form_opened(),
             Panel::Memory => {
                 self.panel_title = t("Memory").into();
                 let memory_folder = self.folder.join("memory");
@@ -10498,7 +10524,7 @@ impl App {
         if self.modal_open {
             let (rows, chosen) = self.nav_rows();
             SetFocus(match panel {
-                Panel::Rename | Panel::CryptoOn | Panel::CryptoPassphrase => self.fields[0],
+                Panel::Rename | Panel::TaskEdit | Panel::CryptoOn | Panel::CryptoPassphrase => self.fields[0],
                 Panel::Unlock if self.crypt.damaged.is_none() => self.fields[0],
                 Panel::Sessions | Panel::Rewind if !self.list_rows.is_empty() => self.list,
                 _ if rows.is_empty() => self.modal,
@@ -12328,6 +12354,7 @@ impl App {
             drop(cipher);
         }
         self.policy.set_locked();
+        self.tasks_locked();
         if let Some(current) = self.current_session.take() {
             self.crypt.resume = Some(current);
         }
@@ -12928,10 +12955,14 @@ impl App {
 
     /// An agent for what comes on screen next, connected as the others are.
     unsafe fn spawn_agent(&self) -> (Handle, Receiver<Event>) {
+        self.spawn_agent_in(self.workspace.clone())
+    }
+
+    unsafe fn spawn_agent_in(&self, workspace: PathBuf) -> (Handle, Receiver<Event>) {
         let (sender, events) = channel();
         let waker = self.poster.clone();
         let handle = agent::start(
-            agent_config(&self.settings, &self.folder, self.workspace.clone(), self.current_mode(), self.mcp.clone(), self.policy.clone()),
+            agent_config(&self.settings, &self.folder, workspace, self.current_mode(), self.mcp.clone(), self.policy.clone()),
             sender,
             Box::new(move || waker.wake()),
         );
@@ -13053,6 +13084,7 @@ impl App {
             woken: std::mem::take(&mut self.woken_turn),
             waiting: std::mem::take(&mut self.waiting),
             waiting_taken: self.waiting_taken,
+            task: self.tasks.on_screen.take(),
         });
         self.running = false;
         self.stop_asked = false;
@@ -13109,6 +13141,7 @@ impl App {
         // (one that stands by has no turn at work: it has what waits for it to wake)
         self.running = parked.running;
         self.woken_turn = parked.woken;
+        self.tasks.on_screen = parked.task;
         self.waiting = parked.waiting;
         self.waiting_taken = parked.waiting_taken;
         self.todos = parked.todos;
@@ -15112,7 +15145,10 @@ impl App {
         let parked = &mut self.parked[at];
         match event {
             Event::SessionFile(path) => {
-                parked.path = Some(path);
+                parked.path = Some(path.clone());
+                if let Some(task) = parked.task {
+                    self.task_has_session(task, &path);
+                }
                 self.refresh_sessions();
             }
             Event::Content(text) => parked.partial.push_str(&text),
@@ -15236,6 +15272,9 @@ impl App {
                 let parked = &mut self.parked[at];
                 let (title, failed, woken) = (parked.title.clone(), std::mem::take(&mut parked.failed), std::mem::take(&mut parked.woken));
                 let (path, notices) = (parked.path.clone(), std::mem::take(&mut parked.notices));
+                if let Some(task) = parked.task.take() {
+                    self.task_ended(task, if failed { How::Failed } else { How::Done });
+                }
                 let words = if title.is_empty() { t("The work is done.").to_string() } else { title };
                 self.attention_note(t(if failed { "Dogmind stopped with an error" } else { "Dogmind has finished" }), &words);
                 if let (Some(path), true) = (&path, failed) {
@@ -15745,7 +15784,7 @@ impl App {
                 self.pending = Some(approval);
                 InvalidateRect(self.side, std::ptr::null(), 0);
                 self.layout();
-                let in_a_field = [self.composer, self.feedback, self.find_field, self.side_search, self.card_field, self.timeline.search, self.term.rename_field, self.picker_search, self.mcp_vars].contains(&GetFocus())
+                let in_a_field = [self.composer, self.feedback, self.find_field, self.side_search, self.card_field, self.timeline.search, self.term.rename_field, self.picker_search, self.mcp_vars, self.tasks.prompt].contains(&GetFocus())
                     || self.fields.contains(&GetFocus());
                 if approval_takes_focus(in_a_field, GetWindowTextLengthW(self.composer) == 0, self.composer_typed_at.map(|at| at.elapsed())) {
                     if !self.modal_open {
@@ -15986,6 +16025,9 @@ impl App {
                 self.interjected.clear();
                 self.stop_asked = false;
                 let failed = std::mem::take(&mut self.turn_failed);
+                if let Some(task) = self.tasks.on_screen.take() {
+                    self.task_ended(task, if cancelled { How::Stopped } else if failed { How::Failed } else { How::Done });
+                }
                 if !cancelled {
                     let title = if self.session_title.is_empty() { t("The work is done.").to_string() } else { self.session_title.clone() };
                     self.attention_note(t(if failed { "Dogmind stopped with an error" } else { "Dogmind has finished" }), &title);
@@ -16979,6 +17021,8 @@ impl App {
                 }
             }
             (Panel::General, 0) => open_in_browser(&self.folder.display().to_string()),
+            (Panel::Tasks, _) => self.tasks_page_button(at),
+            (Panel::TaskEdit, _) => self.task_form_button(at),
             (Panel::Instructions, 0) => {
                 if self.leave_page() {
                     self.say_in_panel(t("Saved."));
@@ -17176,6 +17220,7 @@ impl App {
         ] {
             set_text(window, t(words));
         }
+        self.tasks_changed();
         for (edit, words) in [(self.feedback, "Reason or a word with your yes (optional)"), (self.find_field, "Find in this conversation"), (self.card_field, "Write your own answer…"), (self.side_search, "Search sessions"), (self.timeline.search, "Search the timeline")] {
             let cue = wide(t(words));
             SendMessageW(edit, EM_SETCUEBANNER, 0, cue.as_ptr() as LPARAM);
@@ -17224,6 +17269,7 @@ impl App {
 
     unsafe fn on_menu(&mut self, id: usize) {
         match id {
+            _ if self.tasks_menu(id) => {}
             _ if (M_DISPLAY..M_DISPLAY + DISPLAY_LANGUAGES.len()).contains(&id) => {
                 self.settings.display_language = DISPLAY_LANGUAGES[id - M_DISPLAY].0.to_string();
                 self.save();
@@ -18825,7 +18871,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 page.content_width = None;
             }
             set_button_fonts(app.fonts);
-            for edit in app.fields.into_iter().chain([app.feedback, app.composer_cue, app.find_field, app.card_field, app.side_search, app.term.rename_field, app.timeline.search, app.picker_search, app.mcp_vars]) {
+            for edit in app.fields.into_iter().chain([app.feedback, app.composer_cue, app.find_field, app.card_field, app.side_search, app.term.rename_field, app.timeline.search, app.picker_search, app.mcp_vars, app.tasks.prompt]) {
                 SendMessageW(edit, WM_SETFONT, app.fonts.field as WPARAM, 1);
             }
             old_fonts.destroy();
@@ -18853,6 +18899,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         WM_TIMER if wparam == TIMER_ENGINE => {
             app.watch_preview();
             app.waiting_tick();
+            app.tasks_tick();
             if let Some(reason) = app.engine.as_mut().and_then(Engine::ended) {
                 app.engine = None;
                 // (one that ended before it was ready failed to start; one that had been working may be tried again at once)
@@ -19226,7 +19273,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 }
                 return 0;
             }
-            if app.fields.contains(&(lparam as HWND)) || lparam as HWND == app.mcp_vars {
+            if app.fields.contains(&(lparam as HWND)) || [app.mcp_vars, app.tasks.prompt].contains(&(lparam as HWND)) {
                 if code == EN_SETFOCUS as usize || code == EN_KILLFOCUS as usize {
                     app.layout();
                 }
@@ -19319,6 +19366,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 ID_SESSION_ALLOW => app.answer_approval(Decision::ServerForSession),
                 ID_REJECT => app.answer_approval(Decision::Reject),
                 ID_NEW_SESSION => app.new_session(),
+                _ if app.tasks_command(id) => {}
                 ID_TERM_NEW | ID_TERM_START | ID_TERM_AGAIN => {
                     app.terminal_new(None);
                 }
@@ -19782,6 +19830,7 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
         match key {
             // (what is asked before anything is opened, and a change of every conversation under way, have no way out but their own)
             VK_ESCAPE if matches!(app.panel, Panel::Unlock | Panel::CryptoWork) => {}
+            VK_ESCAPE if app.panel == Panel::TaskEdit => app.set_panel(Panel::Tasks),
             VK_ESCAPE => app.set_panel(Panel::Chat),
             VK_TAB if !control => {
                 let mut stops: Vec<HWND> = chosen.0.get(chosen.1).map(|_| app.nav_buttons[chosen.1]).into_iter().collect();
@@ -20081,7 +20130,7 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
     }
     let alt = GetKeyState(VK_MENU as i32) < 0;
     let focus = GetFocus();
-    let in_text_input = [app.feedback, app.composer, app.find_field, app.side_search, app.card_field, app.timeline.search, app.term.rename_field, app.picker_search, app.mcp_vars].contains(&focus)
+    let in_text_input = [app.feedback, app.composer, app.find_field, app.side_search, app.card_field, app.timeline.search, app.term.rename_field, app.picker_search, app.mcp_vars, app.tasks.prompt].contains(&focus)
         || app.fields.contains(&focus);
     if approval_key_allowed(app.pending.is_some(), app.panel == Panel::Chat, app.modal_open, control, alt, in_text_input) {
         match key {
@@ -20942,6 +20991,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             skill_scroll: None,
             memory_notes: Vec::new(),
             memory_remove: Vec::new(),
+            tasks: tasks_panel::Tasks::new(window, pane, control(pane, "EDIT", "", WS_TABSTOP | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32, 0, 0)),
             builds: Vec::new(),
             update_seen: None,
             update_offer: false,
@@ -21307,7 +21357,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         let app = &mut *APP.load(Ordering::Relaxed);
         SendMessageW(app.composer, EM_SETEVENTMASK, 0, ENM_CHANGE as LPARAM);
         SendMessageW(app.note, EM_SETMARGINS, 3, 0); // EC_LEFTMARGIN | EC_RIGHTMARGIN
-        for edit in app.fields.into_iter().chain([app.feedback, app.composer_cue, app.find_field, app.card_field, app.side_search, app.timeline.search, app.picker_search, app.mcp_vars]) {
+        for edit in app.fields.into_iter().chain([app.feedback, app.composer_cue, app.find_field, app.card_field, app.side_search, app.timeline.search, app.picker_search, app.mcp_vars, app.tasks.prompt]) {
             SendMessageW(edit, WM_SETFONT, app.fonts.field as WPARAM, 1);
         }
         app.list_procedure = SetWindowLongPtrW(app.side, GWLP_WNDPROC, list_subclass as *const () as isize);

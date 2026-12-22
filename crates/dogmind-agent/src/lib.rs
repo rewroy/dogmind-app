@@ -62,6 +62,7 @@ pub mod safety;
 pub mod script_syntax;
 #[cfg(windows)]
 pub mod sandbox;
+pub mod schedule;
 pub mod session;
 pub mod skills;
 pub mod timeline;

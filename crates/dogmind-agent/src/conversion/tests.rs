@@ -31,6 +31,8 @@ fn folder() -> tempfile::TempDir {
     fs::write(data.path().join("memory").join("user.md"), "- the user likes tea\n").unwrap();
     fs::write(data.path().join("memory").join("project-0123456789abcdef.md"), "- builds with make\n").unwrap();
     fs::write(data.path().join("memory").join("forgotten.md"), "\n## 2026-11-01 (you)\n- an old note\n").unwrap();
+    fs::create_dir_all(data.path().join("tasks")).unwrap();
+    fs::write(data.path().join("tasks").join("tasks.json"), "[]\n").unwrap();
     fs::write(data.path().join("settings.json"), "{}").unwrap();
     data
 }
@@ -82,8 +84,8 @@ fn turning_it_on_seals_every_conversation_its_pictures_its_index_and_its_notes_a
     let mut steps = Vec::new();
     let mut progress = |done: usize, total: usize| steps.push((done, total));
     let (cipher, recovery, report) = turn_on(data.path(), &policy, "a passphrase of the test", false, &mut Hooks { progress: Some(&mut progress), ..Hooks::default() }).unwrap();
-    assert_eq!(steps, [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (5, 5)], "progress, before and after each");
-    assert_eq!((report.changed, report.already, report.lost.len()), (5, 0, 0), "{report:?}");
+    assert_eq!(steps, [(0, 6), (1, 6), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6)], "progress, before and after each");
+    assert_eq!((report.changed, report.already, report.lost.len()), (6, 0, 0), "{report:?}");
     assert!(all_sealed(data.path()) && !recovery.is_empty());
     assert_eq!(seen(data.path()), before, "what a person sees is the same");
     assert!(policy.writer().unwrap().is_some());
@@ -104,10 +106,10 @@ fn turning_it_on_seals_every_conversation_its_pictures_its_index_and_its_notes_a
     assert!(crate::conversation_key::exists(data.path()));
     // a second run passes over what is done
     let again = convert(data.path(), &cipher, Direction::Encrypt, &mut Hooks::default()).unwrap();
-    assert_eq!((again.changed, again.already), (0, 5));
+    assert_eq!((again.changed, again.already), (0, 6));
     // and off: every file is as it was, and the key file goes
     let report = turn_off(data.path(), &policy, &cipher, &mut Hooks::default()).unwrap();
-    assert_eq!((report.changed, report.lost.len()), (5, 0), "{report:?}");
+    assert_eq!((report.changed, report.lost.len()), (6, 0), "{report:?}");
     assert!(none_sealed(data.path()));
     assert_eq!(seen(data.path()), before);
     assert!(!crate::conversation_key::exists(data.path()) && policy.writer().unwrap().is_none());
@@ -138,7 +140,7 @@ fn a_stop_at_every_moment_of_turning_it_on_leaves_every_file_whole_and_the_next_
     let mut counting = Hooks::default();
     turn_on(reference.path(), &Policy::off(), "p", false, &mut counting).unwrap();
     let moments = counting.moments();
-    assert!(moments >= 2 * 5, "{moments}");
+    assert!(moments >= 2 * 6, "{moments}");
     for stop in 0..moments {
         let data = folder();
         let policy = Policy::off();
