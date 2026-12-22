@@ -506,6 +506,21 @@ fn follow_step(behind: i32, speed: f32, carried: f32, seconds: f32, least: f32) 
     (step, speed, if step == behind { 0.0 } else { reach - step as f32 })
 }
 
+/// How many of `count` places, each further down than the one before, have their top above `below`. Asked of a few of them: where each is, is the text's to
+/// say, and asked at each paint of all that a conversation of a thousand calls has under the view, it took 110 ms of the 118 a step of the wheel did.
+fn begun_above(count: usize, below: i32, top: impl Fn(usize) -> i32) -> usize {
+    let (mut first, mut last) = (0, count);
+    while first < last {
+        let middle = (first + last) / 2;
+        if top(middle) < below {
+            first = middle + 1;
+        } else {
+            last = middle;
+        }
+    }
+    first
+}
+
 /// How many lines a notch of the wheel is to go, as the person has set it in Windows: 3 unless they have, and u32::MAX for a page.
 unsafe fn wheel_lines() -> u32 {
     let mut lines = 3u32;
@@ -4018,7 +4033,12 @@ impl App {
         let band = RECT { bottom: client.top + fade, ..client };
         let fade = if pieces.iter().any(|piece| holds(&piece.area, &band)) { 0 } else { fade };
         let px = ViewPixels::new(edit, client, pieces);
-        for user_card in self.user_cards.iter_mut().rev() {
+        let in_reach = begun_above(self.user_cards.len(), client.bottom, |at| {
+            let mut point = POINT { x: 0, y: 0 };
+            SendMessageW(edit, EM_POSFROMCHAR_RICH, std::ptr::addr_of_mut!(point) as WPARAM, self.user_cards[at].start as LPARAM);
+            point.y
+        });
+        for user_card in self.user_cards[..in_reach].iter_mut().rev() {
             let back = user_card.kind.back();
             let mut point = POINT { x: 0, y: 0 };
             SendMessageW(edit, EM_POSFROMCHAR_RICH, std::ptr::addr_of_mut!(point) as WPARAM, user_card.start as LPARAM);
@@ -5988,7 +6008,7 @@ impl App {
         // The answers: a copy icon at the row's start, and the branch icon beside it.
         let size = scale(dpi, ds::size::ICON_BUTTON);
         let forks = self.current_session.is_some();
-        for at in (0..self.answers.len()).rev() {
+        for at in (0..begun_above(self.answers.len(), height, |at| ask(self.answers[at].0).y)).rev() {
             let point = ask(self.answers[at].0);
             if point.y < -size {
                 break;
@@ -6004,7 +6024,7 @@ impl App {
         // The blocks of code: at the top right of each, inside it.
         let size = scale(dpi, 24);
         let x = self.transcript_rect.1 - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) * 3 / 5 - size - scale(dpi, 4);
-        for at in (0..self.blocks.len()).rev() {
+        for at in (0..begun_above(self.blocks.len(), height, |at| ask(self.blocks[at].at).y)).rev() {
             if !self.blocks[at].found {
                 self.blocks[at].at = text_start(self.transcript, self.blocks[at].at);
                 self.blocks[at].found = true;
@@ -6019,10 +6039,8 @@ impl App {
         }
         // The rows of calls that have more to show: at the end of their words.
         let size = scale(dpi, 20);
-        for at in (0..self.runs.len()).rev() {
-            if self.runs[at].first < 0 {
-                continue;
-            }
+        let written: Vec<usize> = (0..self.runs.len()).filter(|at| self.runs[*at].first >= 0).collect();
+        for &at in written[..begun_above(written.len(), height, |place| ask(self.runs[written[place]].head_end).y)].iter().rev() {
             let point = ask(self.runs[at].head_end);
             if point.y < -size {
                 break;
@@ -6035,7 +6053,7 @@ impl App {
         // card's, less the space its rows keep at each side of their words: as much at the right as the first of its words stands from the card's left edge.)
         let (left_edge, right_edge) = (self.transcript_rect.0, self.column_right - self.transcript_area.left);
         let gap = scale(dpi, ds::space::S);
-        for at in (0..self.card_slots.len()).rev() {
+        for at in (0..begun_above(self.card_slots.len(), height, |at| ask(self.card_slots[at].start).y)).rev() {
             let room = &self.card_slots[at];
             let point = ask(room.start);
             if point.y + room.tall <= 0 {
@@ -6056,7 +6074,7 @@ impl App {
         }
         // The pictures of the messages: each tile where its card's room is in this frame (the place of the room's character is its top, and the card has its padding there).
         let mut wanted: Vec<(PathBuf, (i32, i32))> = Vec::new();
-        for at in (0..self.picture_blocks.len()).rev() {
+        for at in (0..begun_above(self.picture_blocks.len(), height, |at| ask(self.picture_blocks[at].start).y)).rev() {
             let block = &self.picture_blocks[at];
             let point = ask(block.start);
             if point.y + block.tiles.total_height() < 0 {
@@ -22825,6 +22843,18 @@ mod tests {
         }
         assert_eq!(position, target, "it arrives");
         steps
+    }
+
+    #[test]
+    fn what_begins_above_the_foot_of_the_view_is_found_with_few_questions() {
+        for tops in [vec![], vec![5], vec![0, 10, 10, 20, 900], (0..1000).map(|at| at * 7).collect::<Vec<i32>>()] {
+            for below in [-1, 0, 5, 10, 11, 450, 901, 10_000] {
+                let asked = std::cell::Cell::new(0);
+                let found = begun_above(tops.len(), below, |at| { asked.set(asked.get() + 1); tops[at] });
+                assert_eq!(found, tops.iter().filter(|top| **top < below).count(), "{below} in {}", tops.len());
+                assert!(asked.get() <= 10, "{} questions", asked.get());
+            }
+        }
     }
 
     #[test]
