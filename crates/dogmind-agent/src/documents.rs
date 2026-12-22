@@ -1,7 +1,7 @@
 //! The text of a document that is no text file, for `read_file`: a PDF, a Word document, an Excel workbook. It is made into lines that are then read, numbered and
 //! outlined as a file's are (`tools::read_file`), with a heading for each page, sheet or section, and a line above them that says what was taken from what.
 //!
-//! A document may be anyone's. Word's and Excel's are zips of XML, read here with every size bounded (`word`, `office`). A PDF is a language of its own, and what reads it is
+//! A document may be anyone's. Word's and Excel's are zips of XML, or streams of records from before 2007, read here with every size bounded (`word`, `office`, `old_office`). A PDF is a language of its own, and what reads it is
 //! the Python that comes with the app, in the sandbox with no network, given a copy it cannot change: a file made to break its reader breaks that and nothing else.
 
 use std::collections::VecDeque;
@@ -28,14 +28,15 @@ pub enum Kind {
     Pdf,
     Word,
     Excel,
-    /// Word's or Excel's from before 2007, or a newer one that a password locks: both are kept in a form that is not read here.
-    Closed,
+    /// Word's or Excel's from before 2007, or a newer one that a password locks: which, is told when it is read.
+    Old,
 }
 
 /// Which kind of document a file is, by its first bytes and its name. None for any other file: a program's own zip named `.docx` is told from one only when it is read.
 pub fn kind_of(path: &Path, bytes: &[u8]) -> Option<Kind> {
     let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or("").to_ascii_lowercase();
-    let (word, excel) = (matches!(extension.as_str(), "docx" | "docm" | "dotx" | "dotm"), matches!(extension.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm"));
+    // (a newer document may have been given the older name)
+    let (word, excel) = (matches!(extension.as_str(), "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot"), matches!(extension.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlt"));
     // (a few bytes of something else may come before a PDF's first line, and its readers look past them)
     if bytes.starts_with(b"%PDF-") || (extension == "pdf" && memchr::memmem::find(&bytes[..bytes.len().min(1024)], b"%PDF-").is_some()) {
         return Some(Kind::Pdf);
@@ -44,7 +45,7 @@ pub fn kind_of(path: &Path, bytes: &[u8]) -> Option<Kind> {
         return if word { Some(Kind::Word) } else { excel.then_some(Kind::Excel) };
     }
     let old = bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
-    (old && (word || excel || matches!(extension.as_str(), "doc" | "xls"))).then_some(Kind::Closed)
+    (old && (word || excel)).then_some(Kind::Old)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,10 +65,18 @@ pub fn text_of(path: &Path, bytes: &[u8], kind: Kind, hash: &str, cancel: &Atomi
     }
     let name = path.display();
     let (about, text, whole) = match kind {
-        Kind::Closed if path.extension().is_some_and(|extension| extension.len() == 3) => {
-            return Err(format!("{name} is in the form Word and Excel had before 2007, which is not read here: ask the user to save it as .docx or .xlsx"));
-        }
-        Kind::Closed => return Err(format!("{name} is locked with a password, so it cannot be read here: ask the user for a copy without one")),
+        Kind::Old => match crate::old_office::text_of(bytes, MOST_TEXT, cancel) {
+            Ok(crate::old_office::Read::Excel { text, sheets }) => (about_workbook(sheets), text, true),
+            Ok(crate::old_office::Read::Word { text, cut, pictures }) => {
+                if text.trim().is_empty() {
+                    return Err(format!("{name} is a Word document with no text in it{}", if pictures { ", only pictures: read_file cannot read those" } else { "" }));
+                }
+                let cut = if cut { "; TOO LONG TO BE READ WHOLE: its end is missing" } else { "" };
+                (format!("text of a Word document (.doc); headers, footers, layout, pictures and the numbers Word puts before paragraphs by itself are not in it{cut}"), text, true)
+            }
+            Err(why) if why == crate::old_office::LOCKED => return Err(format!("{name} is locked with a password, so it cannot be read here: ask the user for a copy without one")),
+            Err(why) => return Err(format!("{name} could not be read: {why}")),
+        },
         Kind::Word => {
             let read = crate::word::text_of(bytes, MOST_TEXT, cancel).map_err(|error| format!("{name}: {error}"))?;
             if read.text.trim().is_empty() {
@@ -87,7 +96,7 @@ pub fn text_of(path: &Path, bytes: &[u8], kind: Kind, hash: &str, cancel: &Atomi
         }
         Kind::Excel => {
             let (text, sheets) = crate::office::workbook_text(bytes, MOST_TEXT, cancel).map_err(|error| format!("{name}: {error}"))?;
-            (format!("text of an Excel workbook, {sheets} {}: the values last saved, and a formula (=...) only where none was; charts and pictures are not in it", if sheets == 1 { "sheet" } else { "sheets" }), text, true)
+            (about_workbook(sheets), text, true)
         }
         Kind::Pdf => {
             let (said, ended) = run_reader(bytes, hash, cancel)?;
@@ -109,6 +118,10 @@ pub fn text_of(path: &Path, bytes: &[u8], kind: Kind, hash: &str, cancel: &Atomi
         }
     }
     Ok(document)
+}
+
+fn about_workbook(sheets: usize) -> String {
+    format!("text of an Excel workbook, {sheets} {}: the values last saved, and a formula (=...) only where none was; charts and pictures are not in it", if sheets == 1 { "sheet" } else { "sheets" })
 }
 
 /// Its text in lines a read shows whole: without the marks no one sees, and a long one parted, after a sentence or a word where there is one.
@@ -253,7 +266,7 @@ mod tests {
         let kind = |name: &str, bytes: &[u8]| kind_of(Path::new(name), bytes);
         let old = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
         assert_eq!([kind("a.PDF", b"\r\n%PDF-1.7"), kind("a", b"%PDF-1.4"), kind("a.docx", b"PK\x03\x04"), kind("a.XLSM", b"PK\x03\x04"), kind("a.xls", &old), kind("a.docx", &old)],
-                   [Some(Kind::Pdf), Some(Kind::Pdf), Some(Kind::Word), Some(Kind::Excel), Some(Kind::Closed), Some(Kind::Closed)]);
+                   [Some(Kind::Pdf), Some(Kind::Pdf), Some(Kind::Word), Some(Kind::Excel), Some(Kind::Old), Some(Kind::Old)]);
         for (name, bytes) in [("a.zip", &b"PK\x03\x04"[..]), ("a.txt", b"about %PDF-1.7"), ("a.docx", b"plain words"), ("a.msi", &old)] {
             assert_eq!(kind(name, bytes), None, "{name}");
         }
@@ -298,7 +311,7 @@ mod tests {
     fn what_cannot_be_read_says_why() {
         let dir = crate::in_container::tempdir().unwrap();
         let old = [0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0];
-        for (name, bytes, why) in [("a.xls", &old[..], "before 2007"), ("a.xlsx", &old, "locked with a password"), ("a.docx", b"PK\x03\x04 cut short", "not a zip"), ("b.docx", &word(&[]), "no text in it")] {
+        for (name, bytes, why) in [("a.xls", &old[..], "it is damaged"), ("a.docx", b"PK\x03\x04 cut short", "not a zip"), ("b.docx", &word(&[]), "no text in it")] {
             std::fs::write(dir.path().join(name), bytes).unwrap();
             let said = Workbench::new(dir.path()).run("read_file", &json!({"path": name}), dir.path(), &AtomicBool::new(false)).unwrap_err();
             assert!(said.contains(why) && said.contains(name), "{said}");

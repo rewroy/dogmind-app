@@ -159,9 +159,9 @@ wants to be worked on. What the model reads is kept as small as a local model ne
 It can ask you a question with choices (`ask_user`), and in plan mode it puts its plan up for your approval (`submit_plan`) and
 carries it out once you approve.
 
-`read_file` also reads the text of a PDF, a Word document (`.docx`) and an Excel workbook (`.xlsx`, every sheet), wherever it lies: drop one on the message box and ask about it. A PDF is
+`read_file` also reads the text of a PDF, a Word document (`.docx`, `.doc`) and an Excel workbook (`.xlsx`, `.xls`, every sheet), wherever it lies: drop one on the message box and ask about it. A PDF is
 read by the bundled Python in the sandbox, with no network. Pictures are not read, so a scanned PDF is said to have no text, and a file that needs a password, some encrypted PDFs and the
-older `.doc` and `.xls` are refused with the reason. The document itself is never changed by a read, and `create_file` does not write text over a Word, Excel or PDF file.
+files from before Word 97 or Excel 5 are refused with the reason. The numbers Word puts before paragraphs by itself are read from a `.docx`, not from a `.doc`. The document itself is never changed by a read, and `create_file` does not write text over a Word, Excel or PDF file.
 
 A file of more than 800 lines read with no place in it comes as its outline, and any long tool result (a command's output, a search, an edit's report, a diff, an MCP tool's answer) is kept whole in
 `%TEMP%\dogmind-output` for a week, its report saying where to read the rest; so is what a compaction trims of an old output. A command left running in the background shows, at each `command_status`, what it has printed since the

@@ -49,6 +49,7 @@ pub mod mcp;
 pub mod memory;
 pub mod message;
 pub mod office;
+pub(crate) mod old_office;
 #[cfg(windows)]
 pub mod msvc;
 #[cfg(windows)]

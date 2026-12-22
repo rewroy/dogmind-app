@@ -288,7 +288,7 @@ struct Bounds<'a> {
 }
 
 /// A row's number, as the sheet has it, and its cells.
-type Row = (usize, Vec<String>);
+pub(crate) type Row = (usize, Vec<String>);
 
 /// A sheet's rows of values: shared strings looked up, inline strings, numbers and booleans as Excel saved them, and empty cells in their place; and how many rows it has in all.
 fn sheet_rows(xml: &str, strings: &[String], bounds: &Bounds) -> (Vec<Row>, usize) {
@@ -418,14 +418,14 @@ pub fn first_sheet(bytes: &[u8], most_rows: usize, most_columns: usize) -> Resul
 
 /// What a number of a cell is shown as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Shows {
+pub(crate) struct Shows {
     date: bool,
     time: bool,
 }
 
 impl Shows {
     /// As one of Excel's own formats, by its number. (Those of 27 to 36 and 50 to 58 are the East Asian ones, dates but for two times.)
-    fn built_in(id: u32) -> Shows {
+    pub(crate) fn built_in(id: u32) -> Shows {
         let (date, time) = match id {
             14..=17 | 27..=31 | 34..=36 | 50..=58 => (true, false),
             18..=21 | 32 | 33 | 45..=47 => (false, true),
@@ -436,7 +436,7 @@ impl Shows {
     }
 
     /// As a format's code says (`yyyy/m/d`, `[h]:mm`), which is a number's where it has none of a date's letters outside its quoted words.
-    fn of(code: &str) -> Shows {
+    pub(crate) fn of(code: &str) -> Shows {
         let (mut letters, mut chars) = (String::new(), code.chars());
         while let Some(c) = chars.next() {
             match c {
@@ -467,13 +467,17 @@ impl Shows {
 
 /// What a workbook's styles say of its numbers: for each style a cell names, whether it is shown as a date or a time.
 #[derive(Default)]
-struct Styles {
+pub(crate) struct Styles {
     shows: Vec<Shows>,
     /// Its days are counted from 1904, as a Mac's Excel did.
     from_1904: bool,
 }
 
 impl Styles {
+    pub(crate) fn from_parts(shows: Vec<Shows>, from_1904: bool) -> Styles {
+        Styles { shows, from_1904 }
+    }
+
     fn of(styles: &str, workbook: &str) -> Styles {
         let (mut codes, mut shows, mut in_cells) = (std::collections::HashMap::new(), Vec::new(), false);
         for item in items(styles) {
@@ -498,7 +502,7 @@ impl Styles {
 
     /// A number as the person sees it, near enough to be read: a date or a time as one, and the rest with the fifteen digits Excel shows of what it saved
     /// (`0.30000000000000004` is its 0.3).
-    fn shown(&self, value: &str, style: usize) -> String {
+    pub(crate) fn shown(&self, value: &str, style: usize) -> String {
         let Some(number) = value.parse::<f64>().ok().filter(|number| number.is_finite()) else { return value.to_string() };
         let shows = self.shows.get(style).copied().unwrap_or_default();
         self.moment(number, shows).unwrap_or_else(|| if value.len() > 15 { format!("{number:.14e}").parse::<f64>().map_or(value.to_string(), |tidy| tidy.to_string()) } else { value.to_string() })
@@ -556,10 +560,8 @@ pub fn workbook_text(bytes: &[u8], most: usize, cancel: &AtomicBool) -> Result<(
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
-        let name = one_line(name);
-        let hidden = if *hidden { ", hidden" } else { "" };
         if out.len() >= most || inflated > MOST_INFLATED {
-            out.push_str(&format!("# Sheet {}: {name}{hidden}\n(not read: the workbook is too large to be read whole)\n", at + 1));
+            put_unread_sheet(&mut out, at + 1, name, *hidden, "not read: the workbook is too large to be read whole");
             // (a line for each sheet, and a workbook may name any number of them)
             if at > 1000 {
                 break;
@@ -568,42 +570,52 @@ pub fn workbook_text(bytes: &[u8], most: usize, cancel: &AtomicBool) -> Result<(
         }
         let part = parts.iter().find(|(known, ..)| known == id).filter(|(_, kind, _)| kind == "worksheet");
         let Some(xml) = part.map(|(_, _, part)| text_part(bytes, &entries, part)).transpose()?.flatten() else {
-            out.push_str(&format!("# Sheet {}: {name}{hidden}\n(no cells: a chart)\n", at + 1));
+            put_unread_sheet(&mut out, at + 1, name, *hidden, "no cells: a chart");
             continue;
         };
         inflated += xml.len();
         let bounds = Bounds { rows: usize::MAX, columns: 1 << 14, cell: MOST_CELL_READ, shown: most - out.len(), cells: MOST_CELLS_READ, styles: Some(&styles) };
-        let (mut rows, total) = sheet_rows(&xml, &strings, &bounds);
+        let (rows, total) = sheet_rows(&xml, &strings, &bounds);
         let left_out = total - rows.len();
-        for (_, cells) in &mut rows {
-            while cells.last().is_some_and(|cell| cell.trim().is_empty()) {
-                cells.pop();
-            }
-        }
-        rows.retain(|(_, cells)| !cells.is_empty());
-        out.push_str(&format!("# Sheet {}: {name} ({} rows{hidden})\n", at + 1, rows.len() + left_out));
-        let widest = rows.iter().map(|(_, cells)| cells.len()).max().unwrap_or(0);
-        if widest > 0 {
-            out.push_str("row");
-            for column in 0..widest {
-                out.push('\t');
-                out.push_str(&letters_of(column));
-            }
-            out.push('\n');
-        }
-        for (number, cells) in &rows {
-            out.push_str(&number.to_string());
-            for cell in cells {
-                out.push('\t');
-                out.push_str(&one_line(cell));
-            }
-            out.push('\n');
-        }
-        if left_out > 0 {
-            out.push_str(&format!("({left_out} more rows of this sheet were not read: it is too large to be read whole)\n"));
-        }
+        put_sheet(&mut out, at + 1, name, *hidden, rows, left_out);
     }
     Ok((out, sheets.len()))
+}
+
+/// A sheet that is only named, and why.
+pub(crate) fn put_unread_sheet(out: &mut String, at: usize, name: &str, hidden: bool, why: &str) {
+    out.push_str(&format!("# Sheet {at}: {}{}\n({why})\n", one_line(name), if hidden { ", hidden" } else { "" }));
+}
+
+/// A sheet as [`workbook_text`] says it is: its heading, its columns' letters and its rows, and how many rows more it has.
+pub(crate) fn put_sheet(out: &mut String, at: usize, name: &str, hidden: bool, mut rows: Vec<Row>, left_out: usize) {
+    for (_, cells) in &mut rows {
+        while cells.last().is_some_and(|cell| cell.trim().is_empty()) {
+            cells.pop();
+        }
+    }
+    rows.retain(|(_, cells)| !cells.is_empty());
+    out.push_str(&format!("# Sheet {at}: {} ({} rows{})\n", one_line(name), rows.len() + left_out, if hidden { ", hidden" } else { "" }));
+    let widest = rows.iter().map(|(_, cells)| cells.len()).max().unwrap_or(0);
+    if widest > 0 {
+        out.push_str("row");
+        for column in 0..widest {
+            out.push('\t');
+            out.push_str(&letters_of(column));
+        }
+        out.push('\n');
+    }
+    for (number, cells) in &rows {
+        out.push_str(&number.to_string());
+        for cell in cells {
+            out.push('\t');
+            out.push_str(&one_line(cell));
+        }
+        out.push('\n');
+    }
+    if left_out > 0 {
+        out.push_str(&format!("({left_out} more rows of this sheet were not read: it is too large to be read whole)\n"));
+    }
 }
 
 /// A cell's words on one line, with no tab of their own: a line is a row here, and a tab parts its cells.
