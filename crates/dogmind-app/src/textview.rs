@@ -793,6 +793,7 @@ unsafe extern "system" fn scroll_window_ex(this: *mut Host, dx: i32, dy: i32, sc
     if IsWindowVisible(host.window) == 0 {
         host.missing(host.client());
     } else if crate::frametrace::on() {
+        crate::frametrace::moved(host.window as isize, dx, dy);
         // (what the pixels moved away from, as the system would ask for it)
         let moved = if scroll.is_null() { host.client() } else { *scroll };
         let within = if clip.is_null() { moved } else { *clip };
@@ -1154,6 +1155,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         WM_SIZE => {
             host.rect_changed();
             InvalidateRect(window, std::ptr::null(), 0);
+            dirty(window, host.client());
             return 0;
         }
         WM_SETCURSOR if wparam as HWND == window && (lparam & 0xFFFF) as u32 == HTCLIENT => {
@@ -1189,6 +1191,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             host.rect_changed();
             if message == EM_SETRECT {
                 InvalidateRect(window, std::ptr::null(), 0);
+                dirty(window, host.client());
             }
             return 0;
         }
