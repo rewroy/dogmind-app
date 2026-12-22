@@ -71,7 +71,7 @@ or limits apply to them, and nothing a terminal shows is sent to the model.
 
 Conversations are kept as plain JSON lines in `%LOCALAPPDATA%\DogmindApp\sessions`, and are not encrypted unless you turn that on in *Settings > Privacy*. Off is the default, and it costs nothing.
 
-- **What is encrypted.** Every message of a conversation, one line at a time (AES-256-GCM; a line cannot be moved to another file or another place, and a line changed by a byte is reported as damage, never dropped without a word); the pictures of a conversation, each whole; the notes the model keeps for later sessions, and the ones it forgot; the index of a session's undo points, which holds the first words of what you asked. An encrypted session still begins with one plain line that says it is encrypted, with the file's random id and a fingerprint of the key, and nothing of the conversation. Writing stays one appended line at a time, so the disk is written no more than before.
+- **What is encrypted.** Every message of a conversation, one line at a time (AES-256-GCM; a line cannot be moved to another file or another place, and a line changed by a byte is reported as damage, never dropped without a word); the pictures of a conversation, each whole; the notes the model keeps for later sessions, and the ones it forgot; your tasks; the index of a session's undo points, which holds the first words of what you asked. An encrypted session still begins with one plain line that says it is encrypted, with the file's random id and a fingerprint of the key, and nothing of the conversation. Writing stays one appended line at a time, so the disk is written no more than before.
 - **What is not.** The files of your workspaces and the copies kept to undo an edit (they lie in the workspace as they are, whatever is chosen). The timing record beside each session (`.trajectory.jsonl`: counts, times, names, outcomes and short hashes, never what was said; it does name the files a tool touched and a command's first word, and holds the one line a server said of a failure). The settings. A picture you open in the panel beside the conversation, and the copies of attached pictures that commands can read, are put in plain in `attachments`, which is emptied at every start of the app.
 - **Turning it on.** You type a passphrase twice and are shown a recovery code, once; the box *Remember on this PC* is ticked unless you clear it. Then the conversations you already have are encrypted one at a time, with progress: each is written whole beside the old file and renamed over it, so that a crash or a power cut leaves every file either all old or all new, and the next start finishes what is left. New conversations are encrypted as they begin, and plain ones still open as they are. Nothing is changed while a conversation is at work.
 - **The key.** A random 256-bit key encrypts the conversations. It is kept only wrapped (AES-256-GCM) in `conversation-key.json`, under a key made with scrypt from your passphrase, under a key made with scrypt from the recovery code (about 160 bits), and, if *Remember on this PC* is ticked, under Windows' DPAPI for your Windows user. Either the passphrase or the recovery code opens the conversations, on this PC, on another, or after Windows is installed again; the DPAPI copy opens them on this PC for you alone, and with it the app asks nothing when it starts. Without it, a dialog asks for the passphrase (or the recovery code, and then a new passphrase), and until it is answered no conversation is opened or written.
@@ -159,6 +159,14 @@ wants to be worked on. What the model reads is kept as small as a local model ne
 It can ask you a question with choices (`ask_user`), and in plan mode it puts its plan up for your approval (`submit_plan`) and
 carries it out once you approve.
 
+`read_file` also reads the text of a PDF, a Word document (`.docx`, `.doc`) an Excel workbook (`.xlsx`, `.xls`, every sheet) and a PowerPoint presentation (`.pptx`: each slide's words, tables, chart figures and notes), wherever it lies: drop one on the message box and ask about it. A PDF is
+read by the bundled Python in the sandbox, with no network. Pictures are not read, so a scanned PDF is said to have no text, and a file that needs a password, some encrypted PDFs and the
+files from before Word 97 or Excel 5 are refused with the reason. The numbers Word puts before paragraphs by itself are read from a `.docx`, not from a `.doc`. The document itself is never changed by a read, and `create_file` does not write text over a Word, Excel, PowerPoint or PDF file. PowerPoint files from before 2007 (`.ppt`) are not read.
+
+Ask for slides and it makes a `.pptx` with the bundled Python, following a skill that comes with the app (`powerpoint`). Charts and tables are PowerPoint's own, to be
+changed there. PowerPoint is not needed, and nothing here shows the slides as it would: the model reads the file back, and `read_file` says where words seem to run out of their box, boxes stand over each other or
+go off the slide, and placeholders are empty. Those are estimates from the sizes in the file, so look the slides through before you use them.
+
 A file of more than 800 lines read with no place in it comes as its outline, and any long tool result (a command's output, a search, an edit's report, a diff, an MCP tool's answer) is kept whole in
 `%TEMP%\dogmind-output` for a week, its report saying where to read the rest; so is what a compaction trims of an old output. A command left running in the background shows, at each `command_status`, what it has printed since the
 last look: a dev server's ready line among it.
@@ -185,6 +193,17 @@ go on after the first, the hour's passing after the second). Your Stop ends the 
 button flashes until you look, the tray says so when the window is hidden, and nothing approves for it. The panel on the right lists what is waiting, each with a stop of its own, and the list of
 sessions marks one that has something waiting. Closing the window leaves all of it going, in the tray; Quit from the tray ends it. Commands and waits do not outlive the app, and nothing watches
 files or listens for anything from outside it.
+
+## Tasks
+
+*Tasks*, in the sidebar (or `/tasks`), lists what runs by itself. A task has a name, what to do, a folder, and a time: once, every hour, every day, Monday to Friday, every week, or every month (day 31
+is the last day of a shorter month). When the time comes, a session of its own starts in that folder with those words as its first message, out of sight, and appears in the list of sessions under the task's name;
+the tray says when it has finished. *Run now* starts one at once, *Open the last run* shows what it did, and the switch keeps a task without running it. Under the tasks, the page lists the
+background commands and waits of every session, each with a button that opens its session and one that stops it.
+
+Dogmind has to be running, and the tray is enough: it is not started for a task. A task missed while it was closed runs once at the next start, however many times were missed. One task runs at a
+time, and a time that comes while the same task is still running is let go by. A run is always in *Auto*, whatever *When to ask* is set to, and what *Auto* still asks about, such as a dangerous command or one that needs the network, waits for you; once you have opened its session and its turn has ended, it asks as your other sessions do. A task whose folder is not there
+does not run, and the tray and the page say so. Tasks are kept in the app's data folder, in `tasks\tasks.json`, encrypted when conversations are; while those are locked, no task starts.
 
 ## Straydog
 

@@ -21,6 +21,7 @@ use dogmind_agent::prompt::typed_text;
 use dogmind_agent::rules;
 use dogmind_agent::read_folders;
 use dogmind_agent::safety::{AlwaysScope, Mode};
+use dogmind_agent::schedule::How;
 use dogmind_agent::session;
 use dogmind_agent::trajectory::SessionUsage;
 use dogmind_agent::tools::{FileChange, GitInfo};
@@ -65,6 +66,7 @@ use crate::markdown;
 use crate::settings::{self, Kind, ProviderConfig, Settings, TEXT_SIZES};
 
 mod files_panel;
+mod tasks_panel;
 mod term_panel;
 mod timeline_view;
 
@@ -278,6 +280,8 @@ const M_DISPLAY: usize = 9310; // ..+ 3
 const M_THEME: usize = 9320; // ..+ 3
 const M_ANSWERS: usize = 9330; // ..+ 3
 const M_WEB_CHOICE: usize = 9350; // ..+ 2
+const M_TASK_REPEAT: usize = 9360; // ..+ 6
+const M_TASK_WEEKDAY: usize = 9370; // ..+ 7
 const DISPLAY_LANGUAGES: [(&str, &str); 3] = [("system", "As Windows is set"), ("en", "English"), ("ja", "日本語")];
 const THEMES: [(&str, &str); 3] = [("system", "As Windows is set"), ("dark", "Dark"), ("light", "Light")];
 const ANSWER_LANGUAGES: [(&str, &str); 3] = [("auto", "As you write: Japanese on this system"), ("ja", "Japanese, always"), ("en", "English, always")];
@@ -305,6 +309,11 @@ const ID_TEXT_SIZE: isize = 9630; // ..+ TEXT_SIZES
 const ID_SKILL_TOGGLE: isize = 10000; // ..+ as many skills as there are
 const ID_MEMORY_REMOVE: isize = 10400; // ..+ as many notes as there are
 const ID_MODE_SELECT: isize = 9614;
+const ID_TASKS: isize = 9660;
+const ID_TASK_REPEAT: isize = 9661;
+const ID_TASK_WEEKDAY: isize = 9662;
+const ID_TASK: isize = 12000; // ..+ 4 for each task there is
+const ID_TASK_GOING: isize = 12400; // ..+ 2 for each thing going on
 const ID_KEY_REPLACE: isize = 9615;
 const ID_KEY_REMOVE: isize = 9616;
 const ID_ADVANCED: isize = 9617;
@@ -369,6 +378,28 @@ const WAITING_LISTED: usize = 6;
 const RECONNECT_MS: u32 = 5000;
 /// How often the ring turns while there is work.
 const SPINNER_MS: u32 = 33;
+/// How long the ring-only activity line stays quiet (with no answer text arriving or waiting to reveal) before naming that it is still waiting.
+const QUIET_ACTIVITY_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What text and elapsed seconds to show beside the spinner ring, if any.
+/// When `activity` is blank (ring-only while prose streams), falls back to `"Waiting for a response…"`
+/// once `quiet_elapsed` reaches `QUIET_ACTIVITY_AFTER` so a silent pause never looks frozen.
+fn activity_label(activity: &str, elapsed: f32, quiet_elapsed: Option<f32>) -> Option<String> {
+    if !activity.trim().is_empty() {
+        let text = if elapsed >= 3.0 {
+            format!("{activity}   {}", tf("{0} s", &[&(elapsed as u32)]))
+        } else {
+            activity.to_string()
+        };
+        return Some(text);
+    }
+    let quiet = quiet_elapsed?;
+    if quiet >= QUIET_ACTIVITY_AFTER.as_secs_f32() {
+        Some(format!("{}   {}", t("Waiting for a response…"), tf("{0} s", &[&(quiet as u32)])))
+    } else {
+        None
+    }
+}
 /// How often text goes into the transcript as an answer comes. The view moves on every frame; to insert costs a millisecond or more, and
 /// nobody reads the difference between thirty insertions a second and more of them.
 const REVEAL_EVERY_MS: u128 = 30;
@@ -386,6 +417,10 @@ const SCROLL_UP_TAKES: std::time::Duration = std::time::Duration::from_millis(50
 const FOLLOW_TIME: f32 = 0.2;
 /// The slowest a following view moves, in pixels a second at 96 dpi: it arrives, rather than creeping for ever.
 const FOLLOW_LEAST: i32 = 30;
+/// How quickly the view covers what the wheel has asked for: in this many seconds, all but a third of it.
+const WHEEL_TIME: f32 = 0.045;
+/// The slowest it goes, in pixels a second at 96 dpi.
+const WHEEL_LEAST: i32 = 180;
 
 /// What the frames of an answer coming in are asked for with, and what keeps them from piling up on a busy window.
 struct FrameClock {
@@ -480,6 +515,43 @@ fn follow_step(behind: i32, speed: f32, carried: f32, seconds: f32, least: f32) 
     (step, speed, if step == behind { 0.0 } else { reach - step as f32 })
 }
 
+/// How many of `count` places, each further down than the one before, have their top above `below`. Asked of a few of them: where each is, is the text's to
+/// say, and asked at each paint of all that a conversation of a thousand calls has under the view, it took 110 ms of the 118 a step of the wheel did.
+fn begun_above(count: usize, below: i32, top: impl Fn(usize) -> i32) -> usize {
+    let (mut first, mut last) = (0, count);
+    while first < last {
+        let middle = (first + last) / 2;
+        if top(middle) < below {
+            first = middle + 1;
+        } else {
+            last = middle;
+        }
+    }
+    first
+}
+
+/// How many lines a notch of the wheel is to go, as the person has set it in Windows: 3 unless they have, and u32::MAX for a page.
+unsafe fn wheel_lines() -> u32 {
+    let mut lines = 3u32;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, std::ptr::addr_of_mut!(lines).cast(), 0);
+    lines
+}
+
+/// How far a notch goes in pixels, where three lines are `three`: never more than most of the `page` in view, so that what was read last is still there.
+fn wheel_distance(lines: u32, three: i32, page: i32) -> i32 {
+    let most = (page * 9 / 10).max(1);
+    if lines == u32::MAX { most } else { (i64::from(three) * i64::from(lines) / 3).min(i64::from(most)) as i32 }
+}
+
+/// One frame of a view the wheel moves: the whole pixels of the `left` it has to go, up or down, and the part of a pixel carried to the next frame.
+/// Fastest at once and slower as it arrives, so that the page answers the finger with the first frame.
+fn wheel_step(left: i32, carried: f32, seconds: f32, least: f32) -> (i32, f32) {
+    let distance = left.abs() as f32;
+    let reach = (distance * (1.0 - (-seconds / WHEEL_TIME).exp())).max(least * seconds) + carried;
+    let step = (reach as i32).min(left.abs());
+    (step * left.signum(), if step == left.abs() { 0.0 } else { reach - step as f32 })
+}
+
 // Menu ids.
 const M_PROVIDERS: usize = 110;
 const M_MODELS: usize = 111;
@@ -501,7 +573,7 @@ const M_PROVIDER: usize = 200; // and on
 const M_MODEL_CHOICE: usize = 9500; // and on
 
 /// What `/` offers, in this order.
-const COMMANDS: [(&str, &str); 51] = [
+const COMMANDS: [(&str, &str); 52] = [
     ("/setup", "Go through the first setup again"),
     ("/report", "Write what can be sent about a problem"),
     ("/export", "Export this conversation as Markdown or JSON: /export [json]"),
@@ -534,6 +606,7 @@ const COMMANDS: [(&str, &str); 51] = [
     ("/plan", "Look and plan first, and change nothing until you say"),
     ("/skills", "The skills of this folder, from Claude's and Codex's folders too"),
     ("/memory", "What is kept between sessions"),
+    ("/tasks", "What runs by itself: tasks you set, and what goes on in the background"),
     ("/mcp", "MCP server status, /mcp candidates, /mcp import [NAME]"),
     ("/permissions", "What may always run in this folder"),
     ("/think", "Show or hide the thinking"),
@@ -1356,6 +1429,16 @@ fn warms_on_connect(straydog: bool, nothing_waits: bool) -> bool {
     straydog && nothing_waits
 }
 
+/// How long after asking for a conversation to be read ahead it is asked for again while the person writes on: a server that was busy, or still loading, may be free by then.
+/// (The agent reads a conversation once, however often it is asked.)
+const READ_AHEAD_ASKED_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether what the person writes has the open conversation read ahead: `ready` is a connected Straydog with nothing at work or waiting to go. `asked`: how long ago it was
+/// last asked for in this conversation. Never when a conversation is only opened, which would have the GPU read each one the person looks through.
+fn reads_ahead(ready: bool, asked: Option<std::time::Duration>) -> bool {
+    ready && asked.map_or(true, |ago| ago >= READ_AHEAD_ASKED_AGAIN)
+}
+
 /// What the dog says on an empty chat, one to each new chat. In English whatever the display language: it is the dog's own voice, not a label.
 const GREETINGS: [&str; 8] = [
     "What are we sniffing out today?",
@@ -1580,6 +1663,10 @@ struct Parked {
     /// What it has going or waiting in the background, as its agent last said, and when that was said.
     waiting: Waiting,
     waiting_taken: std::time::Instant,
+    /// The task this is a run of, until its first turn has ended.
+    task: Option<u64>,
+    /// A task began it, and the person has not looked at it since: it runs in Auto, whatever the mode is set to.
+    by_itself: bool,
 }
 
 #[derive(Clone)]
@@ -1640,6 +1727,10 @@ enum Panel {
     Tools,
     /// What the model keeps between sessions, for `/memory`.
     Memory,
+    /// What runs by itself: the tasks the person set, and what every session has going in the background.
+    Tasks,
+    /// A task, new or to be changed.
+    TaskEdit,
     /// Whether conversations are encrypted, and the passphrase and the recovery code that go with it.
     Privacy,
     /// The choice to encrypt, with the passphrase it asks for.
@@ -2363,6 +2454,7 @@ struct App {
     /// What the model keeps between sessions, as the Memory page last read it, and a button to take out each.
     memory_notes: Vec<(&'static str, String)>,
     memory_remove: Vec<HWND>,
+    tasks: tasks_panel::Tasks,
     /// The app's own file and its engine's, as they were when it started: a new build changes them.
     builds: Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)>,
     /// A new build seen once, to be seen the same again before it is offered.
@@ -2711,6 +2803,8 @@ struct App {
     restoring_draft: bool,
     /// When a key last went to the composer.
     composer_typed_at: Option<std::time::Instant>,
+    /// When the open conversation was last asked to be read ahead ([`reads_ahead`]).
+    read_ahead_asked: Option<std::time::Instant>,
     // Pictures.
     attach_button: HWND,
     /// What goes with the next message, and the windows that show it.
@@ -2771,6 +2865,11 @@ struct App {
     follow_end: bool,
     /// What a fine wheel has sent the transcript that has not added up to a pixel yet, in 120ths.
     wheel_rest: i32,
+    /// How far the wheel has the transcript still to go, in pixels, the part of a pixel not moved yet, and whether it was a fine one (a touchpad's),
+    /// which sends every step of its own glide.
+    wheel_left: i32,
+    wheel_carried: f32,
+    wheel_fine: bool,
     /// When the person last did.
     scrolled_up_at: Option<std::time::Instant>,
     line_start: bool,
@@ -2795,6 +2894,8 @@ struct App {
     activity: String,
     /// When the work the activity line tells of began: what it shows, with a turning ring, so that waiting is seen to be waiting.
     activity_since: Option<std::time::Instant>,
+    /// When the ring-only activity line last went quiet (no answer text arriving or waiting to reveal).
+    activity_quiet_since: Option<std::time::Instant>,
     /// What the request's text came to when it began (its first report), and how many tokens it has written since, while no word of its answer has come:
     /// shown small beside "Thinking…", which says nothing else of thinking that is not shown.
     thinking_base: Option<u64>,
@@ -3310,6 +3411,13 @@ pub(crate) unsafe fn paint_overlays(window: HWND, device: HDC, dx: i32, dy: i32)
     if window == app.transcript {
         app.paint_overlay_icons(device, dx, dy);
     }
+}
+
+/// The corners of the transcript's cards, in what is being drawn of it: before it is on the window, so that no card is seen square for a moment.
+/// Gives the corners outside what is being drawn that the window has as they no longer are: they are to be drawn too.
+pub(crate) unsafe fn round_cards(window: HWND, pieces: &[crate::textview::Piece]) -> Vec<RECT> {
+    let Some(app) = app() else { return Vec::new() };
+    if window == app.transcript { app.round_user_cards(pieces) } else { Vec::new() }
 }
 
 /// What the notice says, and the words on its button.
@@ -3903,7 +4011,7 @@ impl App {
             // cut in the middle where they met.
             let after_pictures = std::mem::take(&mut self.turn_words_due);
             if !after_pictures {
-                self.user_cards.push(UserCard { start, kind: CardKind::Person, shape: None, looked_at: None });
+                self.user_cards.push(UserCard { start, kind: CardKind::Person, shape: None });
             }
             let prompt = rail_words(&row.lines.join(" "), 50);
             match self.rail_turns.last_mut() {
@@ -3918,95 +4026,121 @@ impl App {
         } else if std::mem::take(&mut self.block_card_due) {
             // (a block's first row: the block's corners are rounded as a card's are, from where its first line begins)
             let start = text_start(self.transcript, first);
-            self.user_cards.push(UserCard { start, kind: CardKind::Block, shape: None, looked_at: None });
+            self.user_cards.push(UserCard { start, kind: CardKind::Block, shape: None });
         }
     }
 
     /// A table's cell is square, and RichEdit has no other: what is left of the page goes over the corners of each card in
-    /// view. Where a card is comes from its pixels, as the control alone knows its row's edges. Pixels are read in at most one
-    /// DIB capture per paint (`ViewPixels::of`), and corners are composited with cached premultiplied `GdiAlphaBlend` stamps
-    /// (4 blits per card instead of hundreds of `GetPixel`/`SetPixelV` calls).
-    unsafe fn round_user_cards(&mut self, given: HDC, drawn: &[RECT]) {
-        if self.user_cards.is_empty() || self.panel != Panel::Chat {
-            return;
+    /// view, in what is being drawn (`pieces`). Where a card is comes from its pixels, as the control alone knows its row's edges: they are read
+    /// where they are looked at (`ViewPixels`), from the pieces and, outside them, from the window. An end once seen is kept with the card
+    /// (`CardShape`), and a card that has an end out of view is looked at again each time, for that end. Gives the corners outside the pieces that are
+    /// to be drawn again: of an end seen for the first time, square on the window, and of a foot that a card has grown past.
+    unsafe fn round_user_cards(&mut self, pieces: &[crate::textview::Piece]) -> Vec<RECT> {
+        let mut again: Vec<RECT> = Vec::new();
+        if self.user_cards.is_empty() || self.panel != Panel::Chat || pieces.is_empty() {
+            return again;
         }
         let edit = self.transcript;
-        let device = if given.is_null() { GetDC(edit) } else { given };
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(edit, &mut client);
         let radius = scale(self.dpi, ds::radius::CARD_CORNER);
-        let mut view: Option<ViewPixels> = None;
-        // With text above the view, the view's top rows fade it into the page (as the text view draws them): a card that goes on up past them is
-        // not its own colour there, and is looked for below them.
+        // With text above the view, the view's top rows fade it into the page (as the text view draws them): on the window a card that goes on up past them is
+        // not its own colour there, and is looked for below them. In what is being drawn the fades are not there yet.
         let mut scrolled = POINT { x: 0, y: 0 };
         SendMessageW(edit, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(scrolled) as LPARAM);
         let fade = if scrolled.y > 0 && !test_no_fade() { scale(self.dpi, ds::size::TEXT_FADE).min((client.bottom - client.top) / 4) } else { 0 };
-        for user_card in self.user_cards.iter_mut().rev() {
+        let band = RECT { bottom: client.top + fade, ..client };
+        let fade = if pieces.iter().any(|piece| holds(&piece.area, &band)) { 0 } else { fade };
+        let px = ViewPixels::new(edit, client, pieces);
+        let in_reach = begun_above(self.user_cards.len(), client.bottom, |at| {
+            let mut point = POINT { x: 0, y: 0 };
+            SendMessageW(edit, EM_POSFROMCHAR_RICH, std::ptr::addr_of_mut!(point) as WPARAM, self.user_cards[at].start as LPARAM);
+            point.y
+        });
+        for user_card in self.user_cards[..in_reach].iter_mut().rev() {
             let back = user_card.kind.back();
             let mut point = POINT { x: 0, y: 0 };
             SendMessageW(edit, EM_POSFROMCHAR_RICH, std::ptr::addr_of_mut!(point) as WPARAM, user_card.start as LPARAM);
             if point.y < client.bottom {
-                let px = view.get_or_insert_with(|| ViewPixels::of(device, client));
-                // A card that has grown since its shape was taken (the rows of a command's output keep coming) has the card's colour at its old foot and under it: the corners drawn at that foot
-                // are in the card now, and are filled with it; and the card is looked for again, as it is now.
+                // A card that has grown since its foot was seen (the rows of a command's output keep coming) has its own colour at the old foot and under it: the foot is looked for again.
+                let mut grown = false;
                 if let Some(shape) = user_card.shape {
-                    let card = shape.at(point);
-                    let x = card.left + radius;
-                    let foot_here = px.at(x, card.bottom);
-                    let foot_below = px.at(x, card.bottom + 1);
-                    if test_log_on() {
-                        test_log(&format!("card kept {},{},{},{} foot pixels {:06x} {:06x}", card.left, card.top, card.right, card.bottom, foot_here, foot_below));
-                    }
-                    if !test_stale_shapes() && card.bottom >= client.top && card.bottom + 1 < client.bottom && card_has_grown(foot_here, foot_below, back) {
-                        let brush = CreateSolidBrush(back);
-                        for area in foot_corners(&card, radius) {
-                            FillRect(device, &area, brush);
+                    let (x, foot) = (point.x + shape.left + radius, shape.bottom.map(|bottom| point.y + bottom));
+                    if let Some(foot) = foot.filter(|foot| *foot >= client.top && *foot + 1 < client.bottom) {
+                        let feet = foot_corners(&CardArea { bottom: foot, ..shape.at(point, client) }, radius);
+                        // (what comes after a row is drawn with it: a foot that is not being drawn is as it was)
+                        if !test_stale_shapes() && pieces.iter().any(|piece| overlaps(&piece.area, &feet[0])) && card_has_grown(px.at(x, foot), px.at(x, foot + 1), back) {
+                            user_card.shape = Some(CardShape { bottom: None, ..shape });
+                            grown = true;
+                            // (the corners drawn at the old foot are in the card now)
+                            again.extend(feet);
                         }
-                        DeleteObject(brush);
-                        user_card.shape = None;
-                        user_card.looked_at = None;
-                        view = None;
                     }
                 }
-                let found = match user_card.shape {
-                    Some(shape) => {
-                        let mut card = shape.at(point);
-                        // (a corner the paint did not draw again is rounded already: drawn over once more, its edge would go on into the page)
-                        let redrawn = |corner: RECT| drawn.iter().any(|part| overlaps(&corner, part));
-                        card.top_open = !redrawn(RECT { left: card.left, top: card.top, right: card.right + 1, bottom: card.top + radius });
-                        card.bottom_open = !redrawn(RECT { left: card.left, top: card.bottom + 1 - radius, right: card.right + 1, bottom: card.bottom + 1 });
-                        // (selected, it is not the colour of a card, and is left square as it was)
-                        let middle = (card.top.max(client.top) + card.bottom.min(client.bottom - 1)) / 2;
-                        let px = view.get_or_insert_with(|| ViewPixels::of(device, client));
-                        let in_view = !(card.top_open && card.bottom_open) && card.bottom >= client.top && px.at(point.x - 2, middle) == back;
-                        in_view.then_some((card, shape.page))
+                // Neither an end that has been seen nor the edge of the view past which one that has not is, in what is being drawn: nothing to do for it.
+                if let Some(shape) = user_card.shape.filter(|_| !grown) {
+                    let card = shape.at(point, client);
+                    let drawn = |corners: [RECT; 2]| corners.iter().any(|corner| pieces.iter().any(|piece| overlaps(corner, &piece.area)));
+                    if !drawn(head_corners(&card, radius)) && !drawn(foot_corners(&card, radius)) {
+                        if point.y < 0 {
+                            break;
+                        }
+                        continue;
                     }
-                    // (one pixel says when it is above the view, which is where it mostly is by now)
-                    None if view.get_or_insert_with(|| ViewPixels::of(device, client)).at(point.x - 2, point.y.max(client.top + fade)) != back => None,
-                    None if user_card.looked_at.is_some_and(|at| at.elapsed().as_millis() < 250) => None,
-                    None => {
-                        user_card.looked_at = Some(std::time::Instant::now());
-                        let px = view.get_or_insert_with(|| ViewPixels::of(device, client));
-                        find_card(client, point, fade, radius, scale(self.dpi, 3), |x, y| px.at(x, y) == back).map(|mut card| {
-                            let page = px.at(card.left - 1, card.top + radius);
-                            // With the view at the top of the text, the top of the view is the top of a card that reaches it.
-                            card.top_open = card.top_open && scrolled.y > 0;
-                            // (what goes on below where the card was found to end, or above where it begins, in a colour that is not the page's, is the card in the fade at an edge of the view: it is
-                            // not rounded there, as its end is not in sight)
-                            card.bottom_open |= card.bottom + 1 < client.bottom && px.at(card.left + radius, card.bottom + 1) != page;
-                            card.top_open |= card.top > client.top && px.at(card.left + radius, card.top - 1) != page;
-                            if test_log_on() {
-                                test_log(&format!("card found {},{},{},{} top_open={} bottom_open={}", card.left, card.top, card.right, card.bottom, card.top_open, card.bottom_open));
-                            }
-                            if !card.top_open && !card.bottom_open {
-                                user_card.shape = Some(CardShape::around(&card, point, page));
-                            }
-                            (card, page)
-                        })
+                }
+                let kept = user_card.shape.filter(|shape| shape.stands(&shape.at(point, client), client, client.top + fade, radius, pieces, |x, y| px.at(x, y)));
+                // (an end not seen yet, and the card still its own colour where the view ends: it is out of view as before, and is not looked for in every frame of a long block)
+                let known = kept.filter(|shape| {
+                    if grown {
+                        return false;
                     }
+                    let goes_on = |y: i32| px.at(point.x + shape.left + radius, y) == back;
+                    (shape.top.is_some() || goes_on(client.top + fade)) && (shape.bottom.is_some() || goes_on(client.bottom - 1))
+                });
+                let seen = if known.is_some() { known } else {
+                    // (one pixel says when it is above the view, which is where it mostly is by now: past the corner, which has the page's colour once it is round)
+                    let here = px.at(point.x - 2, (point.y + radius).max(client.top + fade).min(client.bottom - 1)) == back;
+                    let found = here.then(|| find_card(client, point, fade, radius, scale(self.dpi, 3), |x, y| px.at(x, y) == back)).flatten().map(|mut card| {
+                        let page = px.at(card.left - 1, card.top + radius);
+                        // With the view at the top of the text, the top of the view is the top of a card that reaches it.
+                        card.top_open = card.top_open && scrolled.y > 0;
+                        // (what goes on below where the card was found to end, or above where it begins, in a colour that is not the page's, is the card in the fade at an edge of the view: it is
+                        // not rounded there, as its end is not in sight)
+                        card.bottom_open |= card.bottom + 1 < client.bottom && px.at(card.left + radius, card.bottom + 1) != page;
+                        card.top_open |= card.top > client.top && px.at(card.left + radius, card.top - 1) != page;
+                        if test_log_on() {
+                            test_log(&format!("card found {},{},{},{} top_open={} bottom_open={}", card.left, card.top, card.right, card.bottom, card.top_open, card.bottom_open));
+                        }
+                        let new = CardShape::around(&card, point, page);
+                        // (an end seen before is where it was: out of view now, or with its corners round, which the walk stops short in)
+                        let before = kept.filter(|shape| (shape.left, shape.right) == (new.left, new.right));
+                        let shape = CardShape { top: before.and_then(|shape| shape.top).or(new.top), bottom: before.and_then(|shape| shape.bottom).or(new.bottom), ..new };
+                        let card = shape.at(point, client);
+                        // An end seen for the first time, whose corners are not in what is being drawn, is on the window square.
+                        let ends = [shape.top.filter(|_| before.is_none_or(|before| before.top.is_none())).map(|_| head_corners(&card, radius)), shape.bottom.filter(|_| before.is_none_or(|before| before.bottom.is_none())).map(|_| foot_corners(&card, radius))];
+                        again.extend(ends.into_iter().flatten().flatten());
+                        user_card.shape = Some(shape);
+                        shape
+                    });
+                    found.or(kept)
                 };
-                if let Some((card, page)) = found {
-                    paint_rounded_card_corners(device, &card, radius, page);
+                if let Some(shape) = seen {
+                    let card = shape.at(point, client);
+                    for piece in pieces {
+                        // (a corner this does not draw again is rounded already: drawn over once more, its edge would go on into the page)
+                        let redrawn = |corners: [RECT; 2]| corners.iter().any(|corner| overlaps(corner, &piece.area));
+                        let part = CardArea {
+                            left: card.left - piece.left,
+                            right: card.right - piece.left,
+                            top: card.top - piece.top,
+                            bottom: card.bottom - piece.top,
+                            top_open: card.top_open || !redrawn(head_corners(&card, radius)),
+                            bottom_open: card.bottom_open || !redrawn(foot_corners(&card, radius)),
+                        };
+                        if !(part.top_open && part.bottom_open) {
+                            paint_rounded_card_corners(piece.device, &part, radius, shape.page);
+                        }
+                    }
                 }
             }
             // Those above this one have scrolled out of view.
@@ -4014,9 +4148,8 @@ impl App {
                 break;
             }
         }
-        if given.is_null() {
-            ReleaseDC(edit, device);
-        }
+        again.retain(|corner| !pieces.iter().any(|piece| holds(&piece.area, corner)));
+        again
     }
 
     /// RTF at the end of the transcript, its text in this colour.
@@ -4783,7 +4916,7 @@ impl App {
         if let Some(block_at) = block_at {
             let start = text_start(self.transcript, block_at);
             let at = self.user_cards.iter().position(|card| card.start > start).unwrap_or(self.user_cards.len());
-            self.user_cards.insert(at, UserCard { start, kind: CardKind::Block, shape: None, looked_at: None });
+            self.user_cards.insert(at, UserCard { start, kind: CardKind::Block, shape: None });
         }
     }
 
@@ -5278,7 +5411,7 @@ impl App {
         self.picture_blocks.push(PictureBlock { start, paths, tiles, fold, words, span, width, alone, right });
         // (a message's card begins at its pictures, whether words follow them or not)
         if alone || right {
-            self.user_cards.push(UserCard { start, kind: if right { CardKind::Person } else { CardKind::Block }, shape: None, looked_at: None });
+            self.user_cards.push(UserCard { start, kind: if right { CardKind::Person } else { CardKind::Block }, shape: None });
         }
         if right {
             self.rail_turns.push(TurnMark { start, prompt: tf("{0} pictures", &[&pictures.len()]) });
@@ -5894,7 +6027,7 @@ impl App {
         // The answers: a copy icon at the row's start, and the branch icon beside it.
         let size = scale(dpi, ds::size::ICON_BUTTON);
         let forks = self.current_session.is_some();
-        for at in (0..self.answers.len()).rev() {
+        for at in (0..begun_above(self.answers.len(), height, |at| ask(self.answers[at].0).y)).rev() {
             let point = ask(self.answers[at].0);
             if point.y < -size {
                 break;
@@ -5910,7 +6043,7 @@ impl App {
         // The blocks of code: at the top right of each, inside it.
         let size = scale(dpi, 24);
         let x = self.transcript_rect.1 - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) * 3 / 5 - size - scale(dpi, 4);
-        for at in (0..self.blocks.len()).rev() {
+        for at in (0..begun_above(self.blocks.len(), height, |at| ask(self.blocks[at].at).y)).rev() {
             if !self.blocks[at].found {
                 self.blocks[at].at = text_start(self.transcript, self.blocks[at].at);
                 self.blocks[at].found = true;
@@ -5925,10 +6058,8 @@ impl App {
         }
         // The rows of calls that have more to show: at the end of their words.
         let size = scale(dpi, 20);
-        for at in (0..self.runs.len()).rev() {
-            if self.runs[at].first < 0 {
-                continue;
-            }
+        let written: Vec<usize> = (0..self.runs.len()).filter(|at| self.runs[*at].first >= 0).collect();
+        for &at in written[..begun_above(written.len(), height, |place| ask(self.runs[written[place]].head_end).y)].iter().rev() {
             let point = ask(self.runs[at].head_end);
             if point.y < -size {
                 break;
@@ -5941,7 +6072,7 @@ impl App {
         // card's, less the space its rows keep at each side of their words: as much at the right as the first of its words stands from the card's left edge.)
         let (left_edge, right_edge) = (self.transcript_rect.0, self.column_right - self.transcript_area.left);
         let gap = scale(dpi, ds::space::S);
-        for at in (0..self.card_slots.len()).rev() {
+        for at in (0..begun_above(self.card_slots.len(), height, |at| ask(self.card_slots[at].start).y)).rev() {
             let room = &self.card_slots[at];
             let point = ask(room.start);
             if point.y + room.tall <= 0 {
@@ -5962,7 +6093,7 @@ impl App {
         }
         // The pictures of the messages: each tile where its card's room is in this frame (the place of the room's character is its top, and the card has its padding there).
         let mut wanted: Vec<(PathBuf, (i32, i32))> = Vec::new();
-        for at in (0..self.picture_blocks.len()).rev() {
+        for at in (0..begun_above(self.picture_blocks.len(), height, |at| ask(self.picture_blocks[at].start).y)).rev() {
             let block = &self.picture_blocks[at];
             let point = ask(block.start);
             if point.y + block.tiles.total_height() < 0 {
@@ -6851,6 +6982,7 @@ impl App {
             }
             "plan" => self.on_menu(M_MODE + 3),
             "memory" => self.set_panel(Panel::Memory),
+            "tasks" => self.set_panel(Panel::Tasks),
             "tools" => {
                 let closed = dogmind_agent::sandbox::closed_tool_folders();
                 if closed.is_empty() {
@@ -6900,7 +7032,7 @@ impl App {
         let label = if self.model.is_empty() { provider } else { self.model.clone() };
         // (said again for every note of a download that goes by on the status line: a chip given the words it has is drawn again for nothing)
         set_text_if_changed(self.model_chip, &label);
-        let mode = self.current_mode();
+        let mode = if self.tasks.by_itself { Mode::Auto } else { self.current_mode() };
         let name = MODES.iter().find(|(known, _)| *known == mode).map_or("", |(_, name)| name);
         set_text_if_changed(self.mode_chip, t(name));
         let efforts = self.efforts();
@@ -6941,11 +7073,18 @@ impl App {
         let text = if self.stop_asked && !text.is_empty() { t("Stopping…").to_string() } else { text };
         if text.is_empty() {
             self.activity_since = None;
-        } else if self.activity_since.is_none() {
-            self.activity_since = Some(std::time::Instant::now());
+            self.activity_quiet_since = None;
+        } else {
+            if self.activity_since.is_none() {
+                self.activity_since = Some(std::time::Instant::now());
+            }
+            if !text.trim().is_empty() {
+                self.activity_quiet_since = None;
+            }
         }
         if self.activity != text {
             self.activity = text;
+            self.activity_second = 0;
             InvalidateRect(self.window, &self.activity_area, 0);
         }
     }
@@ -7003,7 +7142,9 @@ impl App {
         let side_width = sidebar - 2 * inset;
         let new_top = s(ds::space::S);
         place(self.new_session, inset, new_top, side_width, side_row);
-        let search_top = new_top + side_row + s(ds::space::HAIR);
+        let tasks_top = new_top + side_row + s(ds::space::HAIR);
+        place(self.tasks.button, inset, tasks_top, side_width, side_row);
+        let search_top = tasks_top + side_row + s(ds::space::HAIR);
         if !bare && !squeezed {
             shapes.push(Shape::Icon { name: "search", area: rect(inset + s(ds::space::M), search_top, s(ds::size::ICON), side_row), size: s(ds::size::ICON), color: theme::soft() });
         }
@@ -7023,6 +7164,7 @@ impl App {
         place(self.settings_button, inset, foot, side_width - side_row - s(ds::space::XS), side_row);
         place(self.help_button, sidebar - inset - side_row, foot, side_row, side_row);
         show(self.new_session, !bare && !squeezed);
+        show(self.tasks.button, !bare && !squeezed);
         show(self.side, !bare && !squeezed);
         show(self.settings_button, !bare && !squeezed);
 
@@ -7772,7 +7914,7 @@ impl App {
 
     /// Whether this panel is shown as a dialog over the app. The first run has the window to itself.
     fn is_dialog(&self, panel: Panel) -> bool {
-        matches!(panel, Panel::Rename | Panel::ConfirmDelete | Panel::RemoveRemaining | Panel::ConfirmRemove | Panel::Sessions | Panel::Rewind | Panel::CryptoOn | Panel::CryptoPassphrase | Panel::CryptoCode | Panel::CryptoOff | Panel::CryptoWork | Panel::Unlock) || (!self.onboarding && (matches!(panel, Panel::Help | Panel::About) || is_settings_place(panel)))
+        matches!(panel, Panel::Tasks | Panel::TaskEdit | Panel::Rename | Panel::ConfirmDelete | Panel::RemoveRemaining | Panel::ConfirmRemove | Panel::Sessions | Panel::Rewind | Panel::CryptoOn | Panel::CryptoPassphrase | Panel::CryptoCode | Panel::CryptoOff | Panel::CryptoWork | Panel::Unlock) || (!self.onboarding && (matches!(panel, Panel::Help | Panel::About) || is_settings_place(panel)))
     }
 
     /// The controls that move between the window and a dialog as they are needed, and those that only a dialog has.
@@ -7793,6 +7935,7 @@ impl App {
         all.extend([self.mcp_add, self.mcp_save, self.mcp_remove, self.mcp_cancel, self.mcp_vars]);
         all.extend(self.skill_toggles.iter().copied());
         all.extend(self.memory_remove.iter().copied());
+        all.extend(self.tasks.controls());
         all.push(self.vision_delete);
         all.push(self.about_report);
         all.extend(self.read_folder_remove.iter().copied());
@@ -7903,7 +8046,7 @@ impl App {
         let (rows, chosen) = self.nav_rows();
         let (card_width, wanted_height) = match self.panel {
             Panel::Rename | Panel::ConfirmDelete | Panel::RemoveRemaining | Panel::ConfirmRemove | Panel::CryptoPassphrase | Panel::CryptoCode | Panel::CryptoOff => (s(ds::size::SHORT_DIALOG).min(width - 2 * margin), 0),
-            Panel::Sessions | Panel::Rewind => (s(ds::size::LIST_DIALOG).min(width - 2 * margin), 0),
+            Panel::Sessions | Panel::Rewind | Panel::TaskEdit => (s(ds::size::LIST_DIALOG).min(width - 2 * margin), 0),
             Panel::Help => ds::dialog_size((width, height), 80, (s(640), s(420)), (s(800), s(640)), margin),
             // (the settings are as large as their largest page, the models' three panes: the pages, the list of models and the one chosen in it; the
             // dialog keeps its size from page to page)
@@ -7962,7 +8105,7 @@ impl App {
         let close = s(ds::size::ICON_BUTTON);
         place(self.modal_close, card.right - s(ds::space::M) - close, card.top + s(ds::space::M), close, close);
         // (what has its own way out needs no cross)
-        show(self.modal_close, nav > 0);
+        show(self.modal_close, nav > 0 || self.panel == Panel::Tasks);
         let row_height = s(ds::size::NAV_ROW);
         for (at, button) in self.nav_buttons.iter().enumerate() {
             match rows.get(at) {
@@ -8386,6 +8529,8 @@ impl App {
                 form.used.push(self.doc);
                 form.y = 0;
             }
+            Panel::Tasks => self.build_tasks_page(form),
+            Panel::TaskEdit => self.build_task_form(form),
             Panel::Rename => {
                 form.frame(0, form.width, self.fields[0]);
                 form.end_row(s(ds::size::CONTROL));
@@ -9365,7 +9510,11 @@ impl App {
         if self.activity.is_empty() || self.panel != Panel::Chat || self.waits_for_person() {
             return;
         }
-        let second = self.activity_since.map_or(0, |since| since.elapsed().as_secs());
+        let second = if !self.activity.trim().is_empty() {
+            self.activity_since.map_or(0, |since| since.elapsed().as_secs())
+        } else {
+            self.activity_quiet_since.map_or(0, |since| since.elapsed().as_secs())
+        };
         if second != self.activity_second {
             self.activity_second = second;
             InvalidateRect(self.window, &self.activity_area, 0);
@@ -9427,13 +9576,15 @@ impl App {
                 let elapsed = self.activity_since.map_or(0.0, |since| since.elapsed().as_secs_f32());
                 spinner(device, self.spinner_area(), (elapsed * 300.0) % 360.0, theme::line(), theme::accent(), s(ds::space::HAIR) as f32);
                 let words = RECT { left: area.left + s(30), ..area };
-                if overlaps(&words, &dirty) && !self.activity.trim().is_empty() {
-                    let text = if elapsed >= 3.0 { format!("{}   {}", self.activity, tf("{0} s", &[&(elapsed as u32)])) } else { self.activity.clone() };
-                    draw_text(device, &text, words, self.fonts.body, theme::text(), ONE_LINE);
-                    // (how far the thinking has come, small, as nothing else says it where it is not shown)
-                    if self.thinking_tokens > 0 && self.activity == t("Thinking…") {
-                        let after = RECT { left: words.left + text_width(self.fonts.body, &text) + s(ds::space::M), ..words };
-                        draw_text(device, &tf("{0} tokens", &[&cards::token_count_words(self.thinking_tokens)]), after, self.fonts.small, theme::faint(), ONE_LINE);
+                let quiet = self.activity_quiet_since.map(|since| since.elapsed().as_secs_f32());
+                if overlaps(&words, &dirty) {
+                    if let Some(text) = activity_label(&self.activity, elapsed, quiet) {
+                        draw_text(device, &text, words, self.fonts.body, theme::text(), ONE_LINE);
+                        // (how far the thinking has come, small, as nothing else says it where it is not shown)
+                        if self.thinking_tokens > 0 && self.activity == t("Thinking…") {
+                            let after = RECT { left: words.left + text_width(self.fonts.body, &text) + s(ds::space::M), ..words };
+                            draw_text(device, &tf("{0} tokens", &[&cards::token_count_words(self.thinking_tokens)]), after, self.fonts.small, theme::faint(), ONE_LINE);
+                        }
                     }
                 }
             }
@@ -9627,6 +9778,7 @@ impl App {
 
     /// The view to a turn: its message near the top, as far as the conversation goes.
     unsafe fn jump_to_turn(&mut self, at: usize) {
+        self.stop_wheel();
         let Some(turn) = self.rail_turns.get(at) else { return };
         let edit = self.transcript;
         let mut point = POINT { x: 0, y: 0 };
@@ -9697,6 +9849,7 @@ impl App {
 
     /// Dragging: the view follows the pointer.
     unsafe fn drag_thumb(&mut self, y: i32, grab: i32) {
+        self.stop_wheel();
         let bar = self.transcript_bar();
         let strip = self.thumb_strip();
         let (range, page) = (bar.nMax - bar.nMin + 1, bar.nPage as i32);
@@ -10091,6 +10244,8 @@ impl App {
                 }
                 self.panel_log = t("Only the agent's own edits come back. What this overwrites is saved first.").into();
             }
+            Panel::Tasks => self.tasks_page_opened(),
+            Panel::TaskEdit => self.task_form_opened(),
             Panel::Memory => {
                 self.panel_title = t("Memory").into();
                 let memory_folder = self.folder.join("memory");
@@ -10371,7 +10526,7 @@ impl App {
         if self.modal_open {
             let (rows, chosen) = self.nav_rows();
             SetFocus(match panel {
-                Panel::Rename | Panel::CryptoOn | Panel::CryptoPassphrase => self.fields[0],
+                Panel::Rename | Panel::TaskEdit | Panel::CryptoOn | Panel::CryptoPassphrase => self.fields[0],
                 Panel::Unlock if self.crypt.damaged.is_none() => self.fields[0],
                 Panel::Sessions | Panel::Rewind if !self.list_rows.is_empty() => self.list,
                 _ if rows.is_empty() => self.modal,
@@ -11292,8 +11447,10 @@ impl App {
         for (idx, card) in person_cards.iter().enumerate() {
             let mut origin = POINT { x: 0, y: 0 };
             SendMessageW(self.transcript, EM_POSFROMCHAR_RICH, std::ptr::addr_of_mut!(origin) as WPARAM, card.start as LPARAM);
-            let hit = if let Some(shape) = card.shape {
-                let area = shape.at(origin);
+            let hit = if let Some(shape) = card.shape.filter(|shape| shape.top.is_some() && shape.bottom.is_some()) {
+                let mut client: RECT = std::mem::zeroed();
+                GetClientRect(self.transcript, &mut client);
+                let area = shape.at(origin, client);
                 x >= area.left && x <= area.right && y >= area.top && y <= area.bottom
             } else {
                 let next_start = person_cards.get(idx + 1).map_or(i32::MAX, |next| next.start);
@@ -12199,6 +12356,7 @@ impl App {
             drop(cipher);
         }
         self.policy.set_locked();
+        self.tasks_locked();
         if let Some(current) = self.current_session.take() {
             self.crypt.resume = Some(current);
         }
@@ -12799,10 +12957,14 @@ impl App {
 
     /// An agent for what comes on screen next, connected as the others are.
     unsafe fn spawn_agent(&self) -> (Handle, Receiver<Event>) {
+        self.spawn_agent_in(self.workspace.clone(), self.current_mode())
+    }
+
+    unsafe fn spawn_agent_in(&self, workspace: PathBuf, mode: Mode) -> (Handle, Receiver<Event>) {
         let (sender, events) = channel();
         let waker = self.poster.clone();
         let handle = agent::start(
-            agent_config(&self.settings, &self.folder, self.workspace.clone(), self.current_mode(), self.mcp.clone(), self.policy.clone()),
+            agent_config(&self.settings, &self.folder, workspace, mode, self.mcp.clone(), self.policy.clone()),
             sender,
             Box::new(move || waker.wake()),
         );
@@ -12924,6 +13086,8 @@ impl App {
             woken: std::mem::take(&mut self.woken_turn),
             waiting: std::mem::take(&mut self.waiting),
             waiting_taken: self.waiting_taken,
+            task: self.tasks.on_screen.take(),
+            by_itself: std::mem::take(&mut self.tasks.by_itself),
         });
         self.running = false;
         self.stop_asked = false;
@@ -12952,6 +13116,7 @@ impl App {
         self.totals = SessionUsage::default();
         self.rate = None;
         self.current_session = Some(path.clone());
+        self.read_ahead_asked = None;
         let _ = self.agent.commands.send(Command::Resume(path));
         self.set_panel(Panel::Chat);
         InvalidateRect(self.side, std::ptr::null(), 0);
@@ -12965,6 +13130,7 @@ impl App {
         let _ = free.commands.send(Command::Quit);
         self.events = parked.events;
         self.current_session = parked.path;
+        self.read_ahead_asked = None;
         self.workspace = parked.workspace;
         self.preview_follows_workspace();
         self.session_title = parked.title;
@@ -12978,6 +13144,11 @@ impl App {
         // (one that stands by has no turn at work: it has what waits for it to wake)
         self.running = parked.running;
         self.woken_turn = parked.woken;
+        self.tasks.on_screen = parked.task;
+        self.tasks.by_itself = parked.by_itself;
+        if !parked.running {
+            self.mode_given_back();
+        }
         self.waiting = parked.waiting;
         self.waiting_taken = parked.waiting_taken;
         self.todos = parked.todos;
@@ -14354,6 +14525,26 @@ impl App {
         if starts_the_engine(self.engine_waits, self.setup_holds_off_the_engine(), self.engine_failed_at.map(|at| at.elapsed())) {
             self.connect();
         }
+        self.read_ahead();
+    }
+
+    /// Whether the composer holds the beginning of a message.
+    unsafe fn writes_a_message(&self) -> bool {
+        let text = get_text(self.composer);
+        !text.trim().is_empty() && !text.trim_start().starts_with('/')
+    }
+
+    fn can_read_ahead(&self) -> bool {
+        let ready = self.connected && !self.running && !self.server_checking && self.current_session.is_some() && warms_on_connect(self.straydog, self.queued.is_empty());
+        reads_ahead(ready, self.read_ahead_asked.map(|at| at.elapsed()))
+    }
+
+    /// The open conversation is read by the server while its next message is written.
+    fn read_ahead(&mut self) {
+        if self.can_read_ahead() {
+            self.read_ahead_asked = Some(std::time::Instant::now());
+            let _ = self.agent.commands.send(Command::WarmConversation);
+        }
     }
 
     /// Starts using the active provider: stops what the last one needed and connects on another thread.
@@ -14697,6 +14888,7 @@ impl App {
         self.timeline_will_ask(&out.card);
         self.running = true;
         self.stop_asked = false;
+        self.read_ahead_asked = None;
         self.update_buttons();
         let _ = self.agent.commands.send(send_command(out));
     }
@@ -14960,7 +15152,10 @@ impl App {
         let parked = &mut self.parked[at];
         match event {
             Event::SessionFile(path) => {
-                parked.path = Some(path);
+                parked.path = Some(path.clone());
+                if let Some(task) = parked.task {
+                    self.task_has_session(task, &path);
+                }
                 self.refresh_sessions();
             }
             Event::Content(text) => parked.partial.push_str(&text),
@@ -15084,6 +15279,9 @@ impl App {
                 let parked = &mut self.parked[at];
                 let (title, failed, woken) = (parked.title.clone(), std::mem::take(&mut parked.failed), std::mem::take(&mut parked.woken));
                 let (path, notices) = (parked.path.clone(), std::mem::take(&mut parked.notices));
+                if let Some(task) = parked.task.take() {
+                    self.task_ended(task, if failed { How::Failed } else { How::Done });
+                }
                 let words = if title.is_empty() { t("The work is done.").to_string() } else { title };
                 self.attention_note(t(if failed { "Dogmind stopped with an error" } else { "Dogmind has finished" }), &words);
                 if let (Some(path), true) = (&path, failed) {
@@ -15135,6 +15333,9 @@ impl App {
             let text = std::mem::take(&mut self.reveal);
             self.append_answer(&text);
         }
+        if !self.activity.is_empty() && self.activity.trim().is_empty() && self.activity_quiet_since.is_none() {
+            self.activity_quiet_since = Some(std::time::Instant::now());
+        }
     }
 
     /// A frame: some more of the answer if it is time, and the view some way nearer its end. All of it is on screen when this returns, in time for
@@ -15159,6 +15360,9 @@ impl App {
             self.revealing = true;
             self.append_answer(&chunk);
             self.revealing = false;
+            if self.reveal.is_empty() && !self.activity.is_empty() && self.activity.trim().is_empty() && self.activity_quiet_since.is_none() {
+                self.activity_quiet_since = Some(std::time::Instant::now());
+            }
         }
         if let Some(trace) = &mut trace {
             trace.part(0);
@@ -15167,7 +15371,12 @@ impl App {
         if trace.is_some() {
             SendMessageW(self.transcript, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(view.0) as LPARAM);
         }
-        let settled = self.scroll_toward_end();
+        // (a view that follows the end is not the wheel's any more)
+        if self.follow_end {
+            self.stop_wheel();
+        }
+        let turned = self.scroll_with_wheel(self.frame_at.elapsed().as_secs_f32().min(0.05));
+        let settled = self.scroll_toward_end() && turned;
         if let Some(trace) = &mut trace {
             SendMessageW(self.transcript, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(view.1) as LPARAM);
             trace.part(1);
@@ -15220,6 +15429,7 @@ impl App {
 
     /// The view at the end, at once, however much has just gone in below it.
     unsafe fn view_to_end(&mut self) {
+        self.stop_wheel();
         let behind = self.behind_the_end();
         if behind > 0 {
             let mut position = POINT { x: 0, y: 0 };
@@ -15228,6 +15438,51 @@ impl App {
             SendMessageW(self.transcript, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
         }
         self.place_thumb();
+    }
+
+    /// The wheel has turned by as many pixels of the transcript: its frames take the view there.
+    unsafe fn turn_wheel(&mut self, pixels: i32, fine: bool) {
+        if pixels == 0 {
+            return;
+        }
+        // (turned back, it goes back from where the view is, and not once it has been where it was going)
+        if (self.wheel_left > 0) != (pixels > 0) {
+            self.stop_wheel();
+        }
+        self.wheel_left += pixels;
+        self.wheel_fine = fine;
+        // (with Windows's animations off too, as the view that follows an answer: it is the page under the finger, and a leap of a notch loses the line being read)
+        self.want_frames();
+    }
+
+    /// What the wheel had still to go is not gone: something else says where the view is now.
+    fn stop_wheel(&mut self) {
+        (self.wheel_left, self.wheel_carried) = (0, 0.0);
+    }
+
+    /// A frame of `seconds` of the wheel's scrolling. True once the view is where it was to be.
+    unsafe fn scroll_with_wheel(&mut self, seconds: f32) -> bool {
+        if self.wheel_left == 0 {
+            return true;
+        }
+        let edit = self.transcript;
+        let mut position = POINT { x: 0, y: 0 };
+        SendMessageW(edit, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(position) as LPARAM);
+        // (no further than the end at the foot of the view: RichEdit takes a place past it, with nothing but the page under the last answer)
+        let bar = self.transcript_bar();
+        let last = (bar.nMax - bar.nPage as i32 + 1).max(0);
+        self.wheel_left = (position.y + self.wheel_left).clamp(0, last.max(position.y)) - position.y;
+        let (step, carried) = if self.wheel_fine { (self.wheel_left, 0.0) } else { wheel_step(self.wheel_left, self.wheel_carried, seconds, scale(self.dpi, WHEEL_LEAST) as f32) };
+        self.wheel_left -= step;
+        self.wheel_carried = carried;
+        if step != 0 {
+            position.y += step;
+            SendMessageW(edit, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
+            self.place_thumb();
+            // (what moved under the pointer is what it is on now)
+            self.overlay_pointer_again();
+        }
+        self.wheel_left == 0
     }
 
     /// True once the view is at the end, or does not follow it.
@@ -15364,6 +15619,14 @@ impl App {
                 // (what is shown of it has its keys hidden: the reply stays as the model wrote it)
                 let shown = self.stream_mask.push(&text);
                 self.reveal.push_str(&shown);
+                if !self.activity.is_empty() && self.activity.trim().is_empty() {
+                    let was_showing_quiet = self.activity_quiet_since.is_some_and(|since| since.elapsed() >= QUIET_ACTIVITY_AFTER);
+                    self.activity_quiet_since = self.reveal.is_empty().then(std::time::Instant::now);
+                    self.activity_second = 0;
+                    if was_showing_quiet {
+                        InvalidateRect(self.window, &self.activity_area, 0);
+                    }
+                }
                 self.want_frames();
             }
             Event::AssistantEnded => {
@@ -15528,7 +15791,7 @@ impl App {
                 self.pending = Some(approval);
                 InvalidateRect(self.side, std::ptr::null(), 0);
                 self.layout();
-                let in_a_field = [self.composer, self.feedback, self.find_field, self.side_search, self.card_field, self.timeline.search, self.term.rename_field, self.picker_search, self.mcp_vars].contains(&GetFocus())
+                let in_a_field = [self.composer, self.feedback, self.find_field, self.side_search, self.card_field, self.timeline.search, self.term.rename_field, self.picker_search, self.mcp_vars, self.tasks.prompt].contains(&GetFocus())
                     || self.fields.contains(&GetFocus());
                 if approval_takes_focus(in_a_field, GetWindowTextLengthW(self.composer) == 0, self.composer_typed_at.map(|at| at.elapsed())) {
                     if !self.modal_open {
@@ -15769,6 +16032,10 @@ impl App {
                 self.interjected.clear();
                 self.stop_asked = false;
                 let failed = std::mem::take(&mut self.turn_failed);
+                self.mode_given_back();
+                if let Some(task) = self.tasks.on_screen.take() {
+                    self.task_ended(task, if cancelled { How::Stopped } else if failed { How::Failed } else { How::Done });
+                }
                 if !cancelled {
                     let title = if self.session_title.is_empty() { t("The work is done.").to_string() } else { self.session_title.clone() };
                     self.attention_note(t(if failed { "Dogmind stopped with an error" } else { "Dogmind has finished" }), &title);
@@ -15873,6 +16140,11 @@ impl App {
                 // (the agent looks for itself whether its session has begun: words on the page here may be only an earlier failure)
                 if warms_on_connect(straydog, self.queued.is_empty()) {
                     let _ = self.agent.commands.send(Command::WarmPrefix);
+                }
+                // (what is written started the engine, or was written while it was away: the conversation it is for is read now)
+                self.read_ahead_asked = None;
+                if self.writes_a_message() {
+                    self.read_ahead();
                 }
                 self.dispatch_queued_now();
             }
@@ -16757,6 +17029,8 @@ impl App {
                 }
             }
             (Panel::General, 0) => open_in_browser(&self.folder.display().to_string()),
+            (Panel::Tasks, _) => self.tasks_page_button(at),
+            (Panel::TaskEdit, _) => self.task_form_button(at),
             (Panel::Instructions, 0) => {
                 if self.leave_page() {
                     self.say_in_panel(t("Saved."));
@@ -16954,6 +17228,7 @@ impl App {
         ] {
             set_text(window, t(words));
         }
+        self.tasks_changed();
         for (edit, words) in [(self.feedback, "Reason or a word with your yes (optional)"), (self.find_field, "Find in this conversation"), (self.card_field, "Write your own answer…"), (self.side_search, "Search sessions"), (self.timeline.search, "Search the timeline")] {
             let cue = wide(t(words));
             SendMessageW(edit, EM_SETCUEBANNER, 0, cue.as_ptr() as LPARAM);
@@ -17002,6 +17277,7 @@ impl App {
 
     unsafe fn on_menu(&mut self, id: usize) {
         match id {
+            _ if self.tasks_menu(id) => {}
             _ if (M_DISPLAY..M_DISPLAY + DISPLAY_LANGUAGES.len()).contains(&id) => {
                 self.settings.display_language = DISPLAY_LANGUAGES[id - M_DISPLAY].0.to_string();
                 self.save();
@@ -17076,7 +17352,11 @@ impl App {
                 let (mode, _) = MODES[id - M_MODE];
                 self.settings.mode = mode.name().to_string();
                 let _ = self.agent.commands.send(Command::SetMode(mode));
-                self.every_agent(|live| live.mode = mode);
+                // (what the person chooses is for the session they look at, and those they began)
+                self.tasks.by_itself = false;
+                for handle in std::iter::once(&self.agent).chain(self.parked.iter().filter(|parked| !parked.by_itself).map(|parked| &parked.agent)) {
+                    handle.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mode = mode;
+                }
                 self.save();
                 self.update_status();
             }
@@ -17388,6 +17668,9 @@ unsafe extern "system" fn transcript_subclass(window: HWND, message: u32, wparam
     let wheel_up = message == WM_MOUSEWHEEL && ((wparam >> 16) & 0xFFFF) as u16 as i16 > 0;
     let bar_up = message == WM_VSCROLL && matches!((wparam & 0xFFFF) as i32, SB_LINEUP | SB_PAGEUP | SB_THUMBTRACK | SB_THUMBPOSITION);
     let keys_up = message == WM_KEYDOWN && matches!(wparam as u16, VK_UP | VK_PRIOR | VK_HOME);
+    if matches!(message, WM_VSCROLL | WM_KEYDOWN | WM_LBUTTONDOWN) {
+        app.stop_wheel();
+    }
     if wheel_up || bar_up || keys_up {
         app.follow_end = false;
         app.scrolled_up_at = Some(std::time::Instant::now());
@@ -17416,42 +17699,39 @@ unsafe extern "system" fn transcript_subclass(window: HWND, message: u32, wparam
         // six points. So a notch went far or hardly at all, and differently at another width of the window. It goes the same distance now,
         // in pixels, with what a fine wheel sends kept until it adds up. (With Ctrl it is the control's zoom, left to it.)
         let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
-        app.wheel_rest -= delta * scale(app.dpi, 100);
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(window, &mut client);
+        app.wheel_rest -= delta * wheel_distance(wheel_lines(), scale(app.dpi, 100), client.bottom);
         let pixels = app.wheel_rest / 120;
         app.wheel_rest -= pixels * 120;
-        if pixels != 0 {
-            let mut position = POINT { x: 0, y: 0 };
-            SendMessageW(window, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(position) as LPARAM);
-            // (no further than the end at the foot of the view: RichEdit takes a place past it, with nothing but the page under the last answer)
-            let mut bar: SCROLLINFO = std::mem::zeroed();
-            bar.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
-            bar.fMask = SIF_RANGE | SIF_PAGE;
-            GetScrollInfo(window, SB_VERT, &mut bar);
-            let last = (bar.nMax - bar.nPage as i32 + 1).max(0);
-            position.y = (position.y + pixels).clamp(0, last);
-            SendMessageW(window, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
-        }
+        app.turn_wheel(pixels, delta % 120 != 0);
         0
     } else {
         CallWindowProcW(base, window, message, wparam, lparam)
     };
-    if matches!(message, WM_VSCROLL | WM_MOUSEWHEEL | WM_KEYDOWN | WM_LBUTTONUP | WM_SIZE) {
+    if matches!(message, WM_VSCROLL | WM_KEYDOWN | WM_LBUTTONUP | WM_SIZE) {
         app.place_thumb();
         // (what moved under the pointer is what it is on now)
-        if matches!(message, WM_VSCROLL | WM_MOUSEWHEEL | WM_KEYDOWN) {
+        if matches!(message, WM_VSCROLL | WM_KEYDOWN) {
             app.overlay_pointer_again();
         }
     }
     if matches!(message, WM_PAINT | WM_TIMER) && app.panel == Panel::Chat {
         app.follow_the_thumb();
     }
-    if matches!(message, WM_PAINT | WM_PRINT | WM_PRINTCLIENT) {
+    // (the text view rounds them itself, before what it draws is on the window: round_cards)
+    if matches!(message, WM_PAINT | WM_PRINT | WM_PRINTCLIENT) && !crate::textview::wanted() {
         if message != WM_PAINT {
             GetClientRect(window, &mut about_to_paint);
         }
-        // (the parts the text view drew, which may be less than the rectangle around what was to be drawn)
-        let drawn = if message == WM_PAINT { crate::textview::drawn_parts(window) } else { None }.unwrap_or_else(|| vec![about_to_paint]);
-        app.round_user_cards(wparam as HDC, &drawn);
+        let given = wparam as HDC;
+        let device = if given.is_null() { GetDC(window) } else { given };
+        for corner in app.round_user_cards(&[crate::textview::Piece::drawn_on(device, about_to_paint)]) {
+            InvalidateRect(window, &corner, 0);
+        }
+        if given.is_null() {
+            ReleaseDC(window, device);
+        }
     }
     result
 }
@@ -17578,8 +17858,6 @@ struct UserCard {
     start: i32,
     kind: CardKind,
     shape: Option<CardShape>,
-    /// When it was last looked for and not seen whole: a card taller than the view is never seen whole, and all the view's pixels are not read for each of its paints.
-    looked_at: Option<std::time::Instant>,
 }
 
 /// What a card is, which says its colour: the theme's of now, as a card outlives a change of theme.
@@ -17641,66 +17919,147 @@ fn test_stale_shapes() -> bool {
     cfg!(debug_assertions) && *ON.get_or_init(|| std::env::var_os("DOGMIND_TEST_STALE_SHAPES").is_some())
 }
 
-/// A card's edges from the start of its text, and the colour of the page around it.
-#[derive(Clone, Copy)]
+/// The squares at the two upper corners of a card.
+fn head_corners(card: &CardArea, radius: i32) -> [RECT; 2] {
+    foot_corners(card, radius).map(|corner| RECT { top: card.top, bottom: card.top + radius, ..corner })
+}
+
+/// Whether `inner` is all in `area`.
+fn holds(area: &RECT, inner: &RECT) -> bool {
+    area.left <= inner.left && area.top <= inner.top && area.right >= inner.right && area.bottom >= inner.bottom
+}
+
+/// A card's edges from the start of its text, as far as they have been seen, and the colour of the page around it.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct CardShape {
     left: i32,
     right: i32,
-    top: i32,
-    bottom: i32,
+    /// None: not seen yet. A card taller than the view has one end out of it at least.
+    top: Option<i32>,
+    bottom: Option<i32>,
     page: u32,
 }
 
 impl CardShape {
     fn around(card: &CardArea, text: POINT, page: u32) -> CardShape {
-        CardShape { left: card.left - text.x, right: card.right - text.x, top: card.top - text.y, bottom: card.bottom - text.y, page }
+        CardShape {
+            left: card.left - text.x,
+            right: card.right - text.x,
+            top: (!card.top_open).then_some(card.top - text.y),
+            bottom: (!card.bottom_open).then_some(card.bottom - text.y),
+            page,
+        }
     }
 
-    /// Where it is with its text here. An end above or below the view is only clipped.
-    fn at(&self, text: POINT) -> CardArea {
-        CardArea { left: text.x + self.left, right: text.x + self.right, top: text.y + self.top, bottom: text.y + self.bottom, top_open: false, bottom_open: false }
+    /// Where it is with its text here. An end not seen yet is open, and as far as the view goes.
+    fn at(&self, text: POINT, client: RECT) -> CardArea {
+        CardArea {
+            left: text.x + self.left,
+            right: text.x + self.right,
+            top: self.top.map_or(client.top, |top| text.y + top),
+            bottom: self.bottom.map_or(client.bottom - 1, |bottom| text.y + bottom),
+            top_open: self.top.is_none(),
+            bottom_open: self.bottom.is_none(),
+        }
+    }
+
+    /// Whether the card's left edge is there, the page on one side of it and something else on the other: the card's own colour, or its text selected.
+    /// Looked at in what is being drawn, where some of the card is; one whose foot has not been seen may end anywhere in the view by now, and is looked at
+    /// where it begins, past its corner, or from `first`, the first row where a card has its own colour.
+    fn stands(&self, card: &CardArea, client: RECT, first: i32, radius: i32, pieces: &[crate::textview::Piece], pixel: impl Fn(i32, i32) -> u32) -> bool {
+        let (top, bottom) = (card.top.max(client.top), card.bottom.min(client.bottom - 1));
+        let drawn = pieces.iter().map(|piece| (top.max(piece.area.top), bottom.min(piece.area.bottom - 1))).filter(|(top, bottom)| top <= bottom).max_by_key(|(top, bottom)| bottom - top);
+        let middle = if self.bottom.is_none() { (card.top + radius).max(first).min(client.bottom - 1) } else { drawn.map_or((top + bottom) / 2, |(top, bottom)| (top + bottom) / 2) };
+        card.bottom >= client.top && card.top < client.bottom && pixel(card.left - 1, middle) == self.page && pixel(card.left, middle) != self.page
     }
 }
 
-/// What a window shows, read at once: for looking at many of its pixels.
-struct ViewPixels {
-    pixels: Vec<u32>,
+/// What a window shows as it is being drawn: `pieces` of it, and the window around them. Read in columns, each when a pixel of it is first looked at, and from the pieces where they have it: a card's edges are a few columns
+/// and a row of a view that has millions of pixels.
+struct ViewPixels<'a> {
+    window: HWND,
+    pieces: &'a [crate::textview::Piece],
     width: i32,
     height: i32,
+    /// Made when the first pixel is asked for: most paints have no corner in them.
+    reader: std::cell::OnceCell<ColumnReader>,
+    columns: std::cell::RefCell<HashMap<(Option<usize>, i32), Vec<u32>>>,
 }
 
-impl ViewPixels {
-    unsafe fn of(device: HDC, client: RECT) -> ViewPixels {
-        let (width, height) = (client.right.max(0), client.bottom.max(0));
-        let mut pixels = vec![0u32; width as usize * height as usize];
-        let copy = CreateCompatibleDC(device);
-        let mut info: BITMAPINFO = std::mem::zeroed();
-        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height; // from the top down
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        let mut bits = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(copy, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-        if !bitmap.is_null() && !bits.is_null() {
-            let previous = SelectObject(copy, bitmap);
-            BitBlt(copy, 0, 0, width, height, device, 0, 0, SRCCOPY);
+/// The window's device, and a bitmap of a column's size to read through.
+struct ColumnReader {
+    window: HWND,
+    under: HDC,
+    copy: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *const u32,
+}
+
+/// A column's width, and the tallest view it is of. What the window shows takes from a quarter of a millisecond to most of one to read, however little of it is read.
+const COLUMN: (i32, i32) = (32, 8192);
+
+impl<'a> ViewPixels<'a> {
+    fn new(window: HWND, client: RECT, pieces: &'a [crate::textview::Piece]) -> ViewPixels<'a> {
+        ViewPixels { window, pieces, width: client.right.max(0), height: client.bottom.max(0), reader: std::cell::OnceCell::new(), columns: std::cell::RefCell::new(HashMap::new()) }
+    }
+
+    /// A column of a piece, or of the window.
+    unsafe fn column(&self, piece: Option<usize>, column: i32) -> Vec<u32> {
+        let mut pixels = vec![0u32; (COLUMN.0 * COLUMN.1.min(self.height)) as usize];
+        let reader = self.reader.get_or_init(|| ColumnReader::new(self.window, self.height));
+        if !reader.bits.is_null() {
+            let (device, left, top) = piece.map_or((reader.under, 0, 0), |at| (self.pieces[at].device, self.pieces[at].left, self.pieces[at].top));
+            // (a read past the end of a piece leaves what was there, which is never looked at)
+            BitBlt(reader.copy, 0, 0, COLUMN.0, COLUMN.1.min(self.height), device, column * COLUMN.0 - left, -top, SRCCOPY);
             GdiFlush();
-            std::ptr::copy_nonoverlapping(bits as *const u32, pixels.as_mut_ptr(), pixels.len());
-            SelectObject(copy, previous);
-            DeleteObject(bitmap);
+            std::ptr::copy_nonoverlapping(reader.bits, pixels.as_mut_ptr(), pixels.len());
         }
-        DeleteDC(copy);
-        ViewPixels { pixels, width, height }
+        pixels
     }
 
     /// As GetPixel gives it.
     fn at(&self, x: i32, y: i32) -> u32 {
-        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height.min(COLUMN.1) {
             return u32::MAX;
         }
-        let pixel = self.pixels[y as usize * self.width as usize + x as usize];
+        let piece = self.pieces.iter().position(|piece| x >= piece.area.left && x < piece.area.right && y >= piece.area.top && y < piece.area.bottom);
+        let mut columns = self.columns.borrow_mut();
+        // SAFETY: the devices and the bitmap are held for as long as this is, and a column is read whole.
+        let column = columns.entry((piece, x / COLUMN.0)).or_insert_with(|| unsafe { self.column(piece, x / COLUMN.0) });
+        let pixel = column[(y * COLUMN.0 + x % COLUMN.0) as usize];
         ((pixel & 0xFF) << 16) | (pixel & 0xFF00) | ((pixel >> 16) & 0xFF)
+    }
+}
+
+impl ColumnReader {
+    unsafe fn new(window: HWND, height: i32) -> ColumnReader {
+        let under = GetDC(window);
+        let copy = CreateCompatibleDC(under);
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = COLUMN.0;
+        info.bmiHeader.biHeight = -height.clamp(1, COLUMN.1); // from the top down
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(copy, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let previous = if bitmap.is_null() { std::ptr::null_mut() } else { SelectObject(copy, bitmap) };
+        ColumnReader { window, under, copy, bitmap, previous, bits: if bitmap.is_null() { std::ptr::null() } else { bits as *const u32 } }
+    }
+}
+
+impl Drop for ColumnReader {
+    fn drop(&mut self) {
+        // SAFETY: made in `new`, and let go once.
+        unsafe {
+            if !self.bitmap.is_null() {
+                SelectObject(self.copy, self.previous);
+                DeleteObject(self.bitmap);
+            }
+            DeleteDC(self.copy);
+            ReleaseDC(self.window, self.under);
+        }
     }
 }
 
@@ -17833,10 +18192,8 @@ fn find_card(client: RECT, text: POINT, fade: i32, radius: i32, seam: i32, is_ca
     if x <= client.left || x >= client.right || text.y >= client.bottom {
         return None;
     }
-    let from = text.y.max(client.top + fade);
-    if from >= client.bottom {
-        return None;
-    }
+    // (past the corners: one that is round already has the page's colour there)
+    let from = (text.y + radius).max(client.top + fade).min(client.bottom - 1);
     if !is_card(x, from) {
         return None;
     }
@@ -18526,7 +18883,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 page.content_width = None;
             }
             set_button_fonts(app.fonts);
-            for edit in app.fields.into_iter().chain([app.feedback, app.composer_cue, app.find_field, app.card_field, app.side_search, app.term.rename_field, app.timeline.search, app.picker_search, app.mcp_vars]) {
+            for edit in app.fields.into_iter().chain([app.feedback, app.composer_cue, app.find_field, app.card_field, app.side_search, app.term.rename_field, app.timeline.search, app.picker_search, app.mcp_vars, app.tasks.prompt]) {
                 SendMessageW(edit, WM_SETFONT, app.fonts.field as WPARAM, 1);
             }
             old_fonts.destroy();
@@ -18554,6 +18911,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         WM_TIMER if wparam == TIMER_ENGINE => {
             app.watch_preview();
             app.waiting_tick();
+            app.tasks_tick();
             if let Some(reason) = app.engine.as_mut().and_then(Engine::ended) {
                 app.engine = None;
                 // (one that ended before it was ready failed to start; one that had been working may be tried again at once)
@@ -18921,13 +19279,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     app.composer_grow();
                     app.update_send_enabled();
                     // (a command is no message, and has no use for the GPU)
-                    if app.engine_waits && !app.restoring_draft && !get_text(app.composer).trim().is_empty() && !get_text(app.composer).trim_start().starts_with('/') {
+                    if (app.engine_waits || app.can_read_ahead()) && !app.restoring_draft && app.writes_a_message() {
                         app.message_begun();
                     }
                 }
                 return 0;
             }
-            if app.fields.contains(&(lparam as HWND)) || lparam as HWND == app.mcp_vars {
+            if app.fields.contains(&(lparam as HWND)) || [app.mcp_vars, app.tasks.prompt].contains(&(lparam as HWND)) {
                 if code == EN_SETFOCUS as usize || code == EN_KILLFOCUS as usize {
                     app.layout();
                 }
@@ -19020,6 +19378,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 ID_SESSION_ALLOW => app.answer_approval(Decision::ServerForSession),
                 ID_REJECT => app.answer_approval(Decision::Reject),
                 ID_NEW_SESSION => app.new_session(),
+                _ if app.tasks_command(id) => {}
                 ID_TERM_NEW | ID_TERM_START | ID_TERM_AGAIN => {
                     app.terminal_new(None);
                 }
@@ -19483,6 +19842,7 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
         match key {
             // (what is asked before anything is opened, and a change of every conversation under way, have no way out but their own)
             VK_ESCAPE if matches!(app.panel, Panel::Unlock | Panel::CryptoWork) => {}
+            VK_ESCAPE if app.panel == Panel::TaskEdit => app.set_panel(Panel::Tasks),
             VK_ESCAPE => app.set_panel(Panel::Chat),
             VK_TAB if !control => {
                 let mut stops: Vec<HWND> = chosen.0.get(chosen.1).map(|_| app.nav_buttons[chosen.1]).into_iter().collect();
@@ -19782,7 +20142,7 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
     }
     let alt = GetKeyState(VK_MENU as i32) < 0;
     let focus = GetFocus();
-    let in_text_input = [app.feedback, app.composer, app.find_field, app.side_search, app.card_field, app.timeline.search, app.term.rename_field, app.picker_search, app.mcp_vars].contains(&focus)
+    let in_text_input = [app.feedback, app.composer, app.find_field, app.side_search, app.card_field, app.timeline.search, app.term.rename_field, app.picker_search, app.mcp_vars, app.tasks.prompt].contains(&focus)
         || app.fields.contains(&focus);
     if approval_key_allowed(app.pending.is_some(), app.panel == Panel::Chat, app.modal_open, control, alt, in_text_input) {
         match key {
@@ -20643,6 +21003,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             skill_scroll: None,
             memory_notes: Vec::new(),
             memory_remove: Vec::new(),
+            tasks: tasks_panel::Tasks::new(window, pane, control(pane, "EDIT", "", WS_TABSTOP | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32, 0, 0)),
             builds: Vec::new(),
             update_seen: None,
             update_offer: false,
@@ -20892,6 +21253,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             last_connect_error: String::new(),
             restoring_draft: false,
             composer_typed_at: None,
+            read_ahead_asked: None,
             attach_button: make_button(window, ID_ATTACH, "paperclip", ButtonKind::Icon, theme::surface()),
             attachments: Vec::new(),
             shown_plain: None,
@@ -20932,6 +21294,9 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             follow_carried: 0.0,
             follow_end: true,
             wheel_rest: 0,
+            wheel_left: 0,
+            wheel_carried: 0.0,
+            wheel_fine: false,
             scrolled_up_at: None,
             line_start: true,
             thinking_written: false,
@@ -20950,6 +21315,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             thinking: String::new(),
             activity: String::new(),
             activity_since: None,
+            activity_quiet_since: None,
             thinking_base: None,
             thinking_tokens: 0,
             activity_second: 0,
@@ -21003,7 +21369,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         let app = &mut *APP.load(Ordering::Relaxed);
         SendMessageW(app.composer, EM_SETEVENTMASK, 0, ENM_CHANGE as LPARAM);
         SendMessageW(app.note, EM_SETMARGINS, 3, 0); // EC_LEFTMARGIN | EC_RIGHTMARGIN
-        for edit in app.fields.into_iter().chain([app.feedback, app.composer_cue, app.find_field, app.card_field, app.side_search, app.timeline.search, app.picker_search, app.mcp_vars]) {
+        for edit in app.fields.into_iter().chain([app.feedback, app.composer_cue, app.find_field, app.card_field, app.side_search, app.timeline.search, app.picker_search, app.mcp_vars, app.tasks.prompt]) {
             SendMessageW(edit, WM_SETFONT, app.fonts.field as WPARAM, 1);
         }
         app.list_procedure = SetWindowLongPtrW(app.side, GWLP_WNDPROC, list_subclass as *const () as isize);
@@ -22219,6 +22585,15 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_is_read_ahead_as_its_message_is_begun_and_not_at_every_key() {
+        let second = std::time::Duration::from_secs(1);
+        assert!(reads_ahead(true, None), "the first key");
+        assert!(!reads_ahead(true, Some(second)), "the next one");
+        assert!(reads_ahead(true, Some(READ_AHEAD_ASKED_AGAIN)), "a server that was busy may be free");
+        assert!(!reads_ahead(false, None) && !reads_ahead(false, Some(READ_AHEAD_ASKED_AGAIN)), "nothing to ask, or work under way");
+    }
+
+    #[test]
     fn a_picture_reaches_the_server_as_a_data_url() {
         let dir = crate::in_container::tempdir().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -22533,6 +22908,50 @@ mod tests {
     }
 
     #[test]
+    fn what_begins_above_the_foot_of_the_view_is_found_with_few_questions() {
+        for tops in [vec![], vec![5], vec![0, 10, 10, 20, 900], (0..1000).map(|at| at * 7).collect::<Vec<i32>>()] {
+            for below in [-1, 0, 5, 10, 11, 450, 901, 10_000] {
+                let asked = std::cell::Cell::new(0);
+                let found = begun_above(tops.len(), below, |at| { asked.set(asked.get() + 1); tops[at] });
+                assert_eq!(found, tops.iter().filter(|top| **top < below).count(), "{below} in {}", tops.len());
+                assert!(asked.get() <= 10, "{} questions", asked.get());
+            }
+        }
+    }
+
+    #[test]
+    fn a_notch_goes_as_far_as_windows_is_set_to() {
+        assert_eq!(wheel_distance(3, 100, 900), 100);
+        assert_eq!(wheel_distance(7, 100, 900), 233);
+        assert_eq!(wheel_distance(0, 100, 900), 0);
+        assert_eq!(wheel_distance(100, 100, 900), 810);
+        assert_eq!(wheel_distance(u32::MAX, 100, 900), 810);
+        assert_eq!(wheel_distance(u32::MAX, 100, 0), 1);
+    }
+
+    #[test]
+    fn a_view_the_wheel_moves_answers_at_once_and_arrives_at_any_frame_rate() {
+        assert_eq!(wheel_step(0, 0.0, 0.016, 180.0), (0, 0.0));
+        for notch in [100, -100, 175, -1] {
+            for rate in [30.0, 60.0, 120.0, 240.0] {
+                let (mut left, mut carried, mut frames, mut before) = (notch, 0.0, 0, i32::MAX);
+                while left != 0 {
+                    let (step, rest) = wheel_step(left, carried, 1.0 / rate, 180.0);
+                    assert!(step.abs() <= left.abs() && step * notch >= 0, "{step} of {left}");
+                    // (a pixel more for the parts of one that are carried)
+                    assert!(step.abs() <= before.saturating_add(1), "{step} after {before} of {notch} at {rate}");
+                    if frames == 0 && notch.abs() > 1 {
+                        assert!(step.abs() * 20 >= notch.abs(), "{step} of {notch} at {rate}");
+                    }
+                    (left, carried, frames, before) = (left - step, rest, frames + 1, step.abs());
+                }
+                assert!(frames as f32 / rate < 0.35, "{notch}: {frames} frames at {rate}");
+            }
+        }
+        assert_eq!(wheel_step(-40, 0.0, f32::INFINITY, 180.0).0, -40);
+    }
+
+    #[test]
     fn a_following_view_glides_and_arrives_at_any_frame_rate() {
         assert_eq!(follow_step(0, 50.0, 0.5, 0.016, 60.0), (0, 0.0, 0.0));
         assert_eq!(follow_step(-3, 50.0, 0.5, 0.016, 60.0), (0, 0.0, 0.0));
@@ -22568,11 +22987,48 @@ mod tests {
 
     #[test]
     fn a_kept_card_is_where_its_text_is() {
+        let client = RECT { left: 0, top: 0, right: 500, bottom: 300 };
         let card = CardArea { left: 300, right: 480, top: 100, bottom: 140, top_open: false, bottom_open: false };
         let shape = CardShape::around(&card, POINT { x: 322, y: 110 }, 7);
-        let moved = shape.at(POINT { x: 322, y: 60 });
+        let moved = shape.at(POINT { x: 322, y: 60 }, client);
         assert_eq!((moved.left, moved.right, moved.top, moved.bottom), (300, 480, 50, 90));
         assert!(!moved.top_open && !moved.bottom_open);
+    }
+
+    #[test]
+    fn an_end_of_a_card_that_has_been_seen_is_kept_and_the_one_out_of_view_stays_open() {
+        let client = RECT { left: 0, top: 0, right: 500, bottom: 300 };
+        // (its foot is below the view)
+        let card = CardArea { left: 300, right: 480, top: 100, bottom: 299, top_open: false, bottom_open: true };
+        let shape = CardShape::around(&card, POINT { x: 322, y: 110 }, 7);
+        assert_eq!((shape.top, shape.bottom), (Some(-10), None));
+        let moved = shape.at(POINT { x: 322, y: 60 }, client);
+        assert_eq!((moved.top, moved.top_open), (50, false));
+        assert!(moved.bottom_open);
+        // It stands where the page ends at its left edge, its own colour there or that of a selection in it, and nowhere else.
+        let page_up_to = |edge: i32, inside: u32| move |x: i32, _: i32| if x < edge { 7 } else { inside };
+        assert!(shape.stands(&moved, client, 0, 8, &[], page_up_to(300, 9)) && shape.stands(&moved, client, 0, 8, &[], page_up_to(300, 1234)));
+        assert!(!shape.stands(&moved, client, 0, 8, &[], page_up_to(290, 9)) && !shape.stands(&moved, client, 0, 8, &[], page_up_to(310, 9)));
+        let above = CardShape { bottom: Some(20), ..shape }.at(POINT { x: 322, y: -200 }, client);
+        assert!(!shape.stands(&above, client, 0, 8, &[], page_up_to(300, 9)), "above the view");
+        let [left, right] = head_corners(&card, 10);
+        assert_eq!((left.left, left.top, left.right, left.bottom), (300, 100, 310, 110));
+        assert_eq!((right.left, right.top, right.right, right.bottom), (471, 100, 481, 110));
+    }
+
+    #[test]
+    fn a_block_that_has_grown_is_found_with_its_upper_corners_round_already() {
+        let client = RECT { left: 0, top: 0, right: 1380, bottom: 1215 };
+        let radius = 15;
+        // (its text begins at its top row, a few pixels in: inside the corner that the paint before made round)
+        let is_card = |x: i32, y: i32| {
+            let (i, j) = ((x - 90).min(1320 - x), y - 1028);
+            i >= 0 && j >= 0 && y <= 1182 && (i >= radius || j >= radius || corner_cover(radius, i, j) >= 1.0)
+        };
+        assert!(!is_card(97, 1028));
+        let card = find_card(client, POINT { x: 99, y: 1028 }, 50, radius, 5, is_card).expect("the block");
+        assert_eq!((card.left, card.right, card.bottom), (90, 1320, 1182));
+        assert!(!card.bottom_open);
     }
 
     #[test]
@@ -23399,5 +23855,24 @@ mod crypt_tests {
         assert!(diff_path_in_workspace(&ws, "../outside.txt").is_none());
         assert!(diff_path_in_workspace(&ws, &outside.display().to_string()).is_none());
         assert!(diff_path_in_workspace(&ws, "missing.txt").is_none());
+    }
+
+    #[test]
+    fn ring_only_activity_falls_back_to_waiting_label_after_three_quiet_seconds() {
+        // Active non-blank label shows itself, adding seconds from 3 s on.
+        assert_eq!(activity_label("Thinking…", 1.2, None), Some("Thinking…".into()));
+        assert_eq!(activity_label("Thinking…", 5.8, None), Some(format!("Thinking…   {}", tf("{0} s", &[&5u32]))));
+        // Ring-only while text is still revealing (quiet = None) or quiet < 3 s shows no text.
+        assert_eq!(activity_label(" ", 20.0, None), None);
+        assert_eq!(activity_label(" ", 20.0, Some(2.9)), None);
+        // Once quiet >= 3 s, shows localized waiting label with quiet seconds.
+        assert_eq!(
+            activity_label(" ", 20.0, Some(3.0)),
+            Some(format!("{}   {}", t("Waiting for a response…"), tf("{0} s", &[&3u32])))
+        );
+        assert_eq!(
+            activity_label(" ", 45.0, Some(12.7)),
+            Some(format!("{}   {}", t("Waiting for a response…"), tf("{0} s", &[&12u32])))
+        );
     }
 }

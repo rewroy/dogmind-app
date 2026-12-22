@@ -275,12 +275,26 @@ impl Desktop {
     }
 }
 
-/// A command's output: UTF-8, as asked for, or for what ignored that (cmd.exe's own messages) the system's code page.
+/// A command's output: UTF-8, as asked for, or for what ignored that (cmd.exe's own messages) the system's code page. Both can come on one stream, so where the
+/// whole is not UTF-8 each line is read as what it is: one line of cmd.exe's garbled a compiler's errors and the paths of a traceback beside it.
+/// (No character of a console's code page has a line feed as its second byte.)
 pub fn decode(bytes: &[u8]) -> String {
-    use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_string();
     }
+    let mut text = String::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        match std::str::from_utf8(line) {
+            Ok(line) => text.push_str(line),
+            Err(_) => text.push_str(&in_the_code_page(line)),
+        }
+    }
+    text
+}
+
+/// These bytes read in the system's code page.
+fn in_the_code_page(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
     // SAFETY: the buffers are as long as the calls are told.
     unsafe {
         let code_page = GetOEMCP();
@@ -2249,10 +2263,10 @@ fn still_where_it_was(folder: &Path, real: &Path) -> bool {
 }
 
 /// What of the app's folder stays closed to commands, whatever of it is opened ([`records_readable`]): the settings, which may hold a key, and what was set aside of them,
-/// the folders the person has granted and opened, the engine's own settings, the person's notes, instructions and attachments, the MCP servers' list (their headers and their
+/// the folders the person has granted and opened, the engine's own settings, the person's notes, tasks, instructions and attachments, the MCP servers' list (their headers and their
 /// programs' environments), and the key of the conversations wrapped, with its copies. Nothing opens these; a test reads each
 /// from a command once the records are open, and is refused.
-pub const HELD_CLOSED: [&str; 14] = ["settings.json", "settings.json.broken", "workspace-grants.json", "read-folders.json", "engine.toml", "engine.toml.old", "instructions.md", "memory", "attachments", "updates",
+pub const HELD_CLOSED: [&str; 15] = ["settings.json", "settings.json.broken", "workspace-grants.json", "read-folders.json", "engine.toml", "engine.toml.old", "instructions.md", "memory", "tasks", "attachments", "updates",
     // (what holds keys too: the servers' headers and the environments of their programs, and the key of the conversations wrapped, which a passphrase can be tried against)
     "mcp.json", "conversation-key.json", "conversation-key.json.copy", "conversation-key.json.damaged"];
 

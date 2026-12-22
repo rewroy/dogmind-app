@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use rquickjs::context::EvalOptions;
-use rquickjs::{Context, Ctx, Error as EngineError, Function, Promise, Runtime, Value};
+use rquickjs::{qjs, Context, Ctx, Error as EngineError, Function, Promise, Runtime, Value};
 use serde_json::{json, Value as Json};
 
 use crate::tools::cap;
@@ -257,9 +257,9 @@ const SETUP: &str = r#"(function (host, write, names, setTimer, clearTimer, wait
             return String(value);
         }
     };
-    // The engine (quickjs-ng 0.16.2, rquickjs 0.14.0) frees a WeakMap's records wrongly when a symbol keys one (fixed in 0.18.0, #1844:
-    // a use-after-free any script can cause) and miscounts Promise.withResolvers' result on an error (0.17.0, #1692). Until it is 0.18 or
-    // later, a program keys no weak collection by a symbol and has no Promise.withResolvers; the originals stay in this function.
+    // Engines before quickjs-ng 0.18.0 free a WeakMap's records wrongly when a symbol keys one (#1844: a use-after-free any script can
+    // cause) and, before 0.17.0, miscount Promise.withResolvers' result on an error (#1692). The one here (0.18.0, by rquickjs 0.15.0) has
+    // both fixes; still, a program keys no weak collection by a symbol and has no Promise.withResolvers. The originals stay in this function.
     delete Promise.withResolvers;
     // (what the guards call is taken now, before any program: a program can replace Function.prototype.call, Reflect's functions and
     // the arrays' iterator, which would hand it the originals or change what is passed after the check; the arguments go by name)
@@ -522,7 +522,7 @@ fn execute(program: &str, code: &str, names: &[String], limits: &Limits, shared:
             if let Some(result) = promise.result::<Value>() {
                 break result.map_err(|error| describe_engine_error(&ctx, error))?;
             }
-            if ctx.execute_pending_job() {
+            if one_job(&ctx) {
                 continue;
             }
             // Nothing left to do but a timer: the earliest is waited for, and run.
@@ -580,6 +580,18 @@ fn execute(program: &str, code: &str, names: &[String], limits: &Limits, shared:
         }
     });
     Outcome { value, log, error, stopped, calls: Vec::new(), ms, hint }
+}
+
+/// Runs one waiting job, and says whether there was one. `Ctx::drain_jobs` runs them until none is left, and a program that has returned may have left a
+/// loop behind that always has one more: what it returned is looked for between two jobs. What a job throws goes to its promise, or to nobody.
+fn one_job(ctx: &Ctx<'_>) -> bool {
+    let mut ran_in = std::ptr::null_mut();
+    // SAFETY: `ctx` is alive and its runtime is held for as long as it is; the engine writes the context a job ran in, which is not read: the runtime has only this one.
+    let ran = unsafe { qjs::JS_ExecutePendingJob(qjs::JS_GetRuntime(ctx.as_raw().as_ptr()), &mut ran_in) };
+    if ran < 0 {
+        ctx.catch();
+    }
+    ran != 0
 }
 
 /// When a program hits `TypeError: not a function` or `ReferenceError` on a line calling one of [`NOT_CALLABLE`]
@@ -986,6 +998,13 @@ mod tests {
                       }
                       return [map.get(key), seen, refused];";
         assert_eq!(go_alone(hijack).value.as_deref(), Some("[1,0,2]"));
+    }
+
+    /// What a program returned is its result, though a loop it left behind always has one more job.
+    #[test]
+    fn a_program_that_returned_does_not_wait_for_a_loop_it_left_behind() {
+        let outcome = go_alone("(async () => { while (true) await null; })(); await null; return 'done';");
+        assert_eq!((outcome.value.as_deref(), outcome.error, outcome.stopped), (Some("done"), None, None));
     }
 
     #[test]

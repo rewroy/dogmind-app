@@ -105,6 +105,15 @@ pub fn dirty(window: isize, area: [i32; 4]) {
     DIRTY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(area);
 }
 
+/// The pixels of `window` have moved by as much, and what of them was still to be drawn with them, as the system has it.
+pub fn moved(window: isize, dx: i32, dy: i32) {
+    if on() && window == WATCHED.load(Ordering::Relaxed) {
+        for area in DIRTY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter_mut() {
+            *area = [area[0] + dx, area[1] + dy, area[2] + dx, area[3] + dy];
+        }
+    }
+}
+
 /// What is to be drawn since this was last asked: left, top, right, bottom.
 pub fn take_dirty() -> Vec<[i32; 4]> {
     std::mem::take(&mut *DIRTY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))

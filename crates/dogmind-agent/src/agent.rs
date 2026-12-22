@@ -199,6 +199,8 @@ pub enum Command {
     SetSecrets(Vec<PathBuf>),
     /// Have a local engine read what every new session begins with, before the first message needs it.
     WarmPrefix,
+    /// Have it read the conversation as it stands, while the person writes the next message. A conversation it has just been asked to read is not read again.
+    WarmConversation,
     /// The provider to use from now on, its model and its context (0: not known yet).
     Provider(Arc<dyn Provider>, String, u64),
     /// How this agent waits for a server that restarts or stays away, from now on (a test shortens them for its own agent alone).
@@ -1025,6 +1027,46 @@ fn looks_like_a_try(path: &str) -> bool {
     file.starts_with('_') || ["tmp", "temp", "probe", "scratch", "debug"].iter().any(|word| file.contains(word))
 }
 
+/// The files that make a folder a project whose build takes in its sources by where they are, with no file naming them, and those sources' extensions.
+/// (one that begins with a dot is the end of a name)
+const BUILT_BY_FOLDER: [(&str, &[&str]); 7] = [
+    (".csproj", &["cs", "xaml", "resx", "razor", "cshtml"]),
+    (".vbproj", &["vb", "xaml", "resx"]),
+    ("cargo.toml", &["rs"]),
+    ("go.mod", &["go"]),
+    ("pom.xml", &["java", "kt"]),
+    ("build.gradle", &["java", "kt", "groovy"]),
+    ("build.gradle.kts", &["java", "kt", "groovy"]),
+];
+
+/// Whether a file is a source that a project of the workspace takes in by its folder, or such a project's own file: the work's own, though nothing names it.
+/// (A C# project's six sources were told of as files to delete.) Not one whose name, or a folder of it, is a try's: whole words here, as a Template.cs is none.
+fn source_of_a_project(workspace: &Path, file: &Path) -> bool {
+    let Ok(relative) = file.strip_prefix(workspace) else { return false };
+    let names: Vec<String> = relative.iter().map(|part| part.to_string_lossy().to_lowercase()).collect();
+    let Some(name) = names.last() else { return false };
+    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    // (Razor's own files begin with an underscore: _Layout.cshtml, _Imports.razor)
+    let razor = matches!(extension, "razor" | "cshtml");
+    let a_try = names.iter().enumerate().any(|(at, part)| {
+        part.starts_with('_') && !(razor && at + 1 == names.len()) || part.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word, "tmp" | "temp" | "probe" | "scratch"))
+    });
+    if a_try {
+        return false;
+    }
+    let is_project = |name: &str, project: &str| name == project || project.starts_with('.') && name.ends_with(project);
+    if BUILT_BY_FOLDER.iter().any(|(project, _)| is_project(name, project)) {
+        return true;
+    }
+    let projects: Vec<&str> = BUILT_BY_FOLDER.iter().filter(|(_, sources)| sources.contains(&extension)).map(|(project, _)| *project).collect();
+    !projects.is_empty() && file.ancestors().skip(1).take_while(|folder| folder.starts_with(workspace)).any(|folder| {
+        std::fs::read_dir(folder).into_iter().flatten().flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            projects.iter().any(|project| is_project(&name, project))
+        })
+    })
+}
+
 
 
 /// The picture a check_page result says it took: the path after its `read_file`.
@@ -1374,7 +1416,14 @@ struct Agent {
     program_calls: Vec<crate::message::ToolCall>,
     /// What the last warm-up sent, for the conversation that begins next (see [`Agent::ensure_session`]).
     warmed: Option<Warmed>,
+    /// How many messages the conversation had when it was last read ahead: nothing is new to the server until there are others.
+    read_ahead: Option<usize>,
+    /// What came while a conversation was read ahead, to be done before anything that comes later.
+    held: std::collections::VecDeque<Command>,
 }
+
+/// How often a conversation being read ahead looks for what the person does meanwhile.
+const READ_AHEAD_LOOK: Duration = Duration::from_millis(20);
 
 /// The prefix a warm-up had the engine read: its folder, its system prompt, its tools, and the skills they were made with.
 struct Warmed {
@@ -1640,6 +1689,8 @@ impl Agent {
             program: None,
             program_calls: Vec::new(),
             warmed: None,
+            read_ahead: None,
+            held: Default::default(),
         }
     }
 
@@ -1655,11 +1706,11 @@ impl Agent {
         self.emit(Event::Failed(error));
     }
 
-    fn run(&mut self, inbox: Receiver<Command>) {
+    fn run(&mut self, mut inbox: Receiver<Command>) {
         use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
         loop {
             // What the person sent comes before anything that woke the session.
-            let command = match inbox.try_recv() {
+            let command = match self.held.pop_front().map_or_else(|| inbox.try_recv(), Ok) {
                 Ok(command) => command,
                 Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => {
@@ -1685,6 +1736,7 @@ impl Agent {
                     crate::page_check::engine_on_this_machine(provider.on_this_machine());
                     self.provider = Some(provider);
                     self.server_answered = false;
+                    self.read_ahead = None;
                     // (a wait for the server there was is a wait for another one)
                     if self.background.cancel_server_waits() {
                         self.tell_waiting();
@@ -1734,6 +1786,7 @@ impl Agent {
                 Command::SetCodeMode(on) => self.set_code_mode(on),
                 Command::NewSession(workspace) => self.new_session(workspace),
                 Command::WarmPrefix => self.warm_prefix(),
+                Command::WarmConversation => self.warm_conversation(&mut inbox),
                 Command::Resume(path) => self.resume(&path),
                 Command::Compact => {
                     self.cancel.store(false, Ordering::Relaxed);
@@ -2062,6 +2115,7 @@ impl Agent {
 
     fn resume(&mut self, path: &Path) {
         self.server_answered = false;
+        self.read_ahead = None;
         // (nothing is opened until the key is: a plain session too, as what the person sees of the conversations is all or none)
         if self.policy.is_locked() {
             return self.failed(crate::conversation_key::LOCKED.to_string());
@@ -2292,6 +2346,77 @@ impl Agent {
         self.server_answered |= answered;
         if answered {
             self.cancel.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// The conversation read by the server now, for the message being written to go on from: a server that has been restarted, or has answered others since,
+    /// reads all of it again, and the person waited for that after sending (17 times in two weeks of sessions, 914 s in all, 179 s the longest).
+    /// It is sent as it stands, with no message made up after it, and as a request the conversation goes on from: Straydog keeps its state where the last
+    /// generation prompt begins, which is then the place the next message begins, and keeps none there for a request that says `checkpoint: false`.
+    /// A message sent meanwhile waits for it, as it would have to read the same. Anything else the person does ends it: the server has kept what it read.
+    fn warm_conversation(&mut self, inbox: &mut Receiver<Command>) {
+        use std::sync::mpsc::RecvTimeoutError;
+        let Some(provider) = self.provider.clone() else { return };
+        if self.messages.is_empty() || self.read_ahead == Some(self.messages.len()) || !provider.idle() {
+            return;
+        }
+        let req_id = self.traj.request_id();
+        let folder = self.picture_folder();
+        let request = Request { model: &self.model, messages: &self.messages, tools: Some(&self.tool_schemas), effort: self.effort.as_deref(), images: folder.as_deref(), japanese_letters: false, request_id: Some(&req_id) };
+        self.cancel.store(false, Ordering::Relaxed);
+        let (ended, message_waits) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut answered = false;
+        let mut clock = Clock::start();
+        let (streamed, came) = std::thread::scope(|scope| {
+            let (cancel, ended, message_waits) = (&self.cancel, &ended, &message_waits);
+            let watch = scope.spawn(move || {
+                let mut came = Vec::new();
+                while !ended.load(Ordering::Relaxed) {
+                    match inbox.recv_timeout(READ_AHEAD_LOOK) {
+                        Ok(command) => {
+                            let goes_on_from_it = matches!(command, Command::Send(_) | Command::SendWith(..));
+                            // (the window asks again while the person writes on)
+                            if matches!(command, Command::WarmConversation) {
+                                continue;
+                            }
+                            came.push(command);
+                            if !goes_on_from_it {
+                                cancel.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            message_waits.store(true, Ordering::Relaxed);
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => {
+                            cancel.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                came
+            });
+            let streamed = provider.stream(&request, cancel, &mut |delta| {
+                if let Delta::Prefill(done, total) = delta {
+                    // (nobody waits for it until a message has been sent)
+                    if message_waits.load(Ordering::Relaxed) {
+                        self.emit(Event::Reading { done, total });
+                    }
+                    return;
+                }
+                clock.word();
+                answered = true;
+                cancel.store(true, Ordering::Relaxed);
+            });
+            ended.store(true, Ordering::Relaxed);
+            (streamed, watch.join().unwrap_or_default())
+        });
+        self.held.extend(came);
+        self.cancel.store(false, Ordering::Relaxed);
+        self.traced("warm", &req_id, &clock, &streamed);
+        self.server_answered |= answered;
+        // (one that was cut short is worth asking for again; one the server refused is not)
+        if answered || !matches!(streamed, Err(LlmError::Cancelled)) {
+            self.read_ahead = Some(self.messages.len());
         }
     }
 
@@ -3634,7 +3759,11 @@ impl Agent {
         let file_of = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
         // What a file the answer or the request names takes in, by name in its text (a page's src and href, a script's import), and what those take in: the work's
         // own. (A lottery page's three.min.js and style.css were told of as files to delete, the page needing both.)
-        let mut kept: Vec<String> = self.made_this_turn.iter().filter(|path| { let file = file_of(path); !file.is_empty() && (named.contains(&file) || asked.contains(&file)) }).cloned().collect();
+        // And what a project's build takes in by its folder, which no text names.
+        let mut kept: Vec<String> = self.made_this_turn.iter().filter(|path| {
+            let file = file_of(path);
+            !file.is_empty() && (named.contains(&file) || asked.contains(&file) || source_of_a_project(&self.workspace, &resolve(&self.workspace, path)))
+        }).cloned().collect();
         let mut at = 0;
         while at < kept.len() {
             let text = dependency_text(&resolve(&self.workspace, &kept[at])).unwrap_or_default().to_lowercase();
@@ -7482,6 +7611,8 @@ mod tests {
         streams: bool,
         /// An answer's words come in pieces of five characters, as a stream's do.
         streams_text: bool,
+        /// While set, a request is told of as being read, and not answered.
+        reading: AtomicBool,
     }
 
     impl Scripted {
@@ -7496,6 +7627,13 @@ mod tests {
     impl llm::Provider for Scripted {
         fn stream(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<llm::Completion, LlmError> {
             self.seen.lock().unwrap().push((request.messages.to_vec(), request.tools.cloned().unwrap_or(Value::Null)));
+            while self.reading.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(LlmError::Cancelled);
+                }
+                on(Delta::Prefill(1, 2));
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let step = self.steps.lock().unwrap().pop_front();
             let answer = match step {
                 Some(step) => step(cancel),
@@ -7774,6 +7912,110 @@ Body").unwrap();
         assert!(cut.load(Ordering::Relaxed), "the warm-up ended by Stop, and the message came after it");
         assert!(!cancelled, "the flag is the warm-up's to have ended by: the turn clears it as it begins");
         assert_eq!(provider.requests(), 2);
+    }
+
+    fn until_asked(provider: &Scripted, requests: usize) {
+        for _ in 0..4000 {
+            if provider.requests() >= requests {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("request {requests} was never made");
+    }
+
+    /// Nothing is made up after the conversation: a server whose state cannot go back would have kept it past the place the next message begins.
+    #[test]
+    fn a_conversation_is_read_ahead_as_it_stands_once_and_the_next_message_goes_on_from_it() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (run, provider) = scripted_as(dir.path(), Scripted { steps: Mutex::new(vec![says("one"), says("x"), says("two"), says("x")].into()), streams_text: true, ..Scripted::default() }, Mode::Default);
+        run.handle.commands.send(Command::WarmConversation).unwrap();
+        run.handle.commands.send(Command::Send("first".into())).unwrap();
+        until_end(&run, Decision::Approve);
+        assert_eq!(provider.requests(), 1, "a conversation with nothing in it has nothing to read");
+        for _ in 0..3 {
+            run.handle.commands.send(Command::WarmConversation).unwrap();
+        }
+        run.handle.commands.send(Command::Send("second".into())).unwrap();
+        let (_, cancelled) = until_end(&run, Decision::Approve);
+        assert!(!cancelled);
+        assert_eq!(provider.requests(), 3, "read ahead once, however often it is asked for");
+        let said = |at: usize| -> Vec<(String, Option<String>)> { provider.messages(at).into_iter().map(|message| (message.role, message.content)).collect() };
+        let (ahead, turn) = (said(1), said(2));
+        assert_eq!(ahead.last().unwrap(), &("assistant".to_string(), Some("one".to_string())), "it ends with the last answer");
+        assert_eq!(turn[..ahead.len()], ahead[..], "the message's request begins with all of it");
+        assert_eq!(turn.len(), ahead.len() + 2, "and nothing of the reading joined the conversation");
+        {
+            let seen = provider.seen.lock().unwrap();
+            assert_eq!(seen[1].1, seen[2].1, "with the same tools");
+        }
+        run.handle.commands.send(Command::WarmConversation).unwrap();
+        until_asked(&provider, 4);
+        assert_eq!(said(3).last().unwrap().1.as_deref(), Some("two"), "there is more to read after another turn");
+    }
+
+    #[test]
+    fn a_conversation_is_not_read_ahead_on_a_server_that_answers_someone_else() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (run, provider) = scripted_as(dir.path(), Scripted { steps: Mutex::new(vec![says("one"), says("two")].into()), busy: true, ..Scripted::default() }, Mode::Default);
+        run.handle.commands.send(Command::Send("first".into())).unwrap();
+        until_end(&run, Decision::Approve);
+        run.handle.commands.send(Command::WarmConversation).unwrap();
+        run.handle.commands.send(Command::Send("second".into())).unwrap();
+        until_end(&run, Decision::Approve);
+        assert_eq!(provider.requests(), 2);
+    }
+
+    #[test]
+    fn a_message_sent_while_the_conversation_is_read_ahead_waits_for_it_and_is_told_how_far_it_is() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (run, provider) = scripted(dir.path(), vec![says("one"), says("x"), says("two")], Mode::Default);
+        run.handle.commands.send(Command::Send("first".into())).unwrap();
+        until_end(&run, Decision::Approve);
+        provider.reading.store(true, Ordering::Relaxed);
+        run.handle.commands.send(Command::WarmConversation).unwrap();
+        until_asked(&provider, 2);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!run.events.try_iter().any(|event| matches!(event, Event::Reading { .. })), "nobody waits for it yet");
+        run.handle.commands.send(Command::Send("second".into())).unwrap();
+        loop {
+            if let Event::Reading { done, total } = run.events.recv_timeout(Duration::from_secs(20)).expect("how far it is") {
+                assert_eq!((done, total), (1, 2));
+                break;
+            }
+        }
+        assert_eq!(provider.requests(), 2, "the message waits");
+        provider.reading.store(false, Ordering::Relaxed);
+        let (log, cancelled) = until_end(&run, Decision::Approve);
+        assert!(!cancelled && !log.iter().any(|line| line.starts_with("failed:")), "{log:?}");
+        assert_eq!(provider.requests(), 3);
+    }
+
+    /// Opening another conversation, or anything else, does not wait for minutes of reading; what came is done in its order.
+    #[test]
+    fn what_is_no_message_ends_the_reading_ahead_and_is_done_at_once() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (run, provider) = scripted(dir.path(), vec![says("one"), says("two")], Mode::Default);
+        run.handle.commands.send(Command::Send("first".into())).unwrap();
+        until_end(&run, Decision::Approve);
+        provider.reading.store(true, Ordering::Relaxed);
+        run.handle.commands.send(Command::WarmConversation).unwrap();
+        until_asked(&provider, 2);
+        run.handle.commands.send(Command::ListTurns).unwrap();
+        loop {
+            if matches!(run.events.recv_timeout(Duration::from_secs(20)).expect("the turns, while the server would read on"), Event::Turns(_)) {
+                break;
+            }
+        }
+        // One cut short is asked for again.
+        run.handle.commands.send(Command::WarmConversation).unwrap();
+        until_asked(&provider, 3);
+        run.handle.commands.send(Command::NewSession(dir.path().to_path_buf())).unwrap();
+        run.handle.commands.send(Command::Send("elsewhere".into())).unwrap();
+        provider.reading.store(false, Ordering::Relaxed);
+        let (_, cancelled) = until_end(&run, Decision::Approve);
+        assert!(!cancelled, "the message after it is not ended with it");
+        assert!(!provider.messages(3).iter().any(|message| user_text(message) == "first"), "and it went to the new conversation");
     }
 
     #[test]
@@ -10609,6 +10851,53 @@ Body").unwrap();
         for kept in ["index.html", "style.css", "vendor/three.min.js", "app.js", "lib/draw.js"] {
             assert!(dir.path().join(kept).is_file(), "{kept}");
         }
+    }
+
+    /// A C# project's build takes in its sources by their folder, and no file names them: they are the work's own. A try among them, and a script the build
+    /// does not take in, are told of.
+    #[test]
+    fn the_sources_of_a_project_are_not_told_of_as_made_for_checking() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let (client, _) = server(vec![
+            call_answer("set_goal", json!({"objective": "make a clock"})),
+            call_answer("create_file", json!({"path": "Clock/Clock.csproj", "content": "<Project><PropertyGroup><ApplicationManifest>app.manifest</ApplicationManifest></PropertyGroup></Project>\n"})),
+            call_answer("create_file", json!({"path": "Clock/app.manifest", "content": "<assembly/>\n"})),
+            call_answer("create_file", json!({"path": "Clock/src/Program.cs", "content": "class Program { static void Main() { } }\n"})),
+            call_answer("create_file", json!({"path": "Clock/src/Theme.cs", "content": "class Theme { }\n"})),
+            call_answer("create_file", json!({"path": "Clock/_probe/Try.cs", "content": "class Try { }\n"})),
+            call_answer("create_file", json!({"path": "Clock/tools/compose.py", "content": "print(1)\n"})),
+            call_answer("execute_command", json!({"command": "echo checked"})),
+            call_answer("finish_goal", json!({"result": "done", "evidence": "the build passed"})),
+            call_answer("finish_goal", json!({"result": "done", "evidence": "the build passed"})),
+            text_answer("The clock is ready."),
+        ]);
+        let run = run_agent(dir.path(), client, Mode::Auto);
+        run.handle.commands.send(Command::Send("make a clock".into())).unwrap();
+        let (log, _) = until_end(&run, Decision::Approve);
+        let lines = trajectory_of(&run);
+        let told: Vec<&Value> = of_kind(&lines, "intervention").into_iter().filter(|line| line["kind"] == "scratch_files").collect();
+        assert_eq!(told.len(), 1, "{log:?}");
+        assert_eq!(told[0]["files"], json!(["Clock/_probe/Try.cs", "Clock/tools/compose.py"]));
+    }
+
+    #[test]
+    fn a_source_is_a_projects_where_its_build_takes_it_in_by_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        for folder in ["app/src", "app/_try", "svc", "plain"] {
+            std::fs::create_dir_all(work.join(folder)).unwrap();
+        }
+        std::fs::write(work.join("app/App.csproj"), "<Project/>").unwrap();
+        std::fs::write(work.join("svc/go.mod"), "module svc").unwrap();
+        let own = |path: &str| source_of_a_project(work, &work.join(path));
+        for path in ["app/App.csproj", "app/src/Theme.cs", "app/src/Template.cs", "app/Pages/_Layout.cshtml", "svc/main.go", "svc/go.mod"] {
+            assert!(own(path), "{path}");
+        }
+        for path in ["app/_try/Program.cs", "app/src/tmp_look.cs", "app/src/_Look.cs", "app/tools/compose.py", "svc/Main.cs", "plain/main.go", "plain/shot.png"] {
+            assert!(!own(path), "{path}");
+        }
+        // (a project above the workspace says nothing of what is in it)
+        assert!(!source_of_a_project(&work.join("app/src"), &work.join("app/src/Theme.cs")));
     }
 
     /// The answer names the bundled directory, including files that no entry page imports.

@@ -1,4 +1,4 @@
-//! Drives the agent against a server with no window, to measure a job: `drive --server URL --workspace DIR --data DIR --turns FILE [--mode auto] [--limit SECONDS] [--wake-for SECONDS] [--refuse] [--warm-wait SECONDS] [--between SECONDS [--warm-between]] [--key-file FILE] [--code-mode] [--sandbox-profile NAME]`; `drive --report TRAJECTORY [--engine-log FILE]` reads a trajectory as `dogmind-app --trajectory` does.
+//! Drives the agent against a server with no window, to measure a job: `drive --server URL --workspace DIR --data DIR --turns FILE [--mode auto] [--limit SECONDS] [--wake-for SECONDS] [--refuse] [--warm-wait SECONDS] [--between SECONDS [--warm-between]] [--writing SECONDS] [--key-file FILE] [--code-mode] [--sandbox-profile NAME]`; `drive --report TRAJECTORY [--engine-log FILE]` reads a trajectory as `dogmind-app --trajectory` does.
 //!
 //! The turns are the lines of the file (a blank line is skipped), each sent when the one before it has ended. Approvals are given, as a person at the keyboard would who trusts the job;
 //! with `--refuse` every approval is answered no, so that no command runs. A call being written is shown as its pieces come, with the time into the turn.
@@ -30,6 +30,8 @@ fn main() {
     // `--between SECONDS`: before each turn after the first, that long passes, as while the person is in another conversation; with
     // `--warm-between`, another conversation is opened on the same server meanwhile, and warmed as the app warms one it opens.
     let (mut between, mut warm_between) = (0u64, false);
+    // `--writing SECONDS`: each message after the first is begun that long before it is sent, and the conversation read ahead as the app has it read then.
+    let mut writing = 0u64;
     // `--key-file FILE`: the server's key, read from the file (its first line) and sent as the app sends one; never printed.
     let mut key_file: Option<PathBuf> = None;
     // `--code-mode`: the model is offered `run_code`.
@@ -56,6 +58,7 @@ fn main() {
             "--warm-wait" => warm_wait = args.next().and_then(|text| text.parse().ok()).unwrap_or(0),
             "--between" => between = args.next().and_then(|text| text.parse().ok()).unwrap_or(0),
             "--warm-between" => warm_between = true,
+            "--writing" => writing = args.next().and_then(|text| text.parse().ok()).unwrap_or(0),
             "--key-file" => key_file = args.next().map(PathBuf::from),
             "--report" => report = args.next().map(PathBuf::from),
             "--engine-log" => engine_log = args.next().map(PathBuf::from),
@@ -152,6 +155,10 @@ fn main() {
                 println!("back to this conversation in {between} s");
                 std::thread::sleep(Duration::from_secs(between));
             }
+        }
+        if at > 0 && writing > 0 {
+            send(Command::WarmConversation);
+            std::thread::sleep(Duration::from_secs(writing));
         }
         let turn_began = Instant::now();
         println!("--- turn {} ({} chars)", at + 1, turn.chars().count());

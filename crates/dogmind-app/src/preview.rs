@@ -292,7 +292,7 @@ fn written_page(root: &Path, file: &Path, kind: &Written, marked: Option<(usize,
     let bytes = std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
     // A workbook is a zip of XML, not text: its first sheet as a table, and the names of all its sheets.
     if *kind == Written::Workbook {
-        let (rows, sheets, total) = crate::office::first_sheet(&bytes, crate::table::MOST_ROWS, crate::table::MOST_COLUMNS)
+        let (rows, sheets, total) = dogmind_agent::office::first_sheet(&bytes, crate::table::MOST_ROWS, crate::table::MOST_COLUMNS)
             .map_err(|error| tf("This workbook cannot be shown: {0}", &[&error]))?;
         let mut body = String::new();
         if sheets.len() > 1 {

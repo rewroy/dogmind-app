@@ -38,7 +38,7 @@ fn read_notes(file: &Path) -> Result<Vec<String>, String> {
 }
 
 /// A file's text, sealed or plain: none where there is no file.
-fn text_of(file: &Path) -> Result<String, String> {
+pub(crate) fn text_of(file: &Path) -> Result<String, String> {
     match std::fs::read(file) {
         Ok(bytes) => conversation_key::open_text(&name_of(file), &bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -65,7 +65,7 @@ fn write(file: &Path, notes: &[String], policy: &Policy) -> Result<(), String> {
 }
 
 /// A file's whole text, written beside it and then in its place, sealed when `policy` says so; while the key is not unlocked, nothing is written.
-fn write_text(file: &Path, text: &str, policy: &Policy) -> Result<(), String> {
+pub(crate) fn write_text(file: &Path, text: &str, policy: &Policy) -> Result<(), String> {
     let kept = match policy.writer()? {
         Some(cipher) => conversation_key::seal_text(&cipher, &name_of(file), text),
         None => text.to_string(),

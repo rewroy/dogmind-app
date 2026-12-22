@@ -37,6 +37,7 @@ pub mod codex;
 pub mod compaction;
 pub mod conversation_key;
 pub mod conversion;
+pub mod documents;
 pub mod http;
 #[cfg(test)]
 mod test_net;
@@ -47,6 +48,8 @@ pub mod llm;
 pub mod mcp;
 pub mod memory;
 pub mod message;
+pub mod office;
+pub(crate) mod old_office;
 #[cfg(windows)]
 pub mod msvc;
 #[cfg(windows)]
@@ -59,6 +62,7 @@ pub mod safety;
 pub mod script_syntax;
 #[cfg(windows)]
 pub mod sandbox;
+pub mod schedule;
 pub mod session;
 pub mod skills;
 pub mod timeline;
@@ -68,5 +72,7 @@ pub mod tools;
 pub mod trajectory;
 pub mod trajectory_report;
 pub mod web;
+pub(crate) mod slides;
+pub(crate) mod word;
 #[cfg(windows)]
 pub mod workspace_grants;

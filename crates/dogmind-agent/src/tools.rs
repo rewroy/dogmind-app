@@ -72,6 +72,8 @@ const MAX_LINE: usize = 2000;
 const OUTLINE_HEAD: usize = 30;
 /// Lines of an outline: past this, only the ones at the left edge.
 const OUTLINE_MOST: usize = 200;
+/// A document (`documents`) is read page after page up to this many reads, and as an outline past them.
+const DOCUMENT_READS: usize = 4;
 const LIST_LIMIT: usize = 300;
 const UNCHANGED_READ: &str = "--- the file has not changed since you read these same lines: they are above, and not repeated here ---";
 const MATCH_LIMIT: usize = 1000;
@@ -182,7 +184,7 @@ pub fn schemas() -> Value {
             "path": {"type": "string"},
             "recursive": {"type": "boolean", "description": "Skips node_modules, .venv and the like."}
         }), &[]),
-        function("read_file", "Read a text file as numbered lines, or see a picture where this model can be shown one.", json!({
+        function("read_file", "Read a text file, or the text of a PDF, Word, Excel or PowerPoint file, as numbered lines, or see a picture where this model can be shown one.", json!({
             "path": {"type": "string"},
             "start_line": {"type": "integer", "description": "1-based. -N starts N lines from the end."},
             "limit": {"type": "integer", "description": "Lines. Default and max 2000."}
@@ -625,18 +627,19 @@ fn utf8_so_far(bytes: &[u8]) -> bool {
 
 /// A command's output as far as it has come, as the final output is read (`sandbox::decode`: UTF-8, as asked for, or for what ignored that the console's code page), and how many of its bytes
 /// that is. A character that has come in part, at the end, is left out and left for the next time: UTF-8 that ends in one, or a double-byte character of the code page whose second byte has
-/// not come.
+/// not come. The last line, which has no end yet, is looked at on its own, as each line is read as what it is.
 fn decode_so_far(bytes: &[u8]) -> (String, usize) {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => return (text.to_string(), bytes.len()),
-        Err(error) if error.error_len().is_none() => {
-            let upto = error.valid_up_to();
-            return (String::from_utf8_lossy(&bytes[..upto]).into_owned(), upto);
-        }
-        Err(_) => {}
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return (text.to_string(), bytes.len());
     }
-    let whole = whole_characters(bytes);
-    (decode_text(&bytes[..whole]), whole)
+    let ended = bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
+    let (lines, last) = bytes.split_at(ended);
+    let whole = match std::str::from_utf8(last) {
+        Ok(_) => last.len(),
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        Err(_) => whole_characters(last),
+    };
+    (decode_text(lines) + &decode_text(&last[..whole]), ended + whole)
 }
 
 /// The length of these bytes without a lead byte of the console's code page at its end, which a second byte has still to follow.
@@ -1078,7 +1081,7 @@ impl Workbench {
 
     fn run_read_within(tool: &str, arguments: &Value, workspace: &Path, baseline: Option<&crate::baseline::Baseline>, secrets: &[PathBuf], cancel: &AtomicBool) -> (Result<String, String>, Option<(PathBuf, String)>) {
         match tool {
-            "read_file" => match read_file(arguments, workspace) {
+            "read_file" => match read_file(arguments, workspace, cancel) {
                 Ok((text, seen)) => (Ok(text), Some(seen)),
                 Err(error) => (Err(error), None),
             },
@@ -1499,6 +1502,10 @@ impl Workbench {
             before = std::fs::read(&path).map_err(|error| format!("{given}: {error}"))?;
             if *known != sha16(&before) {
                 return Err(format!("{given} changed since it was read: read it again"));
+            }
+            // (what it was shown of a document is the text taken from it, and the file is no text, but for a PDF written by hand)
+            if crate::documents::kind_of(&path, &before).is_some() && std::str::from_utf8(&before).is_err() {
+                return Err(format!("{given} is a document, and text written there would ruin it: make the new one with a program (Python has docx, openpyxl, pptx), or write a text file of another name. Nothing was written"));
             }
             // Written whole, it takes the place of all of it: what the conversation has not been shown of it would go without a word.
             let total = file_text(&before).0.lines().count();
@@ -2222,7 +2229,7 @@ fn bytes_unless_binary(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn read_file(arguments: &Value, workspace: &Path) -> Result<(String, (PathBuf, String)), String> {
+fn read_file(arguments: &Value, workspace: &Path, cancel: &AtomicBool) -> Result<(String, (PathBuf, String)), String> {
     let path = resolve(workspace, text_arg(arguments, "path")?);
     if crate::images::is_picture(&path) {
         return Err(format!("{} is a picture, and it cannot be read here: this model cannot be shown one by a tool. Say so, and ask the user to attach it to a message.", path.display()));
@@ -2233,10 +2240,15 @@ fn read_file(arguments: &Value, workspace: &Path) -> Result<(String, (PathBuf, S
         return Err(format!("{} is too large to read here, at {} MB: use a command that reads just the part you need", path.display(), size / 1_048_576));
     }
     let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let Some((text, encoding)) = readable_file_text(&bytes) else {
-        return Err(format!("{} is binary: unsupported binaries are refused", path.display()));
-    };
     let hash = sha16(&bytes);
+    let document = match crate::documents::kind_of(&path, &bytes) {
+        Some(kind) => Some(crate::documents::text_of(&path, &bytes, kind, &hash, cancel)?),
+        None => None,
+    };
+    let (text, encoding) = match &document {
+        Some(document) => (Cow::Borrowed(document.text.as_str()), "utf-8"),
+        None => readable_file_text(&bytes).ok_or_else(|| format!("{} is binary: unsupported binaries are refused", path.display()))?,
+    };
     let text = if encoding == "utf-8" { text.strip_prefix('\u{feff}').unwrap_or(&text) } else { &text };
     // (end_line is not in the schema, but models send it, as apply_patch names a span by start_line and end_line. Left unread, it gave a whole page for a few
     // lines: in four such reads of eight test sessions 262 KB came back where 42 KB was asked for, and one session ended at 109K tokens, not some 50K)
@@ -2252,7 +2264,11 @@ fn read_file(arguments: &Value, workspace: &Path) -> Result<(String, (PathBuf, S
     let start = arguments.get("start_line").and_then(Value::as_i64).unwrap_or(1);
     let first = if start < 0 { line_count.saturating_sub(start.unsigned_abs() as usize) } else { (start.max(1) as usize) - 1 };
     // (the guard on edits keeps its own hash: the model has no use for one)
-    let header = if encoding == "utf-8" { String::new() } else { format!("--- encoding={encoding} ---\n") };
+    let header = match &document {
+        Some(document) => document.about.clone(),
+        None if encoding == "utf-8" => String::new(),
+        None => format!("--- encoding={encoding} ---\n"),
+    };
     let mut out = header.clone();
     if first >= line_count {
         // (nothing below this line could mean a file that ends here or a read that went past it)
@@ -2275,9 +2291,15 @@ fn read_file(arguments: &Value, workspace: &Path) -> Result<(String, (PathBuf, S
     // actual first page before offering an outline. An oversized file with abbreviated
     // lines still gets its outline even if every line number fits.
     if !placed && (next < line_count || text.len() > limits().read) {
-        let parts = outline(text);
+        // (a document is mostly read whole, to be summed up or looked through: one of a few pages is gone through as it is, and its headings alone are its parts)
+        let parts = match &document {
+            None => outline(text),
+            Some(_) if text.len() > DOCUMENT_READS * limits().read => headings(text),
+            Some(_) => Vec::new(),
+        };
         if !parts.is_empty() {
-            return Ok((outlined(text, line_count, &parts, size, &header), (path, hash)));
+            let (above, size) = if document.is_some() { (header.as_str(), text.len() as u64) } else { ("", size) };
+            return Ok((format!("{above}{}", outlined(text, line_count, &parts, size, &header)), (path, hash)));
         }
     }
     if next > first && next < line_count {
@@ -2363,6 +2385,13 @@ fn outline(text: &str) -> Vec<(usize, &str)> {
         parts.extend(headings.filter(top_level).take(OUTLINE_MOST - parts.len()));
     }
     parts
+}
+
+/// Where a document's sections, pages or sheets begin (`documents`): as many of them as an outline has, evenly from first to last where there are more.
+fn headings(text: &str) -> Vec<(usize, &str)> {
+    let all: Vec<_> = text.lines().enumerate().filter(|(_, line)| line.starts_with('#') && line.trim_start_matches('#').starts_with(' ')).collect();
+    let step = all.len().div_ceil(OUTLINE_MOST).max(1);
+    all.into_iter().step_by(step).collect()
 }
 
 /// A large file, as its head and its outline: each part's first line with its number, to read with `start_line` and `limit`.
@@ -6643,10 +6672,10 @@ mod tests {
     fn the_schemas_promise_only_what_the_tools_do() {
         let text = schemas().to_string();
         assert!(text.contains("outside git as session") && !text.contains("captured workspace baseline"));
-        for gone in ["PDF", "spreadsheet", "queries", "`del` not", "risk_level", "expected_files", "if_exists", "allow_empty_file"] {
+        for gone in ["spreadsheet", "queries", "`del` not", "risk_level", "expected_files", "if_exists", "allow_empty_file"] {
             assert!(!text.contains(gone), "{gone}");
         }
-        assert!(text.contains("see a picture") && text.contains("append=true"));
+        assert!(text.contains("the text of a PDF, Word, Excel or PowerPoint file") && text.contains("see a picture") && text.contains("append=true"));
     }
 
     #[test]
@@ -7595,7 +7624,7 @@ mod tests {
         let dir = crate::in_container::tempdir().unwrap();
         let large = dir.path().join("model.gguf");
         std::fs::File::create(&large).unwrap().set_len(MOST_READ_WHOLE + 1).unwrap();
-        let said = read_file(&json!({"path": "model.gguf"}), dir.path()).err().unwrap();
+        let said = read_file(&json!({"path": "model.gguf"}), dir.path(), &AtomicBool::new(false)).err().unwrap();
         assert!(said.contains("too large"), "{said}");
     }
 
@@ -7837,6 +7866,39 @@ mod tests {
         assert_eq!(split.since(next, LIVE_SHOWN).0, "りがとう");
         // (a look that nothing new has come to is empty, and does not move)
         assert_eq!(split.since(utf8.len() as u64, LIVE_SHOWN), (String::new(), utf8.len() as u64));
+    }
+
+    /// A program's UTF-8 and cmd.exe's own words in the console's code page come on one stream: each line is read as what it is, in the final output and in a look
+    /// while the command runs, and the end of a line that has come in part waits as before.
+    #[cfg(windows)]
+    #[test]
+    fn a_line_in_the_consoles_code_page_does_not_garble_the_utf8_lines_beside_it() {
+        use windows_sys::Win32::Globalization::GetOEMCP;
+        if unsafe { GetOEMCP() } != 932 {
+            return;
+        }
+        let shift_jis = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+        let all = ["File \"C:\\作業\\a.py\"\r\n".as_bytes(), &shift_jis, b"\r\n", "定義されていません".as_bytes()].concat();
+        let whole = "File \"C:\\作業\\a.py\"\r\n日本語\r\n定義されていません";
+        assert_eq!(crate::sandbox::decode(&all), whole);
+        for cut in 0..=all.len() {
+            let live = Live::default();
+            live.push(&all[..cut]);
+            let (first, next) = live.since(0, LIVE_SHOWN);
+            assert!(whole.starts_with(&first), "cut at {cut}: {first:?}");
+            live.push(&all[cut..]);
+            assert!(next <= cut as u64);
+        }
+        let live = Live::default();
+        live.push(&all);
+        assert_eq!(live.since(0, LIVE_SHOWN), (whole.to_string(), all.len() as u64));
+        // (the last character of a UTF-8 line, after one of the code page, has come in part)
+        let live = Live::default();
+        live.push(&all[..all.len() - 1]);
+        let (first, next) = live.since(0, LIVE_SHOWN);
+        assert_eq!((first.as_str(), next), (whole.strip_suffix('ん').unwrap(), all.len() as u64 - 3));
+        live.push(&all[all.len() - 1..]);
+        assert_eq!(live.since(next, LIVE_SHOWN).0, "ん");
     }
 
     /// Plain text and UTF-8 are read as they were, whatever the code page.

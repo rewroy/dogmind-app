@@ -130,15 +130,17 @@ fn files_in(folder: &Path, extension: &str, keep: impl Fn(&Path) -> bool) -> Vec
     found
 }
 
-/// Every conversation and every file of notes the app keeps in its folder.
+/// Every conversation, and every file of text the app keeps whole in its folder: the notes, and the tasks the person set.
 pub fn targets(data: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let sessions = files_in(&data.join("sessions"), "jsonl", |path| !crate::trajectory::is_trajectory(path));
-    (sessions, files_in(&data.join("memory"), "md", |_| true))
+    let mut texts = files_in(&data.join("memory"), "md", |_| true);
+    texts.extend(files_in(&data.join(crate::schedule::FOLDER), "json", |_| true));
+    (sessions, texts)
 }
 
 /// What a stop left beside the files: a half-written file is not one of them, and is not read; it goes.
 fn clear_leftovers(data: &Path) {
-    let mut folders = vec![data.join("sessions"), data.join("memory")];
+    let mut folders = vec![data.join("sessions"), data.join("memory"), data.join(crate::schedule::FOLDER)];
     folders.extend(files_in(&data.join("sessions"), "jsonl", |_| true).iter().map(|session| crate::images::folder_of(session)));
     folders.extend(files_in(&data.join("sessions"), "jsonl", |_| true).iter().map(|session| session.with_extension("checkpoints")));
     for folder in folders {
