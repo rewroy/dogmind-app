@@ -408,6 +408,10 @@ const SCROLL_UP_TAKES: std::time::Duration = std::time::Duration::from_millis(50
 const FOLLOW_TIME: f32 = 0.2;
 /// The slowest a following view moves, in pixels a second at 96 dpi: it arrives, rather than creeping for ever.
 const FOLLOW_LEAST: i32 = 30;
+/// How quickly the view covers what the wheel has asked for: in this many seconds, all but a third of it.
+const WHEEL_TIME: f32 = 0.045;
+/// The slowest it goes, in pixels a second at 96 dpi.
+const WHEEL_LEAST: i32 = 180;
 
 /// What the frames of an answer coming in are asked for with, and what keeps them from piling up on a busy window.
 struct FrameClock {
@@ -500,6 +504,28 @@ fn follow_step(behind: i32, speed: f32, carried: f32, seconds: f32, least: f32) 
     let reach = moved.max(least * seconds) + carried;
     let step = (reach as i32).clamp(0, behind);
     (step, speed, if step == behind { 0.0 } else { reach - step as f32 })
+}
+
+/// How many lines a notch of the wheel is to go, as the person has set it in Windows: 3 unless they have, and u32::MAX for a page.
+unsafe fn wheel_lines() -> u32 {
+    let mut lines = 3u32;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, std::ptr::addr_of_mut!(lines).cast(), 0);
+    lines
+}
+
+/// How far a notch goes in pixels, where three lines are `three`: never more than most of the `page` in view, so that what was read last is still there.
+fn wheel_distance(lines: u32, three: i32, page: i32) -> i32 {
+    let most = (page * 9 / 10).max(1);
+    if lines == u32::MAX { most } else { (i64::from(three) * i64::from(lines) / 3).min(i64::from(most)) as i32 }
+}
+
+/// One frame of a view the wheel moves: the whole pixels of the `left` it has to go, up or down, and the part of a pixel carried to the next frame.
+/// Fastest at once and slower as it arrives, so that the page answers the finger with the first frame.
+fn wheel_step(left: i32, carried: f32, seconds: f32, least: f32) -> (i32, f32) {
+    let distance = left.abs() as f32;
+    let reach = (distance * (1.0 - (-seconds / WHEEL_TIME).exp())).max(least * seconds) + carried;
+    let step = (reach as i32).min(left.abs());
+    (step * left.signum(), if step == left.abs() { 0.0 } else { reach - step as f32 })
 }
 
 // Menu ids.
@@ -2805,6 +2831,11 @@ struct App {
     follow_end: bool,
     /// What a fine wheel has sent the transcript that has not added up to a pixel yet, in 120ths.
     wheel_rest: i32,
+    /// How far the wheel has the transcript still to go, in pixels, the part of a pixel not moved yet, and whether it was a fine one (a touchpad's),
+    /// which sends every step of its own glide.
+    wheel_left: i32,
+    wheel_carried: f32,
+    wheel_fine: bool,
     /// When the person last did.
     scrolled_up_at: Option<std::time::Instant>,
     line_start: bool,
@@ -9703,6 +9734,7 @@ impl App {
 
     /// The view to a turn: its message near the top, as far as the conversation goes.
     unsafe fn jump_to_turn(&mut self, at: usize) {
+        self.stop_wheel();
         let Some(turn) = self.rail_turns.get(at) else { return };
         let edit = self.transcript;
         let mut point = POINT { x: 0, y: 0 };
@@ -9773,6 +9805,7 @@ impl App {
 
     /// Dragging: the view follows the pointer.
     unsafe fn drag_thumb(&mut self, y: i32, grab: i32) {
+        self.stop_wheel();
         let bar = self.transcript_bar();
         let strip = self.thumb_strip();
         let (range, page) = (bar.nMax - bar.nMin + 1, bar.nPage as i32);
@@ -15274,7 +15307,12 @@ impl App {
         if trace.is_some() {
             SendMessageW(self.transcript, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(view.0) as LPARAM);
         }
-        let settled = self.scroll_toward_end();
+        // (a view that follows the end is not the wheel's any more)
+        if self.follow_end {
+            self.stop_wheel();
+        }
+        let turned = self.scroll_with_wheel(self.frame_at.elapsed().as_secs_f32().min(0.05));
+        let settled = self.scroll_toward_end() && turned;
         if let Some(trace) = &mut trace {
             SendMessageW(self.transcript, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(view.1) as LPARAM);
             trace.part(1);
@@ -15327,6 +15365,7 @@ impl App {
 
     /// The view at the end, at once, however much has just gone in below it.
     unsafe fn view_to_end(&mut self) {
+        self.stop_wheel();
         let behind = self.behind_the_end();
         if behind > 0 {
             let mut position = POINT { x: 0, y: 0 };
@@ -15335,6 +15374,51 @@ impl App {
             SendMessageW(self.transcript, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
         }
         self.place_thumb();
+    }
+
+    /// The wheel has turned by as many pixels of the transcript: its frames take the view there.
+    unsafe fn turn_wheel(&mut self, pixels: i32, fine: bool) {
+        if pixels == 0 {
+            return;
+        }
+        // (turned back, it goes back from where the view is, and not once it has been where it was going)
+        if (self.wheel_left > 0) != (pixels > 0) {
+            self.stop_wheel();
+        }
+        self.wheel_left += pixels;
+        self.wheel_fine = fine;
+        // (with Windows's animations off too, as the view that follows an answer: it is the page under the finger, and a leap of a notch loses the line being read)
+        self.want_frames();
+    }
+
+    /// What the wheel had still to go is not gone: something else says where the view is now.
+    fn stop_wheel(&mut self) {
+        (self.wheel_left, self.wheel_carried) = (0, 0.0);
+    }
+
+    /// A frame of `seconds` of the wheel's scrolling. True once the view is where it was to be.
+    unsafe fn scroll_with_wheel(&mut self, seconds: f32) -> bool {
+        if self.wheel_left == 0 {
+            return true;
+        }
+        let edit = self.transcript;
+        let mut position = POINT { x: 0, y: 0 };
+        SendMessageW(edit, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(position) as LPARAM);
+        // (no further than the end at the foot of the view: RichEdit takes a place past it, with nothing but the page under the last answer)
+        let bar = self.transcript_bar();
+        let last = (bar.nMax - bar.nPage as i32 + 1).max(0);
+        self.wheel_left = (position.y + self.wheel_left).clamp(0, last.max(position.y)) - position.y;
+        let (step, carried) = if self.wheel_fine { (self.wheel_left, 0.0) } else { wheel_step(self.wheel_left, self.wheel_carried, seconds, scale(self.dpi, WHEEL_LEAST) as f32) };
+        self.wheel_left -= step;
+        self.wheel_carried = carried;
+        if step != 0 {
+            position.y += step;
+            SendMessageW(edit, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
+            self.place_thumb();
+            // (what moved under the pointer is what it is on now)
+            self.overlay_pointer_again();
+        }
+        self.wheel_left == 0
     }
 
     /// True once the view is at the end, or does not follow it.
@@ -17508,6 +17592,9 @@ unsafe extern "system" fn transcript_subclass(window: HWND, message: u32, wparam
     let wheel_up = message == WM_MOUSEWHEEL && ((wparam >> 16) & 0xFFFF) as u16 as i16 > 0;
     let bar_up = message == WM_VSCROLL && matches!((wparam & 0xFFFF) as i32, SB_LINEUP | SB_PAGEUP | SB_THUMBTRACK | SB_THUMBPOSITION);
     let keys_up = message == WM_KEYDOWN && matches!(wparam as u16, VK_UP | VK_PRIOR | VK_HOME);
+    if matches!(message, WM_VSCROLL | WM_KEYDOWN | WM_LBUTTONDOWN) {
+        app.stop_wheel();
+    }
     if wheel_up || bar_up || keys_up {
         app.follow_end = false;
         app.scrolled_up_at = Some(std::time::Instant::now());
@@ -17536,29 +17623,20 @@ unsafe extern "system" fn transcript_subclass(window: HWND, message: u32, wparam
         // six points. So a notch went far or hardly at all, and differently at another width of the window. It goes the same distance now,
         // in pixels, with what a fine wheel sends kept until it adds up. (With Ctrl it is the control's zoom, left to it.)
         let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
-        app.wheel_rest -= delta * scale(app.dpi, 100);
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(window, &mut client);
+        app.wheel_rest -= delta * wheel_distance(wheel_lines(), scale(app.dpi, 100), client.bottom);
         let pixels = app.wheel_rest / 120;
         app.wheel_rest -= pixels * 120;
-        if pixels != 0 {
-            let mut position = POINT { x: 0, y: 0 };
-            SendMessageW(window, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(position) as LPARAM);
-            // (no further than the end at the foot of the view: RichEdit takes a place past it, with nothing but the page under the last answer)
-            let mut bar: SCROLLINFO = std::mem::zeroed();
-            bar.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
-            bar.fMask = SIF_RANGE | SIF_PAGE;
-            GetScrollInfo(window, SB_VERT, &mut bar);
-            let last = (bar.nMax - bar.nPage as i32 + 1).max(0);
-            position.y = (position.y + pixels).clamp(0, last);
-            SendMessageW(window, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
-        }
+        app.turn_wheel(pixels, delta % 120 != 0);
         0
     } else {
         CallWindowProcW(base, window, message, wparam, lparam)
     };
-    if matches!(message, WM_VSCROLL | WM_MOUSEWHEEL | WM_KEYDOWN | WM_LBUTTONUP | WM_SIZE) {
+    if matches!(message, WM_VSCROLL | WM_KEYDOWN | WM_LBUTTONUP | WM_SIZE) {
         app.place_thumb();
         // (what moved under the pointer is what it is on now)
-        if matches!(message, WM_VSCROLL | WM_MOUSEWHEEL | WM_KEYDOWN) {
+        if matches!(message, WM_VSCROLL | WM_KEYDOWN) {
             app.overlay_pointer_again();
         }
     }
@@ -21136,6 +21214,9 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             follow_carried: 0.0,
             follow_end: true,
             wheel_rest: 0,
+            wheel_left: 0,
+            wheel_carried: 0.0,
+            wheel_fine: false,
             scrolled_up_at: None,
             line_start: true,
             thinking_written: false,
@@ -22744,6 +22825,38 @@ mod tests {
         }
         assert_eq!(position, target, "it arrives");
         steps
+    }
+
+    #[test]
+    fn a_notch_goes_as_far_as_windows_is_set_to() {
+        assert_eq!(wheel_distance(3, 100, 900), 100);
+        assert_eq!(wheel_distance(7, 100, 900), 233);
+        assert_eq!(wheel_distance(0, 100, 900), 0);
+        assert_eq!(wheel_distance(100, 100, 900), 810);
+        assert_eq!(wheel_distance(u32::MAX, 100, 900), 810);
+        assert_eq!(wheel_distance(u32::MAX, 100, 0), 1);
+    }
+
+    #[test]
+    fn a_view_the_wheel_moves_answers_at_once_and_arrives_at_any_frame_rate() {
+        assert_eq!(wheel_step(0, 0.0, 0.016, 180.0), (0, 0.0));
+        for notch in [100, -100, 175, -1] {
+            for rate in [30.0, 60.0, 120.0, 240.0] {
+                let (mut left, mut carried, mut frames, mut before) = (notch, 0.0, 0, i32::MAX);
+                while left != 0 {
+                    let (step, rest) = wheel_step(left, carried, 1.0 / rate, 180.0);
+                    assert!(step.abs() <= left.abs() && step * notch >= 0, "{step} of {left}");
+                    // (a pixel more for the parts of one that are carried)
+                    assert!(step.abs() <= before.saturating_add(1), "{step} after {before} of {notch} at {rate}");
+                    if frames == 0 && notch.abs() > 1 {
+                        assert!(step.abs() * 20 >= notch.abs(), "{step} of {notch} at {rate}");
+                    }
+                    (left, carried, frames, before) = (left - step, rest, frames + 1, step.abs());
+                }
+                assert!(frames as f32 / rate < 0.35, "{notch}: {frames} frames at {rate}");
+            }
+        }
+        assert_eq!(wheel_step(-40, 0.0, f32::INFINITY, 180.0).0, -40);
     }
 
     #[test]
