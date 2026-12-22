@@ -3348,6 +3348,13 @@ pub(crate) unsafe fn paint_overlays(window: HWND, device: HDC, dx: i32, dy: i32)
     }
 }
 
+/// The corners of the transcript's cards, in what is being drawn of it: before it is on the window, so that no card is seen square for a moment.
+/// Gives the corners outside what is being drawn that the window has as they no longer are: they are to be drawn too.
+pub(crate) unsafe fn round_cards(window: HWND, pieces: &[crate::textview::Piece]) -> Vec<RECT> {
+    let Some(app) = app() else { return Vec::new() };
+    if window == app.transcript { app.round_user_cards(pieces) } else { Vec::new() }
+}
+
 /// What the notice says, and the words on its button.
 fn notice_text(shown: &notice::Notice) -> (String, String) {
     use notice::Notice;
@@ -3939,7 +3946,7 @@ impl App {
             // cut in the middle where they met.
             let after_pictures = std::mem::take(&mut self.turn_words_due);
             if !after_pictures {
-                self.user_cards.push(UserCard { start, kind: CardKind::Person, shape: None, looked_at: None });
+                self.user_cards.push(UserCard { start, kind: CardKind::Person, shape: None });
             }
             let prompt = rail_words(&row.lines.join(" "), 50);
             match self.rail_turns.last_mut() {
@@ -3954,95 +3961,116 @@ impl App {
         } else if std::mem::take(&mut self.block_card_due) {
             // (a block's first row: the block's corners are rounded as a card's are, from where its first line begins)
             let start = text_start(self.transcript, first);
-            self.user_cards.push(UserCard { start, kind: CardKind::Block, shape: None, looked_at: None });
+            self.user_cards.push(UserCard { start, kind: CardKind::Block, shape: None });
         }
     }
 
     /// A table's cell is square, and RichEdit has no other: what is left of the page goes over the corners of each card in
-    /// view. Where a card is comes from its pixels, as the control alone knows its row's edges. Pixels are read in at most one
-    /// DIB capture per paint (`ViewPixels::of`), and corners are composited with cached premultiplied `GdiAlphaBlend` stamps
-    /// (4 blits per card instead of hundreds of `GetPixel`/`SetPixelV` calls).
-    unsafe fn round_user_cards(&mut self, given: HDC, drawn: &[RECT]) {
-        if self.user_cards.is_empty() || self.panel != Panel::Chat {
-            return;
+    /// view, in what is being drawn (`pieces`). Where a card is comes from its pixels, as the control alone knows its row's edges: they are read
+    /// where they are looked at (`ViewPixels`), from the pieces and, outside them, from the window. An end once seen is kept with the card
+    /// (`CardShape`), and a card that has an end out of view is looked at again each time, for that end. Gives the corners outside the pieces that are
+    /// to be drawn again: of an end seen for the first time, square on the window, and of a foot that a card has grown past.
+    unsafe fn round_user_cards(&mut self, pieces: &[crate::textview::Piece]) -> Vec<RECT> {
+        let mut again: Vec<RECT> = Vec::new();
+        if self.user_cards.is_empty() || self.panel != Panel::Chat || pieces.is_empty() {
+            return again;
         }
         let edit = self.transcript;
-        let device = if given.is_null() { GetDC(edit) } else { given };
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(edit, &mut client);
         let radius = scale(self.dpi, ds::radius::CARD_CORNER);
-        let mut view: Option<ViewPixels> = None;
-        // With text above the view, the view's top rows fade it into the page (as the text view draws them): a card that goes on up past them is
-        // not its own colour there, and is looked for below them.
+        // With text above the view, the view's top rows fade it into the page (as the text view draws them): on the window a card that goes on up past them is
+        // not its own colour there, and is looked for below them. In what is being drawn the fades are not there yet.
         let mut scrolled = POINT { x: 0, y: 0 };
         SendMessageW(edit, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(scrolled) as LPARAM);
         let fade = if scrolled.y > 0 && !test_no_fade() { scale(self.dpi, ds::size::TEXT_FADE).min((client.bottom - client.top) / 4) } else { 0 };
+        let band = RECT { bottom: client.top + fade, ..client };
+        let fade = if pieces.iter().any(|piece| holds(&piece.area, &band)) { 0 } else { fade };
+        let px = ViewPixels::new(edit, client, pieces);
         for user_card in self.user_cards.iter_mut().rev() {
             let back = user_card.kind.back();
             let mut point = POINT { x: 0, y: 0 };
             SendMessageW(edit, EM_POSFROMCHAR_RICH, std::ptr::addr_of_mut!(point) as WPARAM, user_card.start as LPARAM);
             if point.y < client.bottom {
-                let px = view.get_or_insert_with(|| ViewPixels::of(device, client));
-                // A card that has grown since its shape was taken (the rows of a command's output keep coming) has the card's colour at its old foot and under it: the corners drawn at that foot
-                // are in the card now, and are filled with it; and the card is looked for again, as it is now.
+                // A card that has grown since its foot was seen (the rows of a command's output keep coming) has its own colour at the old foot and under it: the foot is looked for again.
+                let mut grown = false;
                 if let Some(shape) = user_card.shape {
-                    let card = shape.at(point);
-                    let x = card.left + radius;
-                    let foot_here = px.at(x, card.bottom);
-                    let foot_below = px.at(x, card.bottom + 1);
-                    if test_log_on() {
-                        test_log(&format!("card kept {},{},{},{} foot pixels {:06x} {:06x}", card.left, card.top, card.right, card.bottom, foot_here, foot_below));
-                    }
-                    if !test_stale_shapes() && card.bottom >= client.top && card.bottom + 1 < client.bottom && card_has_grown(foot_here, foot_below, back) {
-                        let brush = CreateSolidBrush(back);
-                        for area in foot_corners(&card, radius) {
-                            FillRect(device, &area, brush);
+                    let (x, foot) = (point.x + shape.left + radius, shape.bottom.map(|bottom| point.y + bottom));
+                    if let Some(foot) = foot.filter(|foot| *foot >= client.top && *foot + 1 < client.bottom) {
+                        let feet = foot_corners(&CardArea { bottom: foot, ..shape.at(point, client) }, radius);
+                        // (what comes after a row is drawn with it: a foot that is not being drawn is as it was)
+                        if !test_stale_shapes() && pieces.iter().any(|piece| overlaps(&piece.area, &feet[0])) && card_has_grown(px.at(x, foot), px.at(x, foot + 1), back) {
+                            user_card.shape = Some(CardShape { bottom: None, ..shape });
+                            grown = true;
+                            // (the corners drawn at the old foot are in the card now)
+                            again.extend(feet);
                         }
-                        DeleteObject(brush);
-                        user_card.shape = None;
-                        user_card.looked_at = None;
-                        view = None;
                     }
                 }
-                let found = match user_card.shape {
-                    Some(shape) => {
-                        let mut card = shape.at(point);
-                        // (a corner the paint did not draw again is rounded already: drawn over once more, its edge would go on into the page)
-                        let redrawn = |corner: RECT| drawn.iter().any(|part| overlaps(&corner, part));
-                        card.top_open = !redrawn(RECT { left: card.left, top: card.top, right: card.right + 1, bottom: card.top + radius });
-                        card.bottom_open = !redrawn(RECT { left: card.left, top: card.bottom + 1 - radius, right: card.right + 1, bottom: card.bottom + 1 });
-                        // (selected, it is not the colour of a card, and is left square as it was)
-                        let middle = (card.top.max(client.top) + card.bottom.min(client.bottom - 1)) / 2;
-                        let px = view.get_or_insert_with(|| ViewPixels::of(device, client));
-                        let in_view = !(card.top_open && card.bottom_open) && card.bottom >= client.top && px.at(point.x - 2, middle) == back;
-                        in_view.then_some((card, shape.page))
+                // Neither an end that has been seen nor the edge of the view past which one that has not is, in what is being drawn: nothing to do for it.
+                if let Some(shape) = user_card.shape.filter(|_| !grown) {
+                    let card = shape.at(point, client);
+                    let drawn = |corners: [RECT; 2]| corners.iter().any(|corner| pieces.iter().any(|piece| overlaps(corner, &piece.area)));
+                    if !drawn(head_corners(&card, radius)) && !drawn(foot_corners(&card, radius)) {
+                        if point.y < 0 {
+                            break;
+                        }
+                        continue;
                     }
-                    // (one pixel says when it is above the view, which is where it mostly is by now)
-                    None if view.get_or_insert_with(|| ViewPixels::of(device, client)).at(point.x - 2, point.y.max(client.top + fade)) != back => None,
-                    None if user_card.looked_at.is_some_and(|at| at.elapsed().as_millis() < 250) => None,
-                    None => {
-                        user_card.looked_at = Some(std::time::Instant::now());
-                        let px = view.get_or_insert_with(|| ViewPixels::of(device, client));
-                        find_card(client, point, fade, radius, scale(self.dpi, 3), |x, y| px.at(x, y) == back).map(|mut card| {
-                            let page = px.at(card.left - 1, card.top + radius);
-                            // With the view at the top of the text, the top of the view is the top of a card that reaches it.
-                            card.top_open = card.top_open && scrolled.y > 0;
-                            // (what goes on below where the card was found to end, or above where it begins, in a colour that is not the page's, is the card in the fade at an edge of the view: it is
-                            // not rounded there, as its end is not in sight)
-                            card.bottom_open |= card.bottom + 1 < client.bottom && px.at(card.left + radius, card.bottom + 1) != page;
-                            card.top_open |= card.top > client.top && px.at(card.left + radius, card.top - 1) != page;
-                            if test_log_on() {
-                                test_log(&format!("card found {},{},{},{} top_open={} bottom_open={}", card.left, card.top, card.right, card.bottom, card.top_open, card.bottom_open));
-                            }
-                            if !card.top_open && !card.bottom_open {
-                                user_card.shape = Some(CardShape::around(&card, point, page));
-                            }
-                            (card, page)
-                        })
+                }
+                let kept = user_card.shape.filter(|shape| shape.stands(&shape.at(point, client), client, client.top + fade, radius, pieces, |x, y| px.at(x, y)));
+                // (an end not seen yet, and the card still its own colour where the view ends: it is out of view as before, and is not looked for in every frame of a long block)
+                let known = kept.filter(|shape| {
+                    if grown {
+                        return false;
                     }
+                    let goes_on = |y: i32| px.at(point.x + shape.left + radius, y) == back;
+                    (shape.top.is_some() || goes_on(client.top + fade)) && (shape.bottom.is_some() || goes_on(client.bottom - 1))
+                });
+                let seen = if known.is_some() { known } else {
+                    // (one pixel says when it is above the view, which is where it mostly is by now: past the corner, which has the page's colour once it is round)
+                    let here = px.at(point.x - 2, (point.y + radius).max(client.top + fade).min(client.bottom - 1)) == back;
+                    let found = here.then(|| find_card(client, point, fade, radius, scale(self.dpi, 3), |x, y| px.at(x, y) == back)).flatten().map(|mut card| {
+                        let page = px.at(card.left - 1, card.top + radius);
+                        // With the view at the top of the text, the top of the view is the top of a card that reaches it.
+                        card.top_open = card.top_open && scrolled.y > 0;
+                        // (what goes on below where the card was found to end, or above where it begins, in a colour that is not the page's, is the card in the fade at an edge of the view: it is
+                        // not rounded there, as its end is not in sight)
+                        card.bottom_open |= card.bottom + 1 < client.bottom && px.at(card.left + radius, card.bottom + 1) != page;
+                        card.top_open |= card.top > client.top && px.at(card.left + radius, card.top - 1) != page;
+                        if test_log_on() {
+                            test_log(&format!("card found {},{},{},{} top_open={} bottom_open={}", card.left, card.top, card.right, card.bottom, card.top_open, card.bottom_open));
+                        }
+                        let new = CardShape::around(&card, point, page);
+                        // (an end seen before is where it was: out of view now, or with its corners round, which the walk stops short in)
+                        let before = kept.filter(|shape| (shape.left, shape.right) == (new.left, new.right));
+                        let shape = CardShape { top: before.and_then(|shape| shape.top).or(new.top), bottom: before.and_then(|shape| shape.bottom).or(new.bottom), ..new };
+                        let card = shape.at(point, client);
+                        // An end seen for the first time, whose corners are not in what is being drawn, is on the window square.
+                        let ends = [shape.top.filter(|_| before.is_none_or(|before| before.top.is_none())).map(|_| head_corners(&card, radius)), shape.bottom.filter(|_| before.is_none_or(|before| before.bottom.is_none())).map(|_| foot_corners(&card, radius))];
+                        again.extend(ends.into_iter().flatten().flatten());
+                        user_card.shape = Some(shape);
+                        shape
+                    });
+                    found.or(kept)
                 };
-                if let Some((card, page)) = found {
-                    paint_rounded_card_corners(device, &card, radius, page);
+                if let Some(shape) = seen {
+                    let card = shape.at(point, client);
+                    for piece in pieces {
+                        // (a corner this does not draw again is rounded already: drawn over once more, its edge would go on into the page)
+                        let redrawn = |corners: [RECT; 2]| corners.iter().any(|corner| overlaps(corner, &piece.area));
+                        let part = CardArea {
+                            left: card.left - piece.left,
+                            right: card.right - piece.left,
+                            top: card.top - piece.top,
+                            bottom: card.bottom - piece.top,
+                            top_open: card.top_open || !redrawn(head_corners(&card, radius)),
+                            bottom_open: card.bottom_open || !redrawn(foot_corners(&card, radius)),
+                        };
+                        if !(part.top_open && part.bottom_open) {
+                            paint_rounded_card_corners(piece.device, &part, radius, shape.page);
+                        }
+                    }
                 }
             }
             // Those above this one have scrolled out of view.
@@ -4050,9 +4078,8 @@ impl App {
                 break;
             }
         }
-        if given.is_null() {
-            ReleaseDC(edit, device);
-        }
+        again.retain(|corner| !pieces.iter().any(|piece| holds(&piece.area, corner)));
+        again
     }
 
     /// RTF at the end of the transcript, its text in this colour.
@@ -4819,7 +4846,7 @@ impl App {
         if let Some(block_at) = block_at {
             let start = text_start(self.transcript, block_at);
             let at = self.user_cards.iter().position(|card| card.start > start).unwrap_or(self.user_cards.len());
-            self.user_cards.insert(at, UserCard { start, kind: CardKind::Block, shape: None, looked_at: None });
+            self.user_cards.insert(at, UserCard { start, kind: CardKind::Block, shape: None });
         }
     }
 
@@ -5314,7 +5341,7 @@ impl App {
         self.picture_blocks.push(PictureBlock { start, paths, tiles, fold, words, span, width, alone, right });
         // (a message's card begins at its pictures, whether words follow them or not)
         if alone || right {
-            self.user_cards.push(UserCard { start, kind: if right { CardKind::Person } else { CardKind::Block }, shape: None, looked_at: None });
+            self.user_cards.push(UserCard { start, kind: if right { CardKind::Person } else { CardKind::Block }, shape: None });
         }
         if right {
             self.rail_turns.push(TurnMark { start, prompt: tf("{0} pictures", &[&pictures.len()]) });
@@ -11341,8 +11368,10 @@ impl App {
         for (idx, card) in person_cards.iter().enumerate() {
             let mut origin = POINT { x: 0, y: 0 };
             SendMessageW(self.transcript, EM_POSFROMCHAR_RICH, std::ptr::addr_of_mut!(origin) as WPARAM, card.start as LPARAM);
-            let hit = if let Some(shape) = card.shape {
-                let area = shape.at(origin);
+            let hit = if let Some(shape) = card.shape.filter(|shape| shape.top.is_some() && shape.bottom.is_some()) {
+                let mut client: RECT = std::mem::zeroed();
+                GetClientRect(self.transcript, &mut client);
+                let area = shape.at(origin, client);
                 x >= area.left && x <= area.right && y >= area.top && y <= area.bottom
             } else {
                 let next_start = person_cards.get(idx + 1).map_or(i32::MAX, |next| next.start);
@@ -17536,13 +17565,19 @@ unsafe extern "system" fn transcript_subclass(window: HWND, message: u32, wparam
     if matches!(message, WM_PAINT | WM_TIMER) && app.panel == Panel::Chat {
         app.follow_the_thumb();
     }
-    if matches!(message, WM_PAINT | WM_PRINT | WM_PRINTCLIENT) {
+    // (the text view rounds them itself, before what it draws is on the window: round_cards)
+    if matches!(message, WM_PAINT | WM_PRINT | WM_PRINTCLIENT) && !crate::textview::wanted() {
         if message != WM_PAINT {
             GetClientRect(window, &mut about_to_paint);
         }
-        // (the parts the text view drew, which may be less than the rectangle around what was to be drawn)
-        let drawn = if message == WM_PAINT { crate::textview::drawn_parts(window) } else { None }.unwrap_or_else(|| vec![about_to_paint]);
-        app.round_user_cards(wparam as HDC, &drawn);
+        let given = wparam as HDC;
+        let device = if given.is_null() { GetDC(window) } else { given };
+        for corner in app.round_user_cards(&[crate::textview::Piece::drawn_on(device, about_to_paint)]) {
+            InvalidateRect(window, &corner, 0);
+        }
+        if given.is_null() {
+            ReleaseDC(window, device);
+        }
     }
     result
 }
@@ -17669,8 +17704,6 @@ struct UserCard {
     start: i32,
     kind: CardKind,
     shape: Option<CardShape>,
-    /// When it was last looked for and not seen whole: a card taller than the view is never seen whole, and all the view's pixels are not read for each of its paints.
-    looked_at: Option<std::time::Instant>,
 }
 
 /// What a card is, which says its colour: the theme's of now, as a card outlives a change of theme.
@@ -17732,66 +17765,147 @@ fn test_stale_shapes() -> bool {
     cfg!(debug_assertions) && *ON.get_or_init(|| std::env::var_os("DOGMIND_TEST_STALE_SHAPES").is_some())
 }
 
-/// A card's edges from the start of its text, and the colour of the page around it.
-#[derive(Clone, Copy)]
+/// The squares at the two upper corners of a card.
+fn head_corners(card: &CardArea, radius: i32) -> [RECT; 2] {
+    foot_corners(card, radius).map(|corner| RECT { top: card.top, bottom: card.top + radius, ..corner })
+}
+
+/// Whether `inner` is all in `area`.
+fn holds(area: &RECT, inner: &RECT) -> bool {
+    area.left <= inner.left && area.top <= inner.top && area.right >= inner.right && area.bottom >= inner.bottom
+}
+
+/// A card's edges from the start of its text, as far as they have been seen, and the colour of the page around it.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct CardShape {
     left: i32,
     right: i32,
-    top: i32,
-    bottom: i32,
+    /// None: not seen yet. A card taller than the view has one end out of it at least.
+    top: Option<i32>,
+    bottom: Option<i32>,
     page: u32,
 }
 
 impl CardShape {
     fn around(card: &CardArea, text: POINT, page: u32) -> CardShape {
-        CardShape { left: card.left - text.x, right: card.right - text.x, top: card.top - text.y, bottom: card.bottom - text.y, page }
+        CardShape {
+            left: card.left - text.x,
+            right: card.right - text.x,
+            top: (!card.top_open).then_some(card.top - text.y),
+            bottom: (!card.bottom_open).then_some(card.bottom - text.y),
+            page,
+        }
     }
 
-    /// Where it is with its text here. An end above or below the view is only clipped.
-    fn at(&self, text: POINT) -> CardArea {
-        CardArea { left: text.x + self.left, right: text.x + self.right, top: text.y + self.top, bottom: text.y + self.bottom, top_open: false, bottom_open: false }
+    /// Where it is with its text here. An end not seen yet is open, and as far as the view goes.
+    fn at(&self, text: POINT, client: RECT) -> CardArea {
+        CardArea {
+            left: text.x + self.left,
+            right: text.x + self.right,
+            top: self.top.map_or(client.top, |top| text.y + top),
+            bottom: self.bottom.map_or(client.bottom - 1, |bottom| text.y + bottom),
+            top_open: self.top.is_none(),
+            bottom_open: self.bottom.is_none(),
+        }
+    }
+
+    /// Whether the card's left edge is there, the page on one side of it and something else on the other: the card's own colour, or its text selected.
+    /// Looked at in what is being drawn, where some of the card is; one whose foot has not been seen may end anywhere in the view by now, and is looked at
+    /// where it begins, past its corner, or from `first`, the first row where a card has its own colour.
+    fn stands(&self, card: &CardArea, client: RECT, first: i32, radius: i32, pieces: &[crate::textview::Piece], pixel: impl Fn(i32, i32) -> u32) -> bool {
+        let (top, bottom) = (card.top.max(client.top), card.bottom.min(client.bottom - 1));
+        let drawn = pieces.iter().map(|piece| (top.max(piece.area.top), bottom.min(piece.area.bottom - 1))).filter(|(top, bottom)| top <= bottom).max_by_key(|(top, bottom)| bottom - top);
+        let middle = if self.bottom.is_none() { (card.top + radius).max(first).min(client.bottom - 1) } else { drawn.map_or((top + bottom) / 2, |(top, bottom)| (top + bottom) / 2) };
+        card.bottom >= client.top && card.top < client.bottom && pixel(card.left - 1, middle) == self.page && pixel(card.left, middle) != self.page
     }
 }
 
-/// What a window shows, read at once: for looking at many of its pixels.
-struct ViewPixels {
-    pixels: Vec<u32>,
+/// What a window shows as it is being drawn: `pieces` of it, and the window around them. Read in columns, each when a pixel of it is first looked at, and from the pieces where they have it: a card's edges are a few columns
+/// and a row of a view that has millions of pixels.
+struct ViewPixels<'a> {
+    window: HWND,
+    pieces: &'a [crate::textview::Piece],
     width: i32,
     height: i32,
+    /// Made when the first pixel is asked for: most paints have no corner in them.
+    reader: std::cell::OnceCell<ColumnReader>,
+    columns: std::cell::RefCell<HashMap<(Option<usize>, i32), Vec<u32>>>,
 }
 
-impl ViewPixels {
-    unsafe fn of(device: HDC, client: RECT) -> ViewPixels {
-        let (width, height) = (client.right.max(0), client.bottom.max(0));
-        let mut pixels = vec![0u32; width as usize * height as usize];
-        let copy = CreateCompatibleDC(device);
-        let mut info: BITMAPINFO = std::mem::zeroed();
-        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = width;
-        info.bmiHeader.biHeight = -height; // from the top down
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        let mut bits = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(copy, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-        if !bitmap.is_null() && !bits.is_null() {
-            let previous = SelectObject(copy, bitmap);
-            BitBlt(copy, 0, 0, width, height, device, 0, 0, SRCCOPY);
+/// The window's device, and a bitmap of a column's size to read through.
+struct ColumnReader {
+    window: HWND,
+    under: HDC,
+    copy: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *const u32,
+}
+
+/// A column's width, and the tallest view it is of. What the window shows takes from a quarter of a millisecond to most of one to read, however little of it is read.
+const COLUMN: (i32, i32) = (32, 8192);
+
+impl<'a> ViewPixels<'a> {
+    fn new(window: HWND, client: RECT, pieces: &'a [crate::textview::Piece]) -> ViewPixels<'a> {
+        ViewPixels { window, pieces, width: client.right.max(0), height: client.bottom.max(0), reader: std::cell::OnceCell::new(), columns: std::cell::RefCell::new(HashMap::new()) }
+    }
+
+    /// A column of a piece, or of the window.
+    unsafe fn column(&self, piece: Option<usize>, column: i32) -> Vec<u32> {
+        let mut pixels = vec![0u32; (COLUMN.0 * COLUMN.1.min(self.height)) as usize];
+        let reader = self.reader.get_or_init(|| ColumnReader::new(self.window, self.height));
+        if !reader.bits.is_null() {
+            let (device, left, top) = piece.map_or((reader.under, 0, 0), |at| (self.pieces[at].device, self.pieces[at].left, self.pieces[at].top));
+            // (a read past the end of a piece leaves what was there, which is never looked at)
+            BitBlt(reader.copy, 0, 0, COLUMN.0, COLUMN.1.min(self.height), device, column * COLUMN.0 - left, -top, SRCCOPY);
             GdiFlush();
-            std::ptr::copy_nonoverlapping(bits as *const u32, pixels.as_mut_ptr(), pixels.len());
-            SelectObject(copy, previous);
-            DeleteObject(bitmap);
+            std::ptr::copy_nonoverlapping(reader.bits, pixels.as_mut_ptr(), pixels.len());
         }
-        DeleteDC(copy);
-        ViewPixels { pixels, width, height }
+        pixels
     }
 
     /// As GetPixel gives it.
     fn at(&self, x: i32, y: i32) -> u32 {
-        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height.min(COLUMN.1) {
             return u32::MAX;
         }
-        let pixel = self.pixels[y as usize * self.width as usize + x as usize];
+        let piece = self.pieces.iter().position(|piece| x >= piece.area.left && x < piece.area.right && y >= piece.area.top && y < piece.area.bottom);
+        let mut columns = self.columns.borrow_mut();
+        // SAFETY: the devices and the bitmap are held for as long as this is, and a column is read whole.
+        let column = columns.entry((piece, x / COLUMN.0)).or_insert_with(|| unsafe { self.column(piece, x / COLUMN.0) });
+        let pixel = column[(y * COLUMN.0 + x % COLUMN.0) as usize];
         ((pixel & 0xFF) << 16) | (pixel & 0xFF00) | ((pixel >> 16) & 0xFF)
+    }
+}
+
+impl ColumnReader {
+    unsafe fn new(window: HWND, height: i32) -> ColumnReader {
+        let under = GetDC(window);
+        let copy = CreateCompatibleDC(under);
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = COLUMN.0;
+        info.bmiHeader.biHeight = -height.clamp(1, COLUMN.1); // from the top down
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(copy, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let previous = if bitmap.is_null() { std::ptr::null_mut() } else { SelectObject(copy, bitmap) };
+        ColumnReader { window, under, copy, bitmap, previous, bits: if bitmap.is_null() { std::ptr::null() } else { bits as *const u32 } }
+    }
+}
+
+impl Drop for ColumnReader {
+    fn drop(&mut self) {
+        // SAFETY: made in `new`, and let go once.
+        unsafe {
+            if !self.bitmap.is_null() {
+                SelectObject(self.copy, self.previous);
+                DeleteObject(self.bitmap);
+            }
+            DeleteDC(self.copy);
+            ReleaseDC(self.window, self.under);
+        }
     }
 }
 
@@ -17924,10 +18038,8 @@ fn find_card(client: RECT, text: POINT, fade: i32, radius: i32, seam: i32, is_ca
     if x <= client.left || x >= client.right || text.y >= client.bottom {
         return None;
     }
-    let from = text.y.max(client.top + fade);
-    if from >= client.bottom {
-        return None;
-    }
+    // (past the corners: one that is round already has the page's colour there)
+    let from = (text.y + radius).max(client.top + fade).min(client.bottom - 1);
     if !is_card(x, from) {
         return None;
     }
@@ -22670,11 +22782,48 @@ mod tests {
 
     #[test]
     fn a_kept_card_is_where_its_text_is() {
+        let client = RECT { left: 0, top: 0, right: 500, bottom: 300 };
         let card = CardArea { left: 300, right: 480, top: 100, bottom: 140, top_open: false, bottom_open: false };
         let shape = CardShape::around(&card, POINT { x: 322, y: 110 }, 7);
-        let moved = shape.at(POINT { x: 322, y: 60 });
+        let moved = shape.at(POINT { x: 322, y: 60 }, client);
         assert_eq!((moved.left, moved.right, moved.top, moved.bottom), (300, 480, 50, 90));
         assert!(!moved.top_open && !moved.bottom_open);
+    }
+
+    #[test]
+    fn an_end_of_a_card_that_has_been_seen_is_kept_and_the_one_out_of_view_stays_open() {
+        let client = RECT { left: 0, top: 0, right: 500, bottom: 300 };
+        // (its foot is below the view)
+        let card = CardArea { left: 300, right: 480, top: 100, bottom: 299, top_open: false, bottom_open: true };
+        let shape = CardShape::around(&card, POINT { x: 322, y: 110 }, 7);
+        assert_eq!((shape.top, shape.bottom), (Some(-10), None));
+        let moved = shape.at(POINT { x: 322, y: 60 }, client);
+        assert_eq!((moved.top, moved.top_open), (50, false));
+        assert!(moved.bottom_open);
+        // It stands where the page ends at its left edge, its own colour there or that of a selection in it, and nowhere else.
+        let page_up_to = |edge: i32, inside: u32| move |x: i32, _: i32| if x < edge { 7 } else { inside };
+        assert!(shape.stands(&moved, client, 0, 8, &[], page_up_to(300, 9)) && shape.stands(&moved, client, 0, 8, &[], page_up_to(300, 1234)));
+        assert!(!shape.stands(&moved, client, 0, 8, &[], page_up_to(290, 9)) && !shape.stands(&moved, client, 0, 8, &[], page_up_to(310, 9)));
+        let above = CardShape { bottom: Some(20), ..shape }.at(POINT { x: 322, y: -200 }, client);
+        assert!(!shape.stands(&above, client, 0, 8, &[], page_up_to(300, 9)), "above the view");
+        let [left, right] = head_corners(&card, 10);
+        assert_eq!((left.left, left.top, left.right, left.bottom), (300, 100, 310, 110));
+        assert_eq!((right.left, right.top, right.right, right.bottom), (471, 100, 481, 110));
+    }
+
+    #[test]
+    fn a_block_that_has_grown_is_found_with_its_upper_corners_round_already() {
+        let client = RECT { left: 0, top: 0, right: 1380, bottom: 1215 };
+        let radius = 15;
+        // (its text begins at its top row, a few pixels in: inside the corner that the paint before made round)
+        let is_card = |x: i32, y: i32| {
+            let (i, j) = ((x - 90).min(1320 - x), y - 1028);
+            i >= 0 && j >= 0 && y <= 1182 && (i >= radius || j >= radius || corner_cover(radius, i, j) >= 1.0)
+        };
+        assert!(!is_card(97, 1028));
+        let card = find_card(client, POINT { x: 99, y: 1028 }, 50, radius, 5, is_card).expect("the block");
+        assert_eq!((card.left, card.right, card.bottom), (90, 1320, 1182));
+        assert!(!card.bottom_open);
     }
 
     #[test]

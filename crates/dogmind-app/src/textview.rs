@@ -146,6 +146,8 @@ struct Host {
     unlocked: Cell<bool>,
     /// A plain text, by EM_SETTEXTMODE: what is pasted into it is its words, and no table or face of where they were.
     plain: Cell<bool>,
+    /// What the fades are drawn with, and the page's colour they are of. Of the target, and goes with it.
+    fade_stops: std::cell::RefCell<Option<(u32, windows::Win32::Graphics::Direct2D::ID2D1GradientStopCollection)>>,
     /// The window's element in UI Automation, once it is asked for: what a screen reader reads (`access`).
     access: std::cell::RefCell<Option<windows::Win32::UI::Accessibility::IRawElementProviderSimple>>,
     /// What that element is called, in English (`lang::t` says it in the person's language): the window's own name would be all of its text.
@@ -165,8 +167,6 @@ struct Host {
     fade: Cell<i32>,
     /// Whether text went on above and below the view when the fades were last drawn.
     faded: Cell<(bool, bool)>,
-    /// The parts of the window the last paint drew: what is drawn over the text afterwards (the cards' corners) goes where these are, and only there.
-    drawn: std::cell::RefCell<Vec<RECT>>,
 }
 
 static TABLE: HostTable = HostTable {
@@ -269,6 +269,7 @@ impl Host {
             document: Cell::new(std::ptr::null_mut()),
             unlocked: Cell::new(false),
             plain: Cell::new(false),
+            fade_stops: std::cell::RefCell::new(None),
             access: std::cell::RefCell::new(None),
             name: Cell::new("Conversation"),
             missed: Cell::new(None),
@@ -279,7 +280,6 @@ impl Host {
             target: std::cell::RefCell::new(None),
             fade: Cell::new(0),
             faded: Cell::new((false, false)),
-            drawn: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -322,32 +322,44 @@ impl Host {
         }
     }
 
-    /// The page's colour over the text, from none to all of it, at each edge the text goes on past: drawn last, in the window's
-    /// device-independent pixels, whatever part of it is being drawn.
-    unsafe fn draw_fades(&self, target: &ID2D1DCRenderTarget, dip: f32) {
+    /// The page's colour over the text, from none to all of it, at each edge the text goes on past, in whatever of the two bands is being drawn.
+    unsafe fn draw_fades(&self, pieces: &[Piece]) {
         let Some((top, bottom)) = self.fade_bands() else { return };
         let (above, below) = self.goes_on();
         self.faded.set((above, below));
-        if !above && !below {
-            return;
-        }
-        use windows::Win32::Graphics::Direct2D::Common::{D2D1_GRADIENT_STOP, D2D_RECT_F};
-        use windows::Win32::Graphics::Direct2D::{D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES};
-        let page = self.background.get();
-        let colour = |alpha: f32| D2D1_COLOR_F { r: (page & 0xFF) as f32 / 255.0, g: ((page >> 8) & 0xFF) as f32 / 255.0, b: ((page >> 16) & 0xFF) as f32 / 255.0, a: alpha };
-        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: colour(0.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: colour(1.0) }];
-        let Ok(stops) = target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
         // (each from where the text is whole to the edge that cuts it)
         for (wanted, band, from, to) in [(above, top, top.bottom, top.top), (below, bottom, bottom.top, bottom.bottom)] {
-            if !wanted || band.bottom <= band.top {
-                continue;
-            }
-            let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: windows_numerics::Vector2 { X: 0.0, Y: from as f32 * dip }, endPoint: windows_numerics::Vector2 { X: 0.0, Y: to as f32 * dip } };
-            if let Ok(brush) = target.CreateLinearGradientBrush(&line, None, &stops) {
-                let area = D2D_RECT_F { left: band.left as f32 * dip, top: band.top as f32 * dip, right: band.right as f32 * dip, bottom: band.bottom as f32 * dip };
-                target.FillRectangle(&area, &brush);
+            for piece in pieces.iter().filter(|piece| wanted && !piece.bitmap.is_null()) {
+                let area = RECT { left: band.left.max(piece.area.left), top: band.top.max(piece.area.top), right: band.right.min(piece.area.right), bottom: band.bottom.min(piece.area.bottom) };
+                if area.left < area.right && area.top < area.bottom {
+                    self.draw_fade(piece, area, from, to);
+                }
             }
         }
+    }
+
+    /// A fade in `area` of the window: the text whole at the row `from`, and gone at the row `to`.
+    unsafe fn draw_fade(&self, piece: &Piece, area: RECT, from: i32, to: i32) {
+        use windows::Win32::Graphics::Direct2D::Common::{D2D1_GRADIENT_STOP, D2D_RECT_F};
+        use windows::Win32::Graphics::Direct2D::{D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES};
+        let Some(target) = self.target() else { return };
+        let Some(dip) = self.begin(&target, piece, area) else { return };
+        let page = self.background.get();
+        let colour = |alpha: f32| D2D1_COLOR_F { r: (page & 0xFF) as f32 / 255.0, g: ((page >> 8) & 0xFF) as f32 / 255.0, b: ((page >> 16) & 0xFF) as f32 / 255.0, a: alpha };
+        // (made once for a page's colour: making them took longer than drawing with them)
+        let mut kept = self.fade_stops.borrow_mut();
+        if kept.as_ref().is_none_or(|(of, _)| *of != page) {
+            let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: colour(0.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: colour(1.0) }];
+            *kept = target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok().map(|stops| (page, stops));
+        }
+        let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: windows_numerics::Vector2 { X: 0.0, Y: from as f32 * dip }, endPoint: windows_numerics::Vector2 { X: 0.0, Y: to as f32 * dip } };
+        let brush = kept.as_ref().and_then(|(_, stops)| target.CreateLinearGradientBrush(&line, None, stops).ok());
+        drop(kept);
+        if let Some(brush) = brush {
+            let area = D2D_RECT_F { left: area.left as f32 * dip, top: area.top as f32 * dip, right: area.right as f32 * dip, bottom: area.bottom as f32 * dip };
+            target.FillRectangle(&area, &brush);
+        }
+        self.end(&target);
     }
 
     unsafe fn slot<F: Copy>(&self, index: usize) -> F {
@@ -505,69 +517,139 @@ impl Host {
         slot.as_ref().map(|(_, target)| target.clone())
     }
 
-    /// The window's pixels in `dirty`, on `device`: the page, and the text over it. With GDI where Direct2D cannot.
+    /// The window's pixels in each of `parts`, on `device`: the page, the text over it, and what lies over the text. With GDI where Direct2D cannot.
     ///
-    /// The target is bound over `dirty` only, and moved by as much: so a line that comes in costs that line, not the window. It is at the
-    /// window's DPI, as the text services take theirs from it: their pixels are then the window's, and so are the places they give.
-    unsafe fn draw(&self, device: HDC, dirty: RECT) {
+    /// Each part is made whole in a bitmap of its own, and the bitmaps are put on the window at the end, one right after the other: a frame that is taken of the window while it is being
+    /// drawn has an area as it was or as it is, and no icon or rounded corner is ever off for the few milliseconds between the text's being drawn and its own.
+    unsafe fn draw(&self, device: HDC, parts: &[RECT], on_window: bool) {
+        let mut pieces = self.pieces_of(device, parts);
+        // (before the fades: a card is found by its colour, which is not its own in them)
+        let more = crate::ui::round_cards(self.window, &pieces);
+        if on_window && !more.is_empty() {
+            let others = self.pieces_of(device, &more);
+            crate::ui::round_cards(self.window, &others);
+            pieces.extend(others);
+        } else {
+            // (a picture of the window: the window is still to have them)
+            for corner in &more {
+                InvalidateRect(self.window, corner, 0);
+            }
+        }
+        self.draw_fades(&pieces);
+        for piece in &pieces {
+            crate::ui::paint_overlays(self.window, piece.device, -piece.left, -piece.top);
+        }
+        for piece in &pieces {
+            if !piece.bitmap.is_null() {
+                let area = piece.area;
+                BitBlt(device, area.left, area.top, area.right - area.left, area.bottom - area.top, piece.device, 0, 0, SRCCOPY);
+            }
+        }
+    }
+
+    /// Each of `parts` with the page and the text in it.
+    unsafe fn pieces_of(&self, device: HDC, parts: &[RECT]) -> Vec<Piece> {
         let client = self.client();
-        let dirty = RECT { left: dirty.left.max(client.left), top: dirty.top.max(client.top), right: dirty.right.min(client.right), bottom: dirty.bottom.min(client.bottom) };
-        if dirty.right <= dirty.left || dirty.bottom <= dirty.top {
-            return;
+        let mut pieces: Vec<Piece> = Vec::with_capacity(parts.len());
+        for part in parts {
+            let part = RECT { left: part.left.max(client.left), top: part.top.max(client.top), right: part.right.min(client.right), bottom: part.bottom.min(client.bottom) };
+            if part.right <= part.left || part.bottom <= part.top {
+                continue;
+            }
+            if crate::ui::test_log_on() {
+                crate::ui::test_log(&format!("paint {},{},{},{}", part.left, part.top, part.right, part.bottom));
+            }
+            pieces.push(self.text_of(device, part).unwrap_or_else(|| {
+                self.text_with_gdi(device);
+                Piece::drawn_on(device, part)
+            }));
         }
+        pieces
+    }
+
+    /// The page and the text in `area`, in a bitmap of it. None where Direct2D cannot.
+    ///
+    /// The target is bound over `area` only, and moved by as much: so a line that comes in costs that line, not the window. It is at the
+    /// window's DPI, as the text services take theirs from it: their pixels are then the window's, and so are the places they give.
+    unsafe fn text_of(&self, device: HDC, area: RECT) -> Option<Piece> {
+        let target = self.target()?;
         let text = self.text_rect();
-        if crate::ui::test_log_on() {
-            crate::ui::test_log(&format!("paint {},{},{},{}", dirty.left, dirty.top, dirty.right, dirty.bottom));
-        }
         let bounds = windows::Win32::Foundation::RECTL { left: text.left, top: text.top, right: text.right, bottom: text.bottom };
-        let mut update = dirty;
-        if let Some(target) = self.target() {
-            // The text, its fades and the icons over it are drawn into a bitmap of the area, and the bitmap is put on the window at once: a frame that is taken of the window while it is being drawn
-            // has all of the area as it was or all of it as it is, and no icon is ever off for the few milliseconds between the text's being drawn and its own.
-            let (width, height) = (dirty.right - dirty.left, dirty.bottom - dirty.top);
-            let memory = CreateCompatibleDC(device);
-            let bitmap = CreateCompatibleBitmap(device, width, height);
-            let previous = SelectObject(memory, bitmap);
-            let area = windows::Win32::Foundation::RECT { left: 0, top: 0, right: width, bottom: height };
-            let mut done = false;
-            if target.BindDC(windows::Win32::Graphics::Gdi::HDC(memory), &area).is_ok() {
-                let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.window).max(96) as f32;
-                target.SetDpi(dpi, dpi);
-                target.BeginDraw();
-                let dip = 96.0 / dpi;
-                target.SetTransform(&windows_numerics::Matrix3x2::translation(-dirty.left as f32 * dip, -dirty.top as f32 * dip));
-                let page = self.background.get();
-                target.Clear(Some(&D2D1_COLOR_F { r: (page & 0xFF) as f32 / 255.0, g: ((page >> 8) & 0xFF) as f32 / 255.0, b: ((page >> 16) & 0xFF) as f32 / 255.0, a: 1.0 }));
-                let call: unsafe extern "system" fn(*mut c_void, *mut c_void, *const windows::Win32::Foundation::RECTL, *mut RECT, i32) -> i32 = self.slot(slot::DRAW_D2D);
-                let plain = color::on(target.as_raw());
-                let drawn = call(self.services.get(), target.as_raw(), &bounds, &mut update, 0);
-                color::off(target.as_raw(), plain);
-                if drawn >= 0 {
-                    self.draw_fades(&target, dip);
-                }
-                let ended = target.EndDraw(None, None);
-                if ended.is_err() {
-                    *self.target.borrow_mut() = None;
-                }
-                if drawn >= 0 && ended.is_ok() {
-                    // Over the text, in the same bitmap: the icons that lie over it are part of its pixels, drawn where the text has put their places in this very frame.
-                    crate::ui::paint_overlays(self.window, memory, -dirty.left, -dirty.top);
-                    BitBlt(device, dirty.left, dirty.top, width, height, memory, 0, 0, SRCCOPY);
-                    done = true;
-                }
-            }
-            SelectObject(memory, previous);
-            DeleteObject(bitmap);
-            DeleteDC(memory);
-            if done {
-                return;
-            }
+        let mut update = area;
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
+        let memory = CreateCompatibleDC(device);
+        let bitmap = CreateCompatibleBitmap(device, width, height);
+        let piece = Piece { device: memory, bitmap, previous: SelectObject(memory, bitmap), left: area.left, top: area.top, area };
+        let dip = self.begin(&target, &piece, area)?;
+        let page = self.background.get();
+        target.Clear(Some(&D2D1_COLOR_F { r: (page & 0xFF) as f32 / 255.0, g: ((page >> 8) & 0xFF) as f32 / 255.0, b: ((page >> 16) & 0xFF) as f32 / 255.0, a: 1.0 }));
+        target.SetTransform(&windows_numerics::Matrix3x2::translation(-area.left as f32 * dip, -area.top as f32 * dip));
+        let call: unsafe extern "system" fn(*mut c_void, *mut c_void, *const windows::Win32::Foundation::RECTL, *mut RECT, i32) -> i32 = self.slot(slot::DRAW_D2D);
+        let plain = color::on(target.as_raw());
+        let drawn = call(self.services.get(), target.as_raw(), &bounds, &mut update, 0);
+        color::off(target.as_raw(), plain);
+        (self.end(&target) && drawn >= 0).then_some(piece)
+    }
+
+    /// The target over `area` of the window, which is in `piece`, drawing in the window's own places. Gives how much of a DIP a pixel is.
+    unsafe fn begin(&self, target: &ID2D1DCRenderTarget, piece: &Piece, area: RECT) -> Option<f32> {
+        let within = windows::Win32::Foundation::RECT { left: area.left - piece.left, top: area.top - piece.top, right: area.right - piece.left, bottom: area.bottom - piece.top };
+        target.BindDC(windows::Win32::Graphics::Gdi::HDC(piece.device), &within).ok()?;
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.window).max(96) as f32;
+        target.SetDpi(dpi, dpi);
+        target.BeginDraw();
+        let dip = 96.0 / dpi;
+        target.SetTransform(&windows_numerics::Matrix3x2::translation(-area.left as f32 * dip, -area.top as f32 * dip));
+        Some(dip)
+    }
+
+    unsafe fn end(&self, target: &ID2D1DCRenderTarget) -> bool {
+        let ended = target.EndDraw(None, None);
+        if ended.is_err() {
+            *self.target.borrow_mut() = None;
+            *self.fade_stops.borrow_mut() = None;
         }
-        // TxDraw, on the device: DVASPECT_CONTENT, TXTVIEW_ACTIVE.
+        ended.is_ok()
+    }
+
+    /// TxDraw, on the device: DVASPECT_CONTENT, TXTVIEW_ACTIVE.
+    unsafe fn text_with_gdi(&self, device: HDC) {
         type Draw = unsafe extern "system" fn(*mut c_void, u32, i32, *mut c_void, *mut c_void, HDC, HDC, *const windows::Win32::Foundation::RECTL, *const c_void, *mut RECT, isize, u32, i32) -> i32;
+        let text = self.text_rect();
+        let bounds = windows::Win32::Foundation::RECTL { left: text.left, top: text.top, right: text.right, bottom: text.bottom };
+        let mut update = self.client();
         let call: Draw = self.slot(slot::DRAW);
         call(self.services.get(), 1, 0, std::ptr::null_mut(), std::ptr::null_mut(), device, std::ptr::null_mut(), &bounds, std::ptr::null(), &mut update, 0, 0, 0);
-        crate::ui::paint_overlays(self.window, device, 0, 0);
+    }
+}
+
+/// A part of the window as it is made, before it is put there: `area` of the window, on `device`, whose first pixel is the window's `left`, `top`.
+pub struct Piece {
+    pub device: HDC,
+    pub left: i32,
+    pub top: i32,
+    pub area: RECT,
+    /// Its own, with the device: null where it is drawn on the window itself.
+    bitmap: HBITMAP,
+    previous: windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
+}
+
+impl Piece {
+    /// What has been drawn on a device already, its places the window's.
+    pub fn drawn_on(device: HDC, area: RECT) -> Piece {
+        Piece { device, left: 0, top: 0, area, bitmap: std::ptr::null_mut(), previous: std::ptr::null_mut() }
+    }
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        if !self.bitmap.is_null() {
+            unsafe {
+                SelectObject(self.device, self.previous);
+                DeleteObject(self.bitmap);
+                DeleteDC(self.device);
+            }
+        }
     }
 }
 
@@ -606,32 +688,26 @@ unsafe fn region_rects(region: HRGN) -> Vec<RECT> {
 }
 
 impl Host {
-    /// `region` of the window drawn on `device`, in the parts `parts_to_draw` gives, which are kept (`drawn`). `around` is the rectangle around it.
+    /// `region` of the window drawn on `device`, in the parts `parts_to_draw` gives. `around` is the rectangle around it.
     /// Returns how many pixels were drawn.
-    unsafe fn draw_region(&self, device: HDC, region: HRGN, around: RECT) -> i64 {
+    unsafe fn draw_region(&self, device: HDC, region: HRGN, around: RECT, on_window: bool) -> i64 {
         let parts = parts_to_draw(&region_rects(region), around);
         let client = self.client();
         let mut drawn = 0;
+        self.draw(device, &parts, on_window);
         for part in &parts {
-            self.draw(device, *part);
             drawn += area_of(&RECT { left: part.left.max(client.left), top: part.top.max(client.top), right: part.right.min(client.right), bottom: part.bottom.min(client.bottom) });
         }
-        *self.drawn.borrow_mut() = parts;
         drawn
     }
 }
 
-/// The parts of a window of the class that its last paint drew.
-pub unsafe fn drawn_parts(window: HWND) -> Option<Vec<RECT>> {
-    host_of(window).map(|host| host.drawn.borrow().clone())
-}
-
-/// `region` of a window of the class drawn on `device` as its paint draws it, for a test that measures what drawing costs: the pixels drawn.
+/// `region` of a window of the class drawn on `device` as its paint draws it on the window, for a test that measures what drawing costs: the pixels drawn.
 pub unsafe fn draw_region(window: HWND, device: HDC, region: HRGN) -> i64 {
     let Some(host) = host_of(window) else { return 0 };
     let mut around = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     windows_sys::Win32::Graphics::Gdi::GetRgnBox(region, &mut around);
-    host.draw_region(device, region, around)
+    host.draw_region(device, region, around, true)
 }
 
 /// For a test that follows what the window draws (`frametrace`).
@@ -1135,14 +1211,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             windows_sys::Win32::Graphics::Gdi::GetUpdateRgn(window, region, 0);
             let mut paint: PAINTSTRUCT = std::mem::zeroed();
             let device = BeginPaint(window, &mut paint);
-            host.draw_region(device, region, paint.rcPaint);
+            host.draw_region(device, region, paint.rcPaint, true);
             EndPaint(window, &paint);
             DeleteObject(region);
             return 0;
         }
         WM_PRINTCLIENT => {
-            host.draw(wparam as HDC, host.client());
-            *host.drawn.borrow_mut() = vec![host.client()];
+            host.draw(wparam as HDC, &[host.client()], false);
             return 0;
         }
         WM_ERASEBKGND => return 1,
