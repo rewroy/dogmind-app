@@ -62,6 +62,8 @@ const EM_GETRECT: u32 = 0xB2;
 const EM_SETRECT: u32 = 0xB3;
 const EM_SETRECTNP: u32 = 0xB4;
 const EM_SETREADONLY: u32 = 0xCF;
+const EM_SETTEXTMODE: u32 = WM_USER + 89;
+const TM_PLAINTEXT: usize = 1;
 const EM_SETBKGNDCOLOR: u32 = WM_USER + 67;
 
 pub const CLASS: &str = "DogText";
@@ -142,6 +144,8 @@ struct Host {
     document: Cell<*mut c_void>,
     /// While emoji are given their face: TOM writes nothing to a read-only text, its formats included.
     unlocked: Cell<bool>,
+    /// A plain text, by EM_SETTEXTMODE: what is pasted into it is its words, and no table or face of where they were.
+    plain: Cell<bool>,
     /// The window's element in UI Automation, once it is asked for: what a screen reader reads (`access`).
     access: std::cell::RefCell<Option<windows::Win32::UI::Accessibility::IRawElementProviderSimple>>,
     /// What that element is called, in English (`lang::t` says it in the person's language): the window's own name would be all of its text.
@@ -264,6 +268,7 @@ impl Host {
             services: Cell::new(std::ptr::null_mut()),
             document: Cell::new(std::ptr::null_mut()),
             unlocked: Cell::new(false),
+            plain: Cell::new(false),
             access: std::cell::RefCell::new(None),
             name: Cell::new("Conversation"),
             missed: Cell::new(None),
@@ -391,7 +396,8 @@ impl Host {
 
     fn property_bits(&self) -> u32 {
         let style = self.style();
-        let mut bits = RICHTEXT | D2DDWRITE;
+        // (said again with every change of the others: a plain text told it is rich becomes rich)
+        let mut bits = D2DDWRITE | if self.plain.get() { 0 } else { RICHTEXT };
         if style & ES_MULTILINE != 0 {
             bits |= MULTILINE;
             if style & (WS_HSCROLL | ES_AUTOHSCROLL) == 0 {
@@ -1215,6 +1221,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         WM_STYLECHANGED => {
             host.bits_changed(PROPERTIES | SCROLLBARCHANGE);
+        }
+        EM_SETTEXTMODE => {
+            let (_, result) = host.send(message, wparam, lparam);
+            if result == 0 {
+                host.plain.set(wparam & TM_PLAINTEXT != 0);
+            }
+            return result;
         }
         WM_SETREDRAW => {
             // The window keeps its visible bit off meanwhile, as any does; turned on, it is visible before the services hear of it, and what
@@ -2126,6 +2139,73 @@ mod tests {
         assert!(drawn.len() == 1 && drawn[0].top == 0 && drawn[0].bottom == 1600);
         let many: Vec<RECT> = (0..20).map(|at| rect(0, at * 80, 10, at * 80 + 2)).collect();
         assert_eq!(parts_to_draw(&many, around).len(), 1);
+    }
+
+    /// What a copy of a card with what is before and after it puts in the composer: its words, and no table with its lines. (The data goes from one to the other as a copy and a paste hand it
+    /// over, `IRichEditOle::GetClipboardData` and `ImportDataObject`: the clipboard is the person's.)
+    #[test]
+    fn a_card_copied_with_what_is_around_it_goes_into_a_plain_text_as_its_words() {
+        unsafe {
+            register(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()));
+            let (class, title) = (crate::paint::wide(CLASS), crate::paint::wide(""));
+            let make = |style: u32| CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_POPUP | ES_MULTILINE | style, 0, 0, 600, 300, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let (from, plain, rich) = (make(ES_READONLY), make(0), make(0));
+            assert_eq!(SendMessageW(plain, EM_SETTEXTMODE, TM_PLAINTEXT, 0), 0);
+            // (what the theme and the size of the window do to a control: each has the text services asked for their properties again)
+            for window in [plain, rich] {
+                SendMessageW(window, WM_STYLECHANGED, 0, 0);
+            }
+            assert_eq!(SendMessageW(plain, WM_USER + 90, 0, 0) & 3, 1, "it is a plain text still");
+            let end = || SendMessageW(from, WM_USER + 177, usize::MAX, -1);
+            let write = |words: &str| {
+                end();
+                let words = crate::paint::wide(words);
+                SendMessageW(from, 0xC2, 0, words.as_ptr() as LPARAM);
+            };
+            write("before\r");
+            let row = crate::rtf::row(&crate::rtf::Row { lines: &["what I said", "in two lines"], face: "Segoe UI", points: 11, color: 0, back: 0xEEEEEE, width: 3000, right: true, column: 8000, padding: (120, 60) });
+            let row: Vec<u8> = row.into_bytes().into_iter().chain(std::iter::once(0)).collect();
+            end();
+            SendMessageW(from, WM_USER + 97, [2u32, 65001].as_ptr() as WPARAM, row.as_ptr() as LPARAM);
+            write("after");
+            let slot_of = |object: *mut c_void, index: usize| *(*(object as *const *const usize)).add(index);
+            let ole = |window: HWND| {
+                let mut ole: *mut c_void = std::ptr::null_mut();
+                SendMessageW(window, WM_USER + 60, 0, std::ptr::addr_of_mut!(ole) as LPARAM);
+                ole
+            };
+            let whole = [0i32, 1000];
+            let mut data: *mut c_void = std::ptr::null_mut();
+            let get: unsafe extern "system" fn(*mut c_void, *const i32, u32, *mut *mut c_void) -> i32 = std::mem::transmute(slot_of(ole(from), 17));
+            assert!(get(ole(from), whole.as_ptr(), 1, &mut data) >= 0 && !data.is_null());
+            let pasted = |window: HWND| {
+                let put: unsafe extern "system" fn(*mut c_void, *mut c_void, u16, *mut c_void) -> i32 = std::mem::transmute(slot_of(ole(window), 18));
+                assert!(put(ole(window), data, 0, std::ptr::null_mut()) >= 0);
+                // (as RTF, which says whether there is a table in it)
+                unsafe extern "system" fn take(cookie: usize, bytes: *mut u8, count: i32, done: *mut i32) -> u32 {
+                    (*(cookie as *mut Vec<u8>)).extend_from_slice(std::slice::from_raw_parts(bytes, count as usize));
+                    *done = count;
+                    0
+                }
+                #[repr(C, packed(4))]
+                struct Stream { cookie: usize, error: u32, take: unsafe extern "system" fn(usize, *mut u8, i32, *mut i32) -> u32 }
+                let out = |format: usize| {
+                    let mut bytes: Vec<u8> = Vec::new();
+                    let mut stream = Stream { cookie: std::ptr::addr_of_mut!(bytes) as usize, error: 0, take };
+                    SendMessageW(window, WM_USER + 74, format, std::ptr::addr_of_mut!(stream) as LPARAM);
+                    bytes
+                };
+                (String::from_utf8_lossy(&out(2)).into_owned(), String::from_utf8_lossy(&out(1)).into_owned())
+            };
+            let (as_rtf, _) = pasted(rich);
+            assert!(as_rtf.contains("\\trowd"), "a rich text takes the table: what this is about");
+            let (as_rtf, words) = pasted(plain);
+            assert!(!as_rtf.contains("\\trowd"), "{as_rtf}");
+            assert_eq!(words.split(['\r', '\n']).filter(|line| !line.is_empty()).collect::<Vec<_>>(), ["before", "what I said", "in two lines", "after"], "{words:?}");
+            for window in [from, plain, rich] {
+                DestroyWindow(window);
+            }
+        }
     }
 
     #[test]
