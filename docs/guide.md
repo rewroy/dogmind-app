@@ -150,7 +150,8 @@ browser, and search and read the web when that is turned on. Edits and commands 
 *accept edits*, *auto*), each with a Paw Note: the explanation shown before an approval. Once web content is in a conversation (a
 search, a page, or what an MCP server you have not trusted returns), what it may have asked for needs your word every time, whatever
 the mode and the saved rules say: a command that uses the network, an MCP tool, a note kept or dropped, and an address that neither you nor
-the web gave. A command that does not use the network is weighed as it was before. A long session is compacted in three
+the web gave. For a plain download (`curl` or `wget`) and a page's read, *always* can still be given to the site, for that session.
+A command that does not use the network is weighed as it was before. A long session is compacted in three
 stages, and every session is kept in a file of its own. What a compaction takes is taken only from what the model is sent: opened
 again, searched or exported, the conversation is whole, with a line where it was compacted. A project's `DOGMIND.md` (or its `AGENTS.md` or `CLAUDE.md`) says how it
 wants to be worked on. What the model reads is kept as small as a local model needs it: the system prompt is in
