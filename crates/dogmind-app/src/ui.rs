@@ -3763,8 +3763,10 @@ impl App {
         // What the services ask to have drawn meanwhile is all of the paragraph the words go into, pages of it in a long answer, and all of the
         // view for the scroll to the caret and back: drawn again with each insertion, a maximized window spent most of its time on it. Where only
         // the end has changed, that is what is drawn (below). (Kept as it is where the window was not drawing before: what it missed is drawn then.)
-        let (missed, drawing) = (crate::textview::missed(edit), IsWindowVisible(edit) != 0);
+        let drawing = IsWindowVisible(edit) != 0;
         redraw(edit, false);
+        // (what waited to be drawn when it stopped is in this, and is drawn too: all of the view, where a bar above it has just moved it)
+        let missed = crate::textview::missed(edit);
         hold_layout(self.transcript_document, true);
         SendMessageW(edit, EM_SETSEL, usize::MAX, -1);
         insert(edit);

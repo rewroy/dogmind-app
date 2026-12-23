@@ -1337,7 +1337,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         WM_SETREDRAW => {
             // The window keeps its visible bit off meanwhile, as any does; turned on, it is visible before the services hear of it, and what
-            // they asked to have drawn while it was not is asked again.
+            // they asked to have drawn while it was not is asked again. So is what waited to be drawn before: turned off, the window forgets it.
+            if wparam == 0 && IsWindowVisible(window) != 0 {
+                let mut waiting = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                if windows_sys::Win32::Graphics::Gdi::GetUpdateRect(window, &mut waiting, 0) != 0 {
+                    host.missing(waiting);
+                }
+            }
             let result = DefWindowProcW(window, message, wparam, lparam);
             host.send(message, wparam, lparam);
             if wparam != 0 {
@@ -2311,6 +2317,37 @@ mod tests {
             for window in [from, plain, rich] {
                 DestroyWindow(window);
             }
+        }
+    }
+
+    #[test]
+    fn what_waits_to_be_drawn_still_does_after_the_window_drew_nothing_for_a_while() {
+        use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
+        unsafe {
+            register(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()));
+            let (class, title) = (crate::paint::wide(CLASS), crate::paint::wide(""));
+            // (visible, as only such a window has anything to draw: off every screen, and never given the focus)
+            let (tool, no_activate, shown) = (0x80, 0x0800_0000, 0x1000_0000);
+            let window = CreateWindowExW(tool | no_activate, class.as_ptr(), title.as_ptr(), WS_POPUP | shown | ES_MULTILINE | ES_READONLY, -20000, 0, 400, 300, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let waiting = || {
+                let mut area = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                GetUpdateRect(window, &mut area, 0);
+                (area.left, area.top, area.right, area.bottom)
+            };
+            ValidateRect(window, std::ptr::null());
+            assert_eq!(waiting(), (0, 0, 0, 0));
+            let asked = RECT { left: 10, top: 20, right: 300, bottom: 200 };
+            InvalidateRect(window, &asked, 0);
+            assert_eq!(waiting(), (10, 20, 300, 200));
+            // As the end of a conversation is written: what the services ask for meanwhile is let go, and what waited before is not.
+            set_missed(window, None);
+            SendMessageW(window, WM_SETREDRAW, 0, 0);
+            let before = missed(window);
+            host_of(window).unwrap().missing(RECT { left: 0, top: 0, right: 400, bottom: 300 });
+            set_missed(window, before);
+            SendMessageW(window, WM_SETREDRAW, 1, 0);
+            assert_eq!(waiting(), (10, 20, 300, 200));
+            DestroyWindow(window);
         }
     }
 
