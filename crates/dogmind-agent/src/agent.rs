@@ -4428,6 +4428,10 @@ impl Agent {
         if let Some(guarded) = self.no_change_guard(tool, arguments) {
             return guarded;
         }
+        // (the person is not asked about a call that can only fail)
+        if let Some(why) = tool.starts_with("mcp__").then(|| self.mcp.as_ref().and_then(|hub| hub.app_closed(tool))).flatten() {
+            return Permission::Refused(why, "refused_gate");
+        }
         // A command in the scratch folder is weighed as it would be in a workspace of its own.
         let place = self.bench.scratch_for(arguments).filter(|_| tool == "execute_command").unwrap_or_else(|| self.workspace.clone());
         // What a page said may be why this is being done: keys are asked for each time then, and so is what a page could have planted.
@@ -10047,6 +10051,35 @@ Body").unwrap();
         let size = bodies[0]["tools"].to_string().chars().count();
         assert!(size < 60_000, "the list {size} characters");
         assert!(!bodies[0]["messages"].to_string().contains(prompt::TOOLS_ADDED));
+    }
+
+    /// Blender's server with Blender closed: its tools are not in the conversation. They come in the turn after it opens, and a call once it has closed again fails with no one asked.
+    #[test]
+    fn the_tools_of_a_server_whose_app_is_closed_come_as_it_opens() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let sessions = crate::in_container::tempdir().unwrap();
+        let (app, port) = mcp::Hub::port_of_a_closed_app();
+        let hub = mcp::Hub::scripted("blender", &[serde_json::json!({"name": "look", "description": "d", "inputSchema": {"type": "object"}})], &[], false);
+        hub.works_on_blender_at(port);
+        let (client, bodies) = server(vec![text_answer("one"), text_answer("two"), call_answer("mcp__blender__look", serde_json::json!({})), text_answer("three")]);
+        let (sender, events) = channel();
+        let handle = start(Config { workspace: dir.path().to_path_buf(), sessions: sessions.path().to_path_buf(), rules: sessions.path().join("permissions.json"), mode: Mode::Auto, effort: None, web: WebSettings::default(), language: "auto".into(), japanese_system: false, instructions: None, home: None, skills_off: Vec::new(), skills_on: Vec::new(), memory: None, mcp: Some(hub.clone()), policy: Default::default(), code_mode: false }, sender, Box::new(|| {}));
+        handle.commands.send(Command::Provider(Arc::new(client), "model".into(), 100_000)).unwrap();
+        let run = Run { handle, events, _sessions: sessions };
+        let turn = |text: &str| {
+            run.handle.commands.send(Command::Send(text.into())).unwrap();
+            until_end(&run, Decision::Reject).0
+        };
+        turn("hi");
+        app.listen(1).unwrap();
+        turn("it is open");
+        drop(app);
+        let log = turn("look");
+        assert!(!log.iter().any(|line| line.starts_with("approval:")), "{log:?}");
+        let bodies = bodies.lock().unwrap();
+        assert!(!bodies[0].to_string().contains("mcp__blender__look") && bodies[0].to_string().contains("No tools now from blender"));
+        assert!(bodies[1]["messages"].to_string().contains("`mcp__blender__look`"));
+        assert!(bodies[3]["messages"].to_string().contains("nothing listens at"), "{}", bodies[3]["messages"]);
     }
 
     /// A fork of the conversation cut before an added server's tools were told of tells of them again in its next turn, and once.

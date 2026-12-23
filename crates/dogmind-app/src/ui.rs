@@ -3144,6 +3144,7 @@ fn mcp_state_words(name: &str, state: Option<&dogmind_agent::mcp::State>) -> Str
         Some(dogmind_agent::mcp::State::Up(1)) => t("1 tool").to_string(),
         Some(dogmind_agent::mcp::State::Up(tools)) => tf("{0} tools", &[tools]),
         Some(dogmind_agent::mcp::State::Disconnected) => tf("Disconnected. Use /mcp import {0} to reconnect.", &[&name]),
+        Some(dogmind_agent::mcp::State::AppClosed(address)) => tf("Its app is not connected ({0}). Open the app and turn its connection on.", &[address]),
         Some(dogmind_agent::mcp::State::Failed(why)) => tf("Did not start: {0}. To retry, open this server in Settings > Tools and choose Save.", &[&mcp_why(why)]),
         _ => t("Starting…").to_string(),
     }
@@ -14214,7 +14215,7 @@ impl App {
             self.mcp_page_states = states;
             self.layout();
         }
-        if self.panel != Panel::Tools || !self.mcp_page_states.iter().any(|(_, state)| matches!(state, dogmind_agent::mcp::State::Up(_) | dogmind_agent::mcp::State::Starting)) {
+        if self.panel != Panel::Tools || !self.mcp_page_states.iter().any(|(_, state)| matches!(state, dogmind_agent::mcp::State::Up(_) | dogmind_agent::mcp::State::AppClosed(_) | dogmind_agent::mcp::State::Starting)) {
             KillTimer(self.window, TIMER_MCP);
         }
     }

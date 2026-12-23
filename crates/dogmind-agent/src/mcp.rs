@@ -1478,8 +1478,66 @@ pub enum State {
     Up(usize),
     /// Its persistent incoming stream ended after startup.
     Disconnected,
+    /// Up, and the app it works on is not there for it: nothing listens at this address (see [`app_of`]). It offers no tools until something does.
+    AppClosed(String),
     /// It did not start, or did not start again, and why.
     Failed(String),
+}
+
+/// The port on this PC where the app a server works on listens, for a server known to be a go-between. The protocol has no word for it: Blender's server starts, lists
+/// its tools and answers with Blender closed, and each call then says that it could not connect, not marked as a failure. None for any other server, and for an app on
+/// another machine, which cannot be told from here. The address is found as the server finds it: its arguments, its environment, then its own default.
+fn app_of(config: &ServerConfig) -> Option<u16> {
+    let names_it = |word: &String| {
+        let name = word.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+        let name = name.split(['@', '=', '[']).next().unwrap_or("");
+        matches!(name.strip_suffix(".exe").unwrap_or(name), "blender-mcp" | "mcp-for-blender")
+    };
+    if config.is_http() || !std::iter::once(&config.command).chain(&config.args).any(names_it) {
+        return None;
+    }
+    let said = |flag: &str, variable: &str| {
+        let argument = config.args.iter().enumerate().find_map(|(at, word)| match word.strip_prefix(flag)? {
+            "" => config.args.get(at + 1).cloned(),
+            rest => rest.strip_prefix('=').map(str::to_string),
+        });
+        argument.or_else(|| config.env.get(variable).map(|value| expand_env_vars(value))).or_else(|| std::env::var(variable).ok()).filter(|value| !value.is_empty())
+    };
+    let here = said("--host", "BLENDER_HOST").map_or(true, |host| matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1"));
+    here.then(|| said("--port", "BLENDER_PORT").and_then(|port| port.parse().ok()).unwrap_or(9876))
+}
+
+/// Whether a program on this PC listens at this port. Read from the system's own table: no connection is made to the app, and a closed port takes no time to tell. Yes
+/// where the table cannot be read.
+#[cfg(windows)]
+fn listened_to(port: u16) -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER};
+    // (a table is a count and its rows, all of them u32: where the port is in a row, and how long a row is, for IPv4 and IPv6)
+    [(2u32, 2usize, 6usize), (23, 5, 14)].into_iter().any(|(family, port_at, row)| {
+        let mut table: Vec<u32> = vec![0; 4096];
+        for _ in 0..4 {
+            let mut bytes = (table.len() * 4) as u32;
+            match unsafe { GetExtendedTcpTable(table.as_mut_ptr().cast(), &mut bytes, 0, family, TCP_TABLE_OWNER_PID_LISTENER, 0) } {
+                0 => return table[1..].chunks_exact(row).take(table[0] as usize).any(|row| u16::from_be(row[port_at] as u16) == port),
+                122 => table.resize(bytes as usize / 4 + 256, 0), // ERROR_INSUFFICIENT_BUFFER
+                _ => return family == 2,
+            }
+        }
+        true
+    })
+}
+
+#[cfg(not(windows))]
+fn listened_to(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(200)).is_ok()
+}
+
+impl Slot {
+    /// Where the app this server works on would listen, when nothing does.
+    fn app_closed(&self) -> Option<String> {
+        let port = app_of(self.config.as_ref()?)?;
+        (!listened_to(port)).then(|| format!("localhost:{port}"))
+    }
 }
 
 /// The servers, shared by every session.
@@ -1757,7 +1815,16 @@ impl Hub {
             self.relisted(&running, listed);
         }
         let slots = self.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        slots.iter().filter_map(|slot| slot.running.as_ref()).filter(|running| !running.disconnected()).flat_map(|running| running.schemas.iter().cloned()).collect()
+        // (nor are those of one whose app is closed: they come as it opens, as a server's that was slow to start)
+        slots.iter().filter(|slot| slot.app_closed().is_none()).filter_map(|slot| slot.running.as_ref()).filter(|running| !running.disconnected()).flat_map(|running| running.schemas.iter().cloned()).collect()
+    }
+
+    /// Why a call of this tool would come to nothing now: the app its server works on is not there for it. For a conversation that was told of the tool while it was.
+    pub fn app_closed(&self, tool: &str) -> Option<String> {
+        let slots = self.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = slot_of(&slots, tool)?;
+        let address = slot.app_closed()?;
+        Some(format!("{tool}: the app that {} works on is not connected: nothing listens at {address}. Go on without it. Its tools work once the user has opened the app and turned its connection on", slot.name))
     }
 
     pub fn call(&self, tool: &str, arguments: &Value, cancel: &AtomicBool) -> Result<String, String> {
@@ -1766,6 +1833,9 @@ impl Hub {
 
     /// A call, and with `pictures` the pictures its result holds, said where they were in its text.
     pub fn call_with_pictures(&self, tool: &str, arguments: &Value, cancel: &AtomicBool, pictures: bool) -> Result<(String, Vec<Picture>), String> {
+        if let Some(why) = self.app_closed(tool) {
+            return Err(why);
+        }
         let wait_until = Instant::now() + Duration::from_millis(1500);
         let running = loop {
             let restart_wait = {
@@ -1982,6 +2052,21 @@ impl Hub {
         hub
     }
 
+    /// A port that is this test's, with nothing listening at it until the test has the socket listen.
+    #[cfg(test)]
+    pub(crate) fn port_of_a_closed_app() -> (socket2::Socket, u16) {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+        let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+        (socket, port)
+    }
+
+    /// Has the first server be Blender's, with Blender at this port.
+    #[cfg(test)]
+    pub(crate) fn works_on_blender_at(&self, port: u16) {
+        self.slots.lock().unwrap()[0].config = Some(ServerConfig { command: "blender-mcp".into(), args: vec![format!("--port={port}")], ..ServerConfig::default() });
+    }
+
     #[cfg(test)]
     fn add_running(&self, server: &str, tools: &[Value], writer: Box<dyn Write + Send>, reader: impl BufRead + Send + 'static, trusted: bool) {
         let (names, schemas) = place_tools(server, &name_part(server), tools, None);
@@ -1990,7 +2075,7 @@ impl Hub {
     }
 
     /// The desktop client's current view. Keep launch arguments, headers and server error messages out of the prompt.
-    /// A server with tools has its own entry; those with none now (failed, disconnected, starting, or connected with no tools) are named together in one sentence, as
+    /// A server with tools has its own entry; those with none now (failed, disconnected, starting, connected with no tools, or with the app they work on closed) are named together in one sentence, as
     /// a server listed like the others, "failed to start" or "tools: 0", was a server the model went to call.
     pub(crate) fn connection_facts(&self) -> String {
         let left_out: BTreeMap<String, (usize, usize)> = {
@@ -2018,6 +2103,7 @@ impl Hub {
                         State::Up(_) => "connected, no tools",
                         State::Starting => "starting",
                         State::Disconnected => "disconnected",
+                        State::AppClosed(_) => "the app it works on is not open, or its connection there is off",
                         State::Failed(_) => "failed to start",
                     };
                     without.push(match note {
@@ -2054,6 +2140,7 @@ impl Hub {
                 State::Failed(error) => format!("{name}: did not start: {error}"),
                 State::Starting => format!("{name}: starting"),
                 State::Disconnected => format!("{name}: disconnected"),
+                State::AppClosed(address) => format!("{name}: its app is not connected ({address})"),
             };
             match notes.get(&name) {
                 Some(note) => format!("{line} ({note})"),
@@ -2077,7 +2164,7 @@ impl Hub {
         self.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().map(|slot| {
             let state = match (&slot.running, &slot.failed) {
                 (Some(running), _) if running.disconnected() => State::Disconnected,
-                (Some(running), _) => State::Up(running.names.len()),
+                (Some(running), _) => slot.app_closed().map_or_else(|| State::Up(running.names.len()), State::AppClosed),
                 (_, Some(error)) => State::Failed(error.clone()),
                 _ => State::Starting,
             };
@@ -3444,5 +3531,44 @@ enabled = false
         assert_eq!(expand_env_vars_with("${EMPTY_VAR:-fallback}", &lookup), "fallback");
         assert_eq!(expand_env_vars_with("${UNKNOWN_VAR}", &lookup), "${UNKNOWN_VAR}");
         assert_eq!(expand_env_vars_with("plain value", &lookup), "plain value");
+    }
+
+    #[test]
+    fn the_app_a_server_works_on_is_found_as_the_server_finds_it() {
+        let config = |command: &str, args: &[&str], env: &[(&str, &str)]| ServerConfig {
+            command: command.into(),
+            args: args.iter().map(|word| word.to_string()).collect(),
+            env: env.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect(),
+            ..ServerConfig::default()
+        };
+        assert_eq!(app_of(&config("C:\\bin\\uvx.exe", &["--python", "3.11", "blender-mcp"], &[("BLENDER_PORT", "9900")])), Some(9900));
+        assert_eq!(app_of(&config("uvx", &["blender-mcp@1.2", "--port", "9901"], &[("BLENDER_PORT", "9900")])), Some(9901));
+        assert_eq!(app_of(&config("C:\\bin\\mcp-for-blender.exe", &["--port=9902", "--host=localhost"], &[])), Some(9902));
+        // Another machine's cannot be told from here, and nor can what another server works on.
+        assert_eq!(app_of(&config("uvx", &["blender-mcp"], &[("BLENDER_HOST", "192.0.2.1")])), None);
+        assert_eq!(app_of(&config("node", &["C:\\blender\\index.js"], &[])), None);
+    }
+
+    /// A server whose app is closed is not said to be connected, offers no tools and is not called; as the app opens it is and does, and as it closes again it is not.
+    #[test]
+    fn a_server_is_connected_only_while_its_app_listens() {
+        let (app, port) = Hub::port_of_a_closed_app();
+        let hub = Hub::scripted("blender", &[json!({"name": "look", "description": "d", "inputSchema": {"type": "object"}})], &[], true);
+        hub.slots.lock().unwrap()[0].config = Some(ServerConfig { command: "blender-mcp".into(), args: vec![format!("--port={port}")], ..ServerConfig::default() });
+        let closed = |hub: &Hub| {
+            assert_eq!(hub.states(), [("blender".to_string(), State::AppClosed(format!("localhost:{port}")))]);
+            assert!(hub.schemas().is_empty());
+            let facts = hub.connection_facts();
+            assert!(facts.contains("No tools now from blender (the app it works on is not open") && !facts.contains("blender: connected"), "{facts}");
+            let error = hub.call("mcp__blender__look", &json!({}), &AtomicBool::new(false)).unwrap_err();
+            assert!(error.contains("nothing listens at"), "{error}");
+        };
+        closed(&hub);
+        app.listen(1).unwrap();
+        assert_eq!(hub.states(), [("blender".to_string(), State::Up(1))]);
+        assert_eq!(hub.schemas().len(), 1);
+        assert!(hub.app_closed("mcp__blender__look").is_none() && hub.connection_facts().contains("blender: connected, tools: 1"));
+        drop(app);
+        closed(&hub);
     }
 }

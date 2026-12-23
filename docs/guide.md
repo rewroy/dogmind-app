@@ -18,6 +18,8 @@ Copy a name from the list and type `/mcp import NAME` to start that server. For 
 If an expected name is missing, check its spelling in the source settings. Import skips empty names, names with leading or trailing whitespace, and names containing line breaks.
 Use `/mcp` to check the connection. If a configured server disconnected or failed to start, fix the cause and run `/mcp import NAME` to retry it. Once connected, its tools are available in the open conversation.
 To add a server manually, open *Settings > Tools > MCP servers > Add a server*.
+
+Blender's server (`blender-mcp`) counts as connected only while Blender is open with its connection turned on. Until then its tools are not given to the model.
 For a local server that opens scripts or data by a relative path, enter its folder in *Working directory (optional)*. You can also edit this field on an existing server.
 MCP server headers and stdio environment values expand `${ENV_VAR}` and `${ENV_VAR:-default}` from the process environment (unset variables without a default stay as written).
 When `CODEX_HOME` is set, preview and import use the `config.toml` in that directory.
