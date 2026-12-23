@@ -931,8 +931,11 @@ unsafe extern "system" fn set_focus(this: *mut Host) {
     SetFocus(host(this).window);
 }
 
+/// None is asked for with each character typed, to hide the pointer until it moves. It was then gone over all of the app, and for as long as the answer to what was typed took: it stays.
 unsafe extern "system" fn set_cursor(_this: *mut Host, cursor: HCURSOR, _text: i32) {
-    SetCursor(cursor);
+    if !cursor.is_null() {
+        SetCursor(cursor);
+    }
 }
 
 unsafe extern "system" fn screen_to_client(this: *mut Host, point: *mut POINT) -> i32 {
@@ -1098,7 +1101,7 @@ unsafe extern "system" fn get_east_asian_flags(_this: *mut Host, flags: *mut i32
 }
 
 unsafe extern "system" fn set_cursor2(_this: *mut Host, cursor: HCURSOR, _text: i32) -> HCURSOR {
-    SetCursor(cursor)
+    if cursor.is_null() { windows_sys::Win32::UI::WindowsAndMessaging::GetCursor() } else { SetCursor(cursor) }
 }
 
 unsafe extern "system" fn free_text_services_notification(_this: *mut Host) {}
@@ -2347,6 +2350,23 @@ mod tests {
             set_missed(window, before);
             SendMessageW(window, WM_SETREDRAW, 1, 0);
             assert_eq!(waiting(), (10, 20, 300, 200));
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn the_pointer_stays_shown_while_a_text_is_typed_in() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursor, LoadCursorW, IDC_ARROW};
+        unsafe {
+            register(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()));
+            let (class, title) = (crate::paint::wide(CLASS), crate::paint::wide(""));
+            let window = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_POPUP | ES_MULTILINE, 0, 0, 400, 300, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let arrow = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+            // (this thread's own cursor: it is on no window of it, and the person's pointer is not touched)
+            SetCursor(arrow);
+            SendMessageW(window, 0x102, 'a' as usize, 1); // WM_CHAR
+            assert_eq!(SendMessageW(window, 0x0E, 0, 0), 1, "typed"); // WM_GETTEXTLENGTH
+            assert_eq!(GetCursor(), arrow);
             DestroyWindow(window);
         }
     }
