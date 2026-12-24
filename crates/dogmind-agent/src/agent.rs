@@ -2329,7 +2329,7 @@ impl Agent {
         let messages = [Message::text("system", prompt), Message::text("user", ".")];
         let req_id = self.traj.request_id();
         let request = Request { model: &self.model, messages: &messages, tools: Some(&self.tool_schemas), effort: self.effort.as_deref(), images: None, japanese_letters: false, request_id: Some(&req_id) };
-        // Its first word is enough, which stops it as Stop does: Stop itself ends it at once, for what was written during it to begin.
+        // `max_tokens: 1` ends the warm-up cleanly on the server without triggering a client cancel.
         self.cancel.store(false, Ordering::Relaxed);
         let mut answered = false;
         let mut clock = Clock::start();
@@ -2340,8 +2340,8 @@ impl Agent {
             }
             clock.word();
             answered = true;
-            self.cancel.store(true, Ordering::Relaxed);
         });
+        answered |= streamed.is_ok();
         self.traced("warm", &req_id, &clock, &streamed);
         self.server_answered |= answered;
         if answered {
@@ -2395,7 +2395,7 @@ impl Agent {
                 }
                 came
             });
-            let streamed = provider.stream(&request, cancel, &mut |delta| {
+            let streamed = provider.warm_conversation(&request, cancel, &mut |delta| {
                 if let Delta::Prefill(done, total) = delta {
                     // (nobody waits for it until a message has been sent)
                     if message_waits.load(Ordering::Relaxed) {
@@ -2405,11 +2405,11 @@ impl Agent {
                 }
                 clock.word();
                 answered = true;
-                cancel.store(true, Ordering::Relaxed);
             });
             ended.store(true, Ordering::Relaxed);
             (streamed, watch.join().unwrap_or_default())
         });
+        answered |= streamed.is_ok();
         self.held.extend(came);
         self.cancel.store(false, Ordering::Relaxed);
         self.traced("warm", &req_id, &clock, &streamed);
@@ -2676,6 +2676,11 @@ impl Agent {
             // (before the window is told: it lists what is left, and there is none)
             self.background.stop_all();
             self.tell_waiting();
+        }
+        // After a completed turn on this server, the conversation is already live in the server's cache:
+        // running `warm_conversation` again would advance the live state past the assistant reply and force a rewind.
+        if matches!(ended, Ended::Done) && self.server_answered {
+            self.read_ahead = Some(self.messages.len());
         }
         // (the window sends what was typed during the turn when it hears this: it goes before a turn that nobody sent)
         self.quiet_until = Some(Instant::now() + WAKE_AFTER_A_TURN);
@@ -3510,8 +3515,8 @@ impl Agent {
     fn traced(&mut self, role: &'static str, req_id: &str, clock: &Clock, result: &Result<llm::Completion, LlmError>) {
         let (usage, timings) = result.as_ref().ok().map_or((None, None), |completion| (completion.usage.as_ref(), completion.timings.as_ref()));
         let (reasoning, content, calls) = result.as_ref().ok().map_or((0, 0, Vec::new()), |completion| (completion.reasoning.chars().count(), completion.content.chars().count(), completion.tool_calls.iter().map(|call| call.function.name.clone()).collect()));
-        // (a warm-up is ended by the app at its first word, which is how it is meant to end)
-        let end = if role == "warm" && matches!(result, Err(LlmError::Cancelled)) { "stopped_app:warm_up".to_string() } else { trajectory::end_of(result) };
+        // (a warm-up ends after max_tokens: 1, or by client cancel if interrupted)
+        let end = if role == "warm" && (result.is_ok() || matches!(result, Err(LlmError::Cancelled))) { "stopped_app:warm_up".to_string() } else { trajectory::end_of(result) };
         self.traj.request(RequestNote { id: req_id, role, clock, end, usage, timings, reasoning_chars: reasoning, content_chars: content, calls, tokens_est: None, retry: None, draft_watch: None, draft_marks: None });
     }
 
@@ -7965,7 +7970,8 @@ Body").unwrap();
         panic!("request {requests} was never made");
     }
 
-    /// Nothing is made up after the conversation: a server whose state cannot go back would have kept it past the place the next message begins.
+    /// After a live turn the server already holds the conversation (no redundant read-ahead that would advance and invalidate live state);
+    /// after reconnecting to a server (or resuming a session) the conversation is read ahead once as it stands.
     #[test]
     fn a_conversation_is_read_ahead_as_it_stands_once_and_the_next_message_goes_on_from_it() {
         let dir = crate::in_container::tempdir().unwrap();
@@ -7974,13 +7980,17 @@ Body").unwrap();
         run.handle.commands.send(Command::Send("first".into())).unwrap();
         until_end(&run, Decision::Approve);
         assert_eq!(provider.requests(), 1, "a conversation with nothing in it has nothing to read");
+        // Immediately after a live turn, the server already holds the conversation: do not send a redundant read-ahead.
+        run.handle.commands.send(Command::WarmConversation).unwrap();
+        // After reconnecting (server restarted / cache gone), read-ahead runs once however often it is asked for.
+        run.handle.commands.send(Command::Provider(provider.clone(), "m".into(), 100_000)).unwrap();
         for _ in 0..3 {
             run.handle.commands.send(Command::WarmConversation).unwrap();
         }
         run.handle.commands.send(Command::Send("second".into())).unwrap();
         let (_, cancelled) = until_end(&run, Decision::Approve);
         assert!(!cancelled);
-        assert_eq!(provider.requests(), 3, "read ahead once, however often it is asked for");
+        assert_eq!(provider.requests(), 3, "read ahead once after reconnect, however often it is asked for");
         let said = |at: usize| -> Vec<(String, Option<String>)> { provider.messages(at).into_iter().map(|message| (message.role, message.content)).collect() };
         let (ahead, turn) = (said(1), said(2));
         assert_eq!(ahead.last().unwrap(), &("assistant".to_string(), Some("one".to_string())), "it ends with the last answer");
@@ -7990,9 +8000,10 @@ Body").unwrap();
             let seen = provider.seen.lock().unwrap();
             assert_eq!(seen[1].1, seen[2].1, "with the same tools");
         }
+        run.handle.commands.send(Command::Provider(provider.clone(), "m".into(), 100_000)).unwrap();
         run.handle.commands.send(Command::WarmConversation).unwrap();
         until_asked(&provider, 4);
-        assert_eq!(said(3).last().unwrap().1.as_deref(), Some("two"), "there is more to read after another turn");
+        assert_eq!(said(3).last().unwrap().1.as_deref(), Some("two"), "there is more to read after another turn and reconnect");
     }
 
     #[test]
@@ -8001,6 +8012,7 @@ Body").unwrap();
         let (run, provider) = scripted_as(dir.path(), Scripted { steps: Mutex::new(vec![says("one"), says("two")].into()), busy: true, ..Scripted::default() }, Mode::Default);
         run.handle.commands.send(Command::Send("first".into())).unwrap();
         until_end(&run, Decision::Approve);
+        run.handle.commands.send(Command::Provider(provider.clone(), "m".into(), 100_000)).unwrap();
         run.handle.commands.send(Command::WarmConversation).unwrap();
         run.handle.commands.send(Command::Send("second".into())).unwrap();
         until_end(&run, Decision::Approve);
@@ -8013,6 +8025,7 @@ Body").unwrap();
         let (run, provider) = scripted(dir.path(), vec![says("one"), says("x"), says("two")], Mode::Default);
         run.handle.commands.send(Command::Send("first".into())).unwrap();
         until_end(&run, Decision::Approve);
+        run.handle.commands.send(Command::Provider(provider.clone(), "m".into(), 100_000)).unwrap();
         provider.reading.store(true, Ordering::Relaxed);
         run.handle.commands.send(Command::WarmConversation).unwrap();
         until_asked(&provider, 2);
@@ -8039,6 +8052,7 @@ Body").unwrap();
         let (run, provider) = scripted(dir.path(), vec![says("one"), says("two")], Mode::Default);
         run.handle.commands.send(Command::Send("first".into())).unwrap();
         until_end(&run, Decision::Approve);
+        run.handle.commands.send(Command::Provider(provider.clone(), "m".into(), 100_000)).unwrap();
         provider.reading.store(true, Ordering::Relaxed);
         run.handle.commands.send(Command::WarmConversation).unwrap();
         until_asked(&provider, 2);

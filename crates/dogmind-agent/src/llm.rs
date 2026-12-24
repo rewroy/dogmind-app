@@ -616,6 +616,10 @@ pub trait Provider: Send + Sync {
     fn warm(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
         self.stream(request, cancel, on)
     }
+    /// A conversation read-ahead: [`Provider::stream`] limited to a single token so the server finishes cleanly without a client cancel.
+    fn warm_conversation(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
+        self.stream(request, cancel, on)
+    }
     /// Whether the provider sends past `reasoning_content` back on later requests.
     fn replays_reasoning(&self) -> bool {
         true
@@ -835,6 +839,14 @@ impl Provider for Client {
         }
     }
 
+    fn warm_conversation(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
+        match self.post_with_app_role(&self.warm_conversation_body(request), &mut || self.warm_conversation_body(request), request.request_id, cancel, on) {
+            Ok(completion) => Ok(completion),
+            Err(Refused::Failed(error)) => Err(error),
+            Err(Refused::ImageNotHeld) => Err(LlmError::Rejected(IMAGE_NOT_HELD.to_string())),
+        }
+    }
+
     fn answers(&self) -> bool {
         http::answers(&self.base)
     }
@@ -967,15 +979,24 @@ impl Client {
     }
 
     /// The request a model's turn is sent as, for this server.
-    /// A warm-up's request: Straydog is told that no later request goes on from it (`checkpoint: false`).
+    /// A warm-up's request: Straydog is told that no later request goes on from it (`checkpoint: false`), and `max_tokens: 1`
+    /// ends it cleanly without cancelling the stream (which would show as interrupted and waste extra decode tokens).
     fn warm_body(&self, request: &Request) -> Value {
         let mut body = self.body_for(request);
+        body["max_tokens"] = json!(1);
         if self.replay_reasoning {
             if !body.get("straydog").is_some_and(Value::is_object) {
                 body["straydog"] = json!({});
             }
             body["straydog"]["checkpoint"] = json!(false);
         }
+        body
+    }
+
+    /// A conversation read-ahead's request: keeps the turn checkpoint so the next message resumes from it, while capping output at 1 token.
+    fn warm_conversation_body(&self, request: &Request) -> Value {
+        let mut body = self.body_for(request);
+        body["max_tokens"] = json!(1);
         body
     }
 
@@ -1653,12 +1674,16 @@ mod tests {
         let request = Request { model: "m", messages: &messages, tools: Some(&tools), effort: None, images: None, japanese_letters: false, request_id: None };
         let mut client = Client::new("http://127.0.0.1:1/v1", None).unwrap();
         assert_eq!(client.warm_body(&request)["straydog"], json!({"checkpoint": false}));
+        assert_eq!(client.warm_body(&request)["max_tokens"], json!(1));
+        assert_eq!(client.warm_conversation_body(&request)["max_tokens"], json!(1));
+        assert!(client.warm_conversation_body(&request)["straydog"].get("checkpoint").is_none(), "conversation read-ahead keeps its checkpoint");
         client.tool_writing = true;
         assert_eq!(client.warm_body(&request)["straydog"], json!({"tool_writing": true, "checkpoint": false}));
         assert!(client.body_for(&request)["straydog"].get("checkpoint").is_none(), "a request of the conversation keeps its checkpoints");
         client.replay_reasoning = false;
         client.tool_writing = false;
         assert!(client.warm_body(&request).get("straydog").is_none(), "only Straydog takes the field");
+        assert_eq!(client.warm_body(&request)["max_tokens"], json!(1));
     }
 
     /// The head of the request a server is sent by `stream`, as the server reads it, lower-cased.
