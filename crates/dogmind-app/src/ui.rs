@@ -332,6 +332,8 @@ const ID_VISION: isize = 9903;
 const ID_VISION_DELETE: isize = 9904;
 const ID_ABOUT_REPORT: isize = 9919;
 const ID_DRAFTER_SEGMENT: isize = 9916; // ..+ 3
+const ID_EXPERT_KEEP_SEGMENT: isize = 9920; // ..+ 4
+const ID_PARALLEL_SEGMENT: isize = 9924; // ..+ 4
 const ID_VISION_OFFER: isize = 9905;
 const ID_UPDATE_OFFER: isize = 9906;
 const ID_RELEASE_OFFER: isize = 9907;
@@ -2674,6 +2676,10 @@ struct App {
     kind_chip: HWND,
     /// The faster-writing data: none, MTP's, or the one recommended (DFlash2, where this Straydog fetches it), side by side (`drafter::Pick::ALL`).
     drafter_segments: [HWND; 3],
+    /// Routed-expert pruning count (`--expert-keep`): "All" + model-specific presets (Qwen3.8 / DeepSeek-V4.1-Flash-1214).
+    expert_keep_segments: [HWND; 4],
+    /// Concurrent request slots (`--parallel`): Auto, 1, 2, 4.
+    parallel_segments: [HWND; 4],
     /// Speed first for a PC short of memory: the engine's next start leaves the CPU's low-weight routes out.
     speed_chip: HWND,
     /// Whether the model reads pictures: a switch in a dialog, a choice on the first screens.
@@ -2703,6 +2709,8 @@ struct App {
     drafter_restart_waits: bool,
     /// The model set up as it was before a setup of its vision file, which rewrites the settings: a DFlash2 drafter they named is put back when it ends (`drafter::keep`).
     drafter_kept: Option<crate::vision::Installed>,
+    /// Whether a full model setup asked for a drafter (`Some(true)` clears any stale `draft_max = 0` from an earlier model; `Some(false)` ensures `draft_max = 0` for sidecar/built-in drafter models).
+    setup_drafter_wanted: Option<bool>,
     // State.
     pending: Option<Approval>,
     tools_running: HashMap<String, (String, String)>,
@@ -7683,6 +7691,16 @@ impl App {
         for segment in self.drafter_choices() {
             show(segment, drafter_row);
         }
+        let expert_keep_row = self.panel == Panel::Models && !refused && self.expert_keep_row_shown();
+        for segment in self.expert_keep_segments {
+            show(segment, false);
+        }
+        for segment in self.expert_keep_choices() {
+            show(segment, expert_keep_row);
+        }
+        for segment in self.parallel_segments {
+            show(segment, self.panel == Panel::Models && !refused);
+        }
         show(self.vram_slider, self.panel == Panel::Models && !refused);
         show(self.context_slider, self.panel == Panel::Models && !refused);
         show(self.speed_chip, self.panel == Panel::Models && !refused);
@@ -7768,6 +7786,8 @@ impl App {
                 names.push(t("Graphics memory limit (GB)"));
                 names.push(t("Longest conversation (tokens)"));
                 names.push(t("Faster-writing data (5 GB)"));
+                names.push(t("Experts kept"));
+                names.push(t("Concurrent requests"));
             }
             if self.panel == Panel::Models {
                 let about = self.about_this_pc();
@@ -7785,7 +7805,7 @@ impl App {
             let widths: Vec<i32> = (0..button_count).map(|at| (text_width(self.fonts.strong, &get_text(self.buttons[at])) + s(ds::size::BUTTON_PADDING)).max(s(96))).collect();
             let places = wrap_row(&widths, s(ds::space::S), column);
             let button_rows = places.last().map_or(1, |(row, _)| row + 1);
-            let below = field_count as i32 * (row + s(ds::space::S) + label_row) + if self.panel == Panel::Models { 2 * (row + s(30) + label_row) + s(ds::size::LINK) + s(ds::size::TEXT_LINE) } else { 0 } + button_rows * s(ds::size::HEAD) + s(70);
+            let below = field_count as i32 * (row + s(ds::space::S) + label_row) + if self.panel == Panel::Models { 4 * (row + s(30) + label_row) + s(ds::size::LINK) + s(ds::size::TEXT_LINE) } else { 0 } + button_rows * s(ds::size::HEAD) + s(70);
             if has_list {
                 // (what the window does not have, scrolling does)
                 let list_height = if self.panel == Panel::Setup { self.list_rows.len() as i32 * s(47) + s(ds::space::M) } else { (height - top - self.panel_scroll - below - s(ds::space::L)).max(s(100)) };
@@ -7827,6 +7847,20 @@ impl App {
                     place_segments(self.fonts.body, self.dpi, frame, &self.drafter_choices());
                     top += row + s(ds::space::XS);
                 }
+                if self.expert_keep_row_shown() {
+                    shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: self.expert_keep_row(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
+                    top += label_row;
+                    let frame = rect(field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
+                    shapes.push(Shape::Round { area: frame, radius: s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(theme::line()) });
+                    place_segments(self.fonts.body, self.dpi, frame, &self.expert_keep_choices());
+                    top += row + s(ds::space::XS);
+                }
+                shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: self.parallel_row(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
+                top += label_row;
+                let parallel_frame = rect(field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
+                shapes.push(Shape::Round { area: parallel_frame, radius: s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(theme::line()) });
+                place_segments(self.fonts.body, self.dpi, parallel_frame, &self.parallel_segments);
+                top += row + s(ds::space::XS);
                 shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: t("Speed first (for a PC short of memory)").into(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
                 top += label_row;
                 place(self.speed_chip, field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
@@ -7898,6 +7932,8 @@ impl App {
     fn shared_controls(&self) -> Vec<HWND> {
         let mut all = vec![self.list, self.doc, self.kind_chip, self.speed_chip, self.vision_chip, self.licence_link, self.toggle_display, self.provider_up, self.provider_down, self.vram_slider, self.context_slider];
         all.extend(self.drafter_segments);
+        all.extend(self.expert_keep_segments);
+        all.extend(self.parallel_segments);
         all.extend(self.fields);
         all.extend(self.buttons);
         all
@@ -8336,6 +8372,10 @@ impl App {
                 if self.drafter_row_shown() {
                     chosen.segments(&self.drafter_row(), &self.drafter_choices());
                 }
+                if self.expert_keep_row_shown() {
+                    chosen.segments(&self.expert_keep_row(), &self.expert_keep_choices());
+                }
+                chosen.segments(&self.parallel_row(), &self.parallel_segments);
                 chosen.toggle(t("Speed first (for a PC short of memory)"), self.speed_chip);
                 if let Some(words) = self.vision_row() {
                     chosen.toggle(&words, self.vision_chip);
@@ -8895,6 +8935,8 @@ impl App {
         self.update_licence_link();
         self.update_vision_chip();
         self.update_drafter_segments();
+        self.update_expert_keep_segments();
+        self.update_parallel_segments();
         if self.panel_log == t("Asking Straydog...") {
             self.panel_log.clear();
         }
@@ -10401,6 +10443,8 @@ impl App {
                 self.context_steps = self.settings.context.map_or(0, |tokens| (tokens / 1024) as i32);
                 self.context_max_steps = 256;
                 self.update_drafter_segments();
+                self.update_expert_keep_segments();
+                self.update_parallel_segments();
                 self.update_speed_chip();
                 self.update_vision_chip();
                 set_text(self.vision_delete, t("Delete"));
@@ -12649,15 +12693,124 @@ impl App {
         !self.drafter_entry().is_some_and(|entry| entry.download_bytes.is_some() && entry.drafter().is_none())
     }
 
-    /// The choices the row offers, left to right: none and MTP's always, and DFlash2 where this Straydog fetches it for the model, or where the settings name it already.
+    /// The choices the row offers, left to right:
+    /// - DSpark models (DeepSeek-V4.1, Inkling) and bundled-DFlash2 models (Muse-Glimmer): `[None, Recommended]` (no MTP)
+    /// - Models with both MTP and DFlash2 (Qwen3.8, Qwen4): `[None, MTP, DFlash2 (recommended)]`
+    /// - MTP-only models (NemoChonk): `[None, MTP]`
     fn drafter_choices(&self) -> Vec<HWND> {
-        // (a model with DSpark beside its bundle has no MTP drafter to offer: none, or DSpark)
-        if self.dspark_row() {
+        if self.dspark_row() || self.bundled_dflash_row() {
             return vec![self.drafter_segments[0], self.drafter_segments[2]];
         }
         let dflash2 = Some(drafter::DrafterKind::Dflash2);
         let offered = self.drafter_entry().and_then(CatalogEntry::drafter) == dflash2 || self.drafter_selected() == dflash2;
         self.drafter_segments[..if offered { 3 } else { 2 }].to_vec()
+    }
+
+    /// Whether the row is about a model whose bundled drafter is DFlash2 with no MTP option (Muse-Glimmer-1.5-30B).
+    fn bundled_dflash_row(&self) -> bool {
+        let model = self.drafter_entry().and_then(|entry| entry.bundle.as_ref()).and_then(|bundle| bundle.model.as_deref());
+        drafter::model_has_bundled_dflash(model)
+    }
+
+    /// Model name currently targeted by the Models panel (installed model when inspecting it, else the selected catalog row).
+    fn expert_keep_model(&self) -> Option<&str> {
+        self.drafter_entry().and_then(|entry| entry.bundle.as_ref()).and_then(|bundle| bundle.model.as_deref())
+    }
+
+    /// Presets for `--expert-keep` on the currently targeted model (empty when the model does not support `--expert-keep`).
+    fn expert_keep_presets(&self) -> &'static [u32] {
+        engine::expert_keep_presets(self.expert_keep_model())
+    }
+
+    fn expert_keep_row_shown(&self) -> bool {
+        if self.expert_keep_presets().is_empty() {
+            return false;
+        }
+        engine::find(&self.settings)
+            .is_none_or(|exe| engine::server_supports_expert_keep(&exe, self.expert_keep_model()))
+    }
+
+    fn expert_keep_choices(&self) -> Vec<HWND> {
+        self.expert_keep_segments[..1 + self.expert_keep_presets().len()].to_vec()
+    }
+
+    fn expert_keep_row(&self) -> String {
+        let model = self.expert_keep_model();
+        let presets = self.expert_keep_presets();
+        match engine::effective_expert_keep(self.settings.expert_keep_for(model), model) {
+            Some(n) if !presets.contains(&n) => tf("Experts kept ({0})", &[&n]),
+            _ => t("Experts kept").to_string(),
+        }
+    }
+
+    unsafe fn update_expert_keep_segments(&self) {
+        let model = self.expert_keep_model();
+        let presets = self.expert_keep_presets();
+        let effective = engine::effective_expert_keep(self.settings.expert_keep_for(model), model);
+        let tip = t("Leaves out rarely used experts to save graphics memory and read prompts faster; answers may change slightly. Takes effect when the engine starts again.");
+        set_text(self.expert_keep_segments[0], t("All"));
+        set_button_style(self.expert_keep_segments[0], if effective.is_none() { ButtonKind::SegmentOn } else { ButtonKind::Segment }, theme::surface());
+        self.tip(self.expert_keep_segments[0], tip);
+        for (idx, segment) in self.expert_keep_segments[1..].iter().enumerate() {
+            if let Some(&preset) = presets.get(idx) {
+                set_text(*segment, &preset.to_string());
+                set_button_style(*segment, if effective == Some(preset) { ButtonKind::SegmentOn } else { ButtonKind::Segment }, theme::surface());
+                self.tip(*segment, tip);
+            } else {
+                set_text(*segment, "");
+                set_button_style(*segment, ButtonKind::Segment, theme::surface());
+            }
+        }
+    }
+
+    unsafe fn expert_keep_chosen(&mut self, index: usize) {
+        let Some(model) = self.expert_keep_model().map(str::to_string) else { return };
+        let presets = engine::expert_keep_presets(Some(&model));
+        let keep = if index == 0 { None } else { presets.get(index - 1).copied() };
+        self.settings.set_expert_keep_for(&model, keep);
+        self.save();
+        self.update_expert_keep_segments();
+        self.layout();
+    }
+
+    fn parallel_row(&self) -> String {
+        let embedded = self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded);
+        let active_slots = embedded
+            .then(|| self.server_info.as_ref().map(|info| info.total_slots))
+            .flatten()
+            .filter(|&slots| slots > 0);
+        match engine::valid_parallel(self.settings.parallel.as_deref()).as_deref() {
+            Some(v) if !matches!(v, "auto" | "1" | "2" | "4") => tf("Concurrent requests ({0})", &[&v]),
+            _ => match active_slots {
+                Some(slots) if slots > 1 => tf("Concurrent requests ({0} active)", &[&slots]),
+                _ => t("Concurrent requests").to_string(),
+            },
+        }
+    }
+
+    unsafe fn update_parallel_segments(&self) {
+        let current = engine::valid_parallel(self.settings.parallel.as_deref());
+        let selected: Option<usize> = match current.as_deref() {
+            None | Some("auto") => Some(0),
+            Some("1") => Some(1),
+            Some("2") => Some(2),
+            Some("4") => Some(3),
+            Some(_) => None,
+        };
+        let tip = t("Concurrent request slots (Auto adapts to free graphics memory; fixed counts may split conversation length or fall back to 1 when memory is tight). Takes effect when the engine starts again.");
+        for ((idx, segment), label) in self.parallel_segments.iter().enumerate().zip([t("Auto"), "1", "2", "4"]) {
+            set_text(*segment, label);
+            set_button_style(*segment, if selected == Some(idx) { ButtonKind::SegmentOn } else { ButtonKind::Segment }, theme::surface());
+            self.tip(*segment, tip);
+        }
+    }
+
+    unsafe fn parallel_chosen(&mut self, index: usize) {
+        const CHOICES: [Option<&str>; 4] = [None, Some("1"), Some("2"), Some("4")];
+        self.settings.parallel = CHOICES.get(index).copied().flatten().map(str::to_string);
+        self.save();
+        self.update_parallel_segments();
+        self.layout();
     }
 
     /// Whether this PC's own engine, running the model set up, said it left its DSpark drafter out (`ServerInfo::dspark_placed`).
@@ -12679,7 +12832,7 @@ impl App {
         }
         match self.drafter_for_installed() {
             Some(installed) => installed.drafter_kind(),
-            None => self.drafter_pick.drafter(self.chosen_entry().and_then(CatalogEntry::drafter)),
+            None => self.chosen_entry().and_then(|entry| entry.resolve_pick(self.drafter_pick)),
         }
     }
 
@@ -12694,7 +12847,10 @@ impl App {
         match self.drafter_selected() {
             Some(drafter::DrafterKind::Dflash2) => tf("Faster-writing data ({0})", &[&engine::gb_file(self.dflash2_bytes())]),
             Some(drafter::DrafterKind::Mtp) if self.drafter_entry().is_some_and(|entry| entry.mtp_in_model) => t("Faster-writing data (built in)").to_string(),
-            Some(drafter::DrafterKind::Mtp) => t("Faster-writing data (5 GB)").to_string(),
+            Some(drafter::DrafterKind::Mtp) => match self.drafter_entry().and_then(|entry| entry.drafter_bytes) {
+                Some(bytes) => tf("Faster-writing data ({0})", &[&engine::gb_file(bytes)]),
+                None => t("Faster-writing data (5 GB)").to_string(),
+            },
             // (the engine that runs it said it left DSpark out, as a partly resident Inkling-2-Mini does: chosen, it is not drafting)
             Some(drafter::DrafterKind::Dspark) if self.dspark_left_out() => match self.drafter_entry().and_then(|entry| entry.dspark_bytes) {
                 Some(bytes) => tf("Faster-writing data ({0}, not used on this PC)", &[&engine::gb_file(bytes)]),
@@ -12721,7 +12877,7 @@ impl App {
     fn drafter_for_setup(&self, entry: &CatalogEntry) -> Option<drafter::DrafterKind> {
         match self.drafter_for_installed() {
             Some(installed) => installed.drafter_kind(),
-            None => self.drafter_pick.drafter(entry.drafter()),
+            None => entry.resolve_pick(self.drafter_pick),
         }
     }
 
@@ -12767,10 +12923,10 @@ impl App {
             }
             return;
         }
-        // (DSpark lies beside the bundle: the settings' draft_max = 0 goes where its file is there, and where it is not, a setup of the bundle again gets it
-        // first, which reads none of the shards of a bundle read on demand)
-        if kind == drafter::DrafterKind::Dspark {
-            if drafter::dspark_file(&installed).is_some() {
+        // Bundled companion sidecar drafters (DSpark on DeepSeek/Inkling, prebuilt DFlash2 on Muse-Glimmer, prebuilt MTP on NemoChonk):
+        // removing `draft_max = 0` re-enables them when the file is already beside the bundle; otherwise `setup --force` fetches only the missing sidecar.
+        if drafter::model_has_bundled_sidecar(installed.bundle.model.as_deref(), kind) {
+            if drafter::bundled_sidecar_file(&installed, kind).is_some() {
                 match drafter::turn_on_dspark(&engine::config_path(&self.folder)) {
                     Ok(_) => {
                         self.update_drafter_segments();
@@ -12780,7 +12936,7 @@ impl App {
                     Err(error) => if self.panel == Panel::Chat { self.say(&error) } else { self.problem_in_panel(&error) },
                 }
             } else {
-                self.start_dspark_setup(&installed);
+                self.start_bundled_drafter_setup(&installed, kind);
             }
             return;
         }
@@ -12810,16 +12966,14 @@ impl App {
         }
     }
 
-    /// DSpark for the model set up, whose file is not there: a setup of its bundle again, which reads none of its shards and fetches only what is missing, while
-    /// the engine goes on with what it has (`--force`: the VRAM the running engine holds is not free for setup to count). Its end takes the settings'
-    /// `draft_max = 0` away (`drafter::turn_on`).
-    unsafe fn start_dspark_setup(&mut self, installed: &crate::vision::Installed) {
+    /// Companion sidecar drafter (DSpark, Muse-Glimmer DFlash2, NemoChonk MTP) for an installed model whose file is missing:
+    /// runs `setup --force` so Straydog downloads the missing sidecar (re-verifying existing files as needed), then `Note::SetupDone` clears `draft_max = 0`.
+    unsafe fn start_bundled_drafter_setup(&mut self, installed: &crate::vision::Installed, kind: drafter::DrafterKind) {
         let Some(straydog) = engine::find(&self.settings) else {
             let words = engine::not_found_words();
             if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
             return;
         };
-        let kind = drafter::DrafterKind::Dspark;
         let mut args = engine::setup_arguments(Some(&installed.bundle), &installed.model, &engine::config_path(&self.folder), Some(kind), self.vision_is_on());
         if engine::setup_can_force(&straydog) {
             args.push("--force".into());
@@ -12864,8 +13018,12 @@ impl App {
         match drafter::turn_off(&engine::config_path(&self.folder)) {
             Ok(_) => {
                 let folder = installed.drafter.clone().unwrap_or_else(|| {
-                    if let Some(dspark) = drafter::dspark_file(installed).and_then(|file| file.parent().map(Path::to_path_buf)) {
-                        dspark
+                    if let Some(sidecar) = [drafter::DrafterKind::Dspark, drafter::DrafterKind::Dflash2, drafter::DrafterKind::Mtp]
+                        .into_iter()
+                        .find_map(|kind| drafter::bundled_sidecar_file(installed, kind))
+                        .and_then(|file| file.parent().map(Path::to_path_buf))
+                    {
+                        sidecar
                     } else if drafter::model_has_builtin_mtp(installed.bundle.model.as_deref()) {
                         installed.model.clone()
                     } else {
@@ -16514,6 +16672,7 @@ impl App {
                 let drafter_fetched = self.drafter_fetch.take();
                 let was_drafter = drafter_fetched.is_some();
                 let kept = self.drafter_kept.take();
+                let setup_drafter_wanted = self.setup_drafter_wanted.take();
                 if was_vision && result.is_ok() {
                     self.vision_offer = None;
                     self.vision_told = false;
@@ -16523,6 +16682,20 @@ impl App {
                     (Ok(()), Some((folder, kind))) => drafter::turn_on(&engine::config_path(&self.folder), &folder, kind).map(|_| ()),
                     (result, _) => result,
                 };
+                // Straydog's `setup` merges into existing `engine.toml` and preserves `draft_max = 0` for models without an in-model MTP flag
+                // (DeepSeek, Muse-Glimmer, NemoChonk). Reconcile `draft_max = 0` after a full setup so an earlier model's disabled drafter never carries over.
+                if result.is_ok() && !was_vision && !was_drafter {
+                    let cfg = engine::config_path(&self.folder);
+                    match setup_drafter_wanted {
+                        Some(true) => {
+                            let _ = drafter::turn_on_dspark(&cfg);
+                        }
+                        Some(false) => {
+                            let _ = drafter::turn_off(&cfg);
+                        }
+                        None => {}
+                    }
+                }
                 // (setup rewrote the settings for the vision file, and has no word for DFlash2: the drafter they named is put back, however the setup ended)
                 if let Some(before) = kept {
                     let put_back = drafter::keep(&engine::config_path(&self.folder), &before);
@@ -16533,6 +16706,8 @@ impl App {
                 if self.panel == Panel::Models {
                     self.update_vision_chip();
                     self.update_drafter_segments();
+                    self.update_expert_keep_segments();
+                    self.update_parallel_segments();
                 }
                 if self.panel == Panel::Chat {
                     self.layout();
@@ -16642,6 +16817,7 @@ impl App {
             }
             args.push("--force".into());
         }
+        self.setup_drafter_wanted = Some(drafter.is_some());
         self.run_setup(straydog, args, tf("Setting up {0}...", &[&entry.name]));
     }
 
@@ -17151,6 +17327,8 @@ impl App {
         self.update_chips();
         self.update_toggles();
         self.update_drafter_segments();
+        self.update_expert_keep_segments();
+        self.update_parallel_segments();
         self.update_speed_chip();
         // (with an empty box from the start, not lit until the first thing is typed and taken back)
         self.update_send_enabled();
@@ -19272,6 +19450,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     }
                 }
                 _ if (ID_DRAFTER_SEGMENT..ID_DRAFTER_SEGMENT + 3).contains(&id) => app.drafter_chosen(drafter::Pick::ALL[(id - ID_DRAFTER_SEGMENT) as usize]),
+                _ if (ID_EXPERT_KEEP_SEGMENT..ID_EXPERT_KEEP_SEGMENT + 4).contains(&id) => app.expert_keep_chosen((id - ID_EXPERT_KEEP_SEGMENT) as usize),
+                _ if (ID_PARALLEL_SEGMENT..ID_PARALLEL_SEGMENT + 4).contains(&id) => app.parallel_chosen((id - ID_PARALLEL_SEGMENT) as usize),
                 ID_SPEED_FIRST => {
                     app.settings.speed_first = !app.settings.speed_first;
                     app.save();
@@ -19515,6 +19695,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     app.update_licence_link();
                     app.update_vision_chip();
                     app.update_drafter_segments();
+                    app.update_expert_keep_segments();
+                    app.update_parallel_segments();
                     app.layout();
                 }
                 ID_LIST if code == LBN_DBLCLK as usize && app.panel == Panel::Sessions => app.on_button(0),
@@ -21072,6 +21254,8 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             buttons: std::array::from_fn(|at| make_button(window, ID_BUTTONS + at as isize, "", ButtonKind::Secondary, theme::background())),
             kind_chip: make_button(window, ID_KIND_CHIP, "", ButtonKind::Select, theme::background()),
             drafter_segments: std::array::from_fn(|at| make_button(window, ID_DRAFTER_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
+            expert_keep_segments: std::array::from_fn(|at| make_button(window, ID_EXPERT_KEEP_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
+            parallel_segments: std::array::from_fn(|at| make_button(window, ID_PARALLEL_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
             speed_chip: make_button(window, ID_SPEED_FIRST, "", ButtonKind::Chip, theme::background()),
             vision_chip: make_button(window, ID_VISION, "", ButtonKind::Chip, theme::background()),
             vision_delete: make_button(pane, ID_VISION_DELETE, "", ButtonKind::Secondary, theme::background()),
@@ -21092,6 +21276,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             drafter_fetch: None,
             drafter_restart_waits: false,
             drafter_kept: None,
+            setup_drafter_wanted: None,
             pending: None,
             tools_running: HashMap::new(),
             running: false,

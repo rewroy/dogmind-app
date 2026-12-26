@@ -3,8 +3,8 @@
 
 [straydog]
 path = "../Straydog"
-branch = "origin/main"
-commit = "a96969c"
+branch = "origin/dev/0.1.35"
+commit = "1f9ea1b0"
 # The app uses it as a program: its command line and its API.
 watch = [
     "crates/straydog/src/main.rs",

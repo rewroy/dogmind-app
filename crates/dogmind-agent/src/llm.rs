@@ -818,7 +818,7 @@ impl Provider for Client {
         if self.replay_reasoning { self.tool_writing } else { self.base.host.eq_ignore_ascii_case("api.openai.com") }
     }
 
-    /// Straydog's `/slots`: idle where no slot is processing. No answer, or one it cannot read, is not idle: a warm-up can always be left out.
+    /// Straydog's `/slots`: idle where at least one slot is reported and no slot is processing. No answer, or one it cannot read, is not idle: a warm-up can always be left out.
     /// Public non-Straydog cloud endpoints are never probed or warmed.
     fn idle(&self) -> bool {
         if !self.replay_reasoning && is_public_host(&self.base) {
@@ -826,7 +826,7 @@ impl Provider for Client {
         }
         let cancel = AtomicBool::new(false);
         let Ok((200, slots)) = self.get_json(&self.root("/slots"), &cancel, IDLE_ASK_WITHIN) else { return false };
-        slots.as_array().is_some_and(|slots| slots.iter().all(|slot| slot.get("is_processing").and_then(Value::as_bool) == Some(false)))
+        slots.as_array().is_some_and(|slots| !slots.is_empty() && slots.iter().all(|slot| slot.get("is_processing").and_then(Value::as_bool) == Some(false)))
     }
 
     /// Straydog keeps of a request that says `checkpoint: false` only its system prompt's checkpoint: the checkpoints another
@@ -1253,6 +1253,7 @@ impl Client {
         let context = props.pointer("/default_generation_settings/n_ctx").and_then(Value::as_u64)
             .or_else(|| meta.get("n_ctx").and_then(Value::as_u64))
             .unwrap_or(0);
+        let total_slots = props.get("total_slots").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(1);
         let straydog = props.get("build_info").and_then(Value::as_str).is_some_and(|build| build.starts_with("straydog"))
             || models.pointer("/data/0/owned_by").and_then(Value::as_str) == Some("straydog");
         let vision = props.pointer("/modalities/vision").and_then(Value::as_bool)
@@ -1273,7 +1274,7 @@ impl Client {
             Value::Null => false,
             _ => true,
         });
-        Ok(ServerInfo { model, models: models_list, context, straydog, vision, suppresses_letters, tool_writing, reasoning_off, image_digests, latest_reminder, system_after_first, dspark_placed })
+        Ok(ServerInfo { model, models: models_list, context, total_slots, straydog, vision, suppresses_letters, tool_writing, reasoning_off, image_digests, latest_reminder, system_after_first, dspark_placed })
     }
 }
 
@@ -1299,6 +1300,8 @@ pub struct ServerInfo {
     /// All model ids `/v1/models` listed, in order.
     pub models: Vec<String>,
     pub context: u64,
+    /// Concurrent request slots advertised by `/props` (`total_slots`, defaulting to `1` when absent).
+    pub total_slots: u64,
     pub straydog: bool,
     /// Whether the model reads pictures, where the server says: none where it does not, and then only a request can tell.
     pub vision: Option<bool>,
@@ -1643,11 +1646,23 @@ mod tests {
     #[test]
     fn a_server_is_idle_only_where_it_says_that_no_slot_is_processing() {
         assert!(answering_slots(r#"[{"id": 0, "is_processing": false}]"#).idle());
+        assert!(answering_slots(r#"[{"id": 0, "is_processing": false}, {"id": 1, "is_processing": false}]"#).idle(), "all slots idle");
+        assert!(!answering_slots(r#"[]"#).idle(), "empty slot list is not idle");
         assert!(!answering_slots(r#"[{"id": 0, "is_processing": true}]"#).idle());
         assert!(!answering_slots(r#"[{"id": 0, "is_processing": false}, {"id": 1, "is_processing": true}]"#).idle(), "any slot at work");
         assert!(!answering_slots(r#"[{"id": 0}]"#).idle(), "a slot that does not say");
         assert!(!answering_slots(r#"{"error": "no"}"#).idle(), "an answer it cannot read");
         assert!(!Client::new("http://127.0.0.1:1/v1", None).unwrap().idle(), "no answer at all");
+    }
+
+    #[test]
+    fn props_reports_multi_slot_total_slots_and_per_slot_context() {
+        let multi = described(r#"{"build_info": "straydog-0.1.35", "total_slots": 4, "default_generation_settings": {"n_ctx": 65536}}"#);
+        assert_eq!((multi.total_slots, multi.context, multi.straydog), (4, 65536, true));
+        let single = described(r#"{"build_info": "straydog-0.1.34", "default_generation_settings": {"n_ctx": 262144}}"#);
+        assert_eq!((single.total_slots, single.context), (1, 262144));
+        let zero = described(r#"{"total_slots": 0, "default_generation_settings": {"n_ctx": 32768}}"#);
+        assert_eq!(zero.total_slots, 1, "zero total_slots falls back to 1");
     }
 
     /// Asked once to close the thinking, Straydog's next request has `straydog.reasoning` false, beside what else it asks, and the one after it does not.

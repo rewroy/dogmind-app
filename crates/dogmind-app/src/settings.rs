@@ -1,9 +1,38 @@
 //! What the app remembers: its providers and choices, as JSON in its own folder. The API keys stay out of it: a provider
 //! says that Credential Manager holds its key, or names a variable or a file that does.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn deserialize_opt_string_or_u32<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Number(n)) => n.as_u64().map(|v| v.to_string()),
+        _ => None,
+    })
+}
+
+fn deserialize_expert_keep_map<'de, D>(deserializer: D) -> Result<BTreeMap<String, u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    if let Some(serde_json::Value::Object(map)) = value {
+        for (model, v) in map {
+            if let Some(n) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                out.insert(model, n);
+            }
+        }
+    }
+    Ok(out)
+}
 
 use crate::keys::{self, KeyStore};
 use crate::lang::{t, tf};
@@ -279,6 +308,14 @@ pub struct Settings {
     /// Speed first, for a PC short of memory: the engine leaves a partially resident model's low-weight routes on the CPU out
     /// (`--expert-floor`). Off by default; it changes answers a little.
     pub speed_first: bool,
+    /// Optional per-model routed-expert pruning count (`--expert-keep`), keyed by model name
+    /// (e.g. `"Qwen3.8-Flash-Next": 480`, `"DeepSeek-V4.1-Flash-1214": 320`).
+    /// Missing entry keeps all experts. Ignored automatically for unsupported models or older `straydog.exe` builds.
+    #[serde(default, deserialize_with = "deserialize_expert_keep_map", skip_serializing_if = "BTreeMap::is_empty")]
+    pub expert_keep: BTreeMap<String, u32>,
+    /// Optional concurrent request slot setting (`--parallel`, e.g. `"auto"`, `"1"`, `"2"`, `"4"`, or JSON integer `2`). `None` leaves Straydog's default (`auto`).
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_u32", skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<String>,
     /// Keep the conversation's state for the next start: when the app stops the engine, the engine keeps the state of the conversation it held last,
     /// sealed for this Windows account (`--keep-conversation`). Off by default. Never on while the conversations are encrypted and the key is not
     /// remembered on this PC ([`keep_conversation_allowed`]).
@@ -335,6 +372,23 @@ pub struct Settings {
 pub const TEXT_SIZES: [(u32, &str); 4] = [(90, "Small"), (100, "Standard"), (115, "Large"), (130, "Larger")];
 
 impl Settings {
+    /// The saved `--expert-keep` count for `model`, if any.
+    pub fn expert_keep_for(&self, model: Option<&str>) -> Option<u32> {
+        model.and_then(|name| self.expert_keep.get(name).copied())
+    }
+
+    /// Sets or clears `--expert-keep` for `model` alone without disturbing other models' entries.
+    pub fn set_expert_keep_for(&mut self, model: &str, keep: Option<u32>) {
+        match keep {
+            Some(n) => {
+                self.expert_keep.insert(model.to_string(), n);
+            }
+            None => {
+                self.expert_keep.remove(model);
+            }
+        }
+    }
+
     /// The size chosen, or the standard for a value no version offered.
     pub fn text_percent(&self) -> u32 {
         TEXT_SIZES.iter().map(|(percent, _)| *percent).find(|percent| *percent == self.text_size).unwrap_or(100)
@@ -395,6 +449,8 @@ impl Default for Settings {
             no_prefix_cache: false,
             context: None,
             speed_first: false,
+            expert_keep: BTreeMap::new(),
+            parallel: None,
             keep_conversation: false,
             port: 18480,
             models_folder: None,
@@ -1288,5 +1344,39 @@ mod tests {
         assert_eq!(p.problem(), None);
         assert!(MADE_FOLDERS.contains(&"browser"));
         assert!(MADE_FILES.contains(&"engine-error.txt") && MADE_FILES.contains(&"instructions.md"));
+    }
+
+    #[test]
+    fn expert_keep_and_parallel_round_trip_and_omit_when_unset() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let defaults = Settings::default();
+        assert!(defaults.expert_keep.is_empty());
+        assert_eq!(defaults.parallel.as_deref(), None);
+        defaults.save(&path).unwrap();
+        let raw_default = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw_default.contains("expert_keep") && !raw_default.contains("\"parallel\""), "{raw_default}");
+
+        let mut custom = Settings { parallel: Some("2".into()), ..Settings::default() };
+        custom.set_expert_keep_for("Qwen3.8-Flash-Next", Some(480));
+        custom.set_expert_keep_for("DeepSeek-V4.1-Flash-1214", Some(320));
+        custom.save(&path).unwrap();
+        let mut loaded = Settings::load(&path);
+        assert_eq!(loaded.expert_keep_for(Some("Qwen3.8-Flash-Next")), Some(480));
+        assert_eq!(loaded.expert_keep_for(Some("DeepSeek-V4.1-Flash-1214")), Some(320));
+        assert_eq!(loaded.parallel.as_deref(), Some("2"));
+        // Clearing one model does not affect another model's entry.
+        loaded.set_expert_keep_for("Qwen3.8-Flash-Next", None);
+        assert_eq!(loaded.expert_keep_for(Some("Qwen3.8-Flash-Next")), None);
+        assert_eq!(loaded.expert_keep_for(Some("DeepSeek-V4.1-Flash-1214")), Some(320));
+
+        // Numeric JSON `"parallel": 2` and legacy scalar `"expert_keep": 480` do not reset settings.json.
+        let tolerant = dir.path().join("tolerant.json");
+        std::fs::write(&tolerant, r#"{"active": "Custom", "parallel": 2, "expert_keep": 480}"#).unwrap();
+        let read = Settings::load(&tolerant);
+        assert_eq!(read.active, "Custom");
+        assert_eq!(read.parallel.as_deref(), Some("2"));
+        assert!(read.expert_keep.is_empty());
+        assert!(!tolerant.with_extension("json.broken").exists());
     }
 }
