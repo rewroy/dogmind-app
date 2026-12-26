@@ -367,15 +367,57 @@ fn check_model(exe: &Path, settings: &Settings, data: &Path) -> std::result::Res
             t("The new Straydog does not support model checks, so it was not selected.").into(),
         );
     }
-    let reason = String::from_utf8_lossy(&stderr)
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    let reason = stderr_text
         .lines()
         .next()
         .unwrap_or(t("Model check failed."))
         .to_string();
+    let error_line = stderr_text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(&reason);
+    if status.code() == Some(1) && missing_configured_path(data, error_line) {
+        return Ok(());
+    }
     Err(tf(
         "The new Straydog cannot use this model: {0}",
         &[&reason],
     ))
+}
+
+/// Whether `--check-model` failed only because a path written in `engine.toml`
+/// (`model`, `model_draft`, or `model_vision`) no longer exists on disk (e.g. the user
+/// deleted or moved an old model folder). In that case the new `straydog.exe` already
+/// started, loaded its libraries, and parsed our flags, so a stale path must not block
+/// updating Straydog.
+fn missing_configured_path(data: &Path, error_line: &str) -> bool {
+    let (key, prefix) = if error_line.starts_with("model ") {
+        ("model", "model ")
+    } else if error_line.starts_with("drafter ") {
+        ("model_draft", "drafter ")
+    } else if error_line.starts_with("vision encoder ") {
+        ("model_vision", "vision encoder ")
+    } else {
+        return false;
+    };
+    let Ok(config) = fs::read_to_string(engine::config_path(data)) else {
+        return false;
+    };
+    let Some(path) = crate::vision::value_of(&config, key) else {
+        return false;
+    };
+    if path.is_empty() {
+        return false;
+    }
+    let matches_error = error_line
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix(&path))
+        .is_some_and(|tail| tail.starts_with(": "))
+        || (key == "model" && error_line == format!("model directory not found: {path}"));
+    matches_error
+        && matches!(fs::metadata(&path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn root(data: &Path) -> PathBuf {
@@ -1941,6 +1983,124 @@ mod tests {
         assert!(check_model(&unknown, &settings, data.path())
             .unwrap_err()
             .contains("Straydog"));
+    }
+
+    /// When `engine.toml` points to a model, drafter, or vision path the user deleted or moved,
+    /// `straydog --check-model` still proves the new binary starts and parses flags, so a
+    /// missing-path error (os error 2) does not block updating Straydog — while real errors
+    /// (unsupported flags, other check failures, or errors on an existing path) still block it.
+    #[test]
+    fn a_model_check_allows_updating_when_the_configured_path_no_longer_exists_on_disk() {
+        if crate::in_container::cannot_run(crate::in_container::FOLDERS) {
+            return;
+        }
+        let data = crate::in_container::tempdir().unwrap();
+        let source = data.path().join("stale_check.rs");
+        fs::write(&source, r#"
+            fn main() {
+                let args: Vec<String> = std::env::args().collect();
+                if args.iter().any(|arg| arg == "--version") {
+                    println!("straydog 0.1.35");
+                    return;
+                }
+                if !args.iter().any(|arg| arg == "--check-model") {
+                    std::process::exit(2);
+                }
+                let at = args.iter().position(|arg| arg == "--config").unwrap();
+                let cfg = std::fs::read_to_string(&args[at + 1]).unwrap();
+                let mode = std::env::current_exe().unwrap();
+                let name = mode.file_stem().unwrap().to_str().unwrap();
+                let extract = |key: &str| -> Option<String> {
+                    cfg.lines().find_map(|line| {
+                        let (k, v) = line.split_once('=')?;
+                        (k.trim() == key).then(|| v.trim().trim_matches('\'').to_string())
+                    })
+                };
+                match name {
+                    "missing_model" => {
+                        let p = extract("model").unwrap();
+                        eprintln!("model {p}: The system cannot find the file specified. (os error 2)");
+                        std::process::exit(1);
+                    }
+                    "warn_then_missing_model" => {
+                        let p = extract("model").unwrap();
+                        eprintln!("pins warning: ignored");
+                        eprintln!("model {p}: The system cannot find the file specified. (os error 2)");
+                        std::process::exit(1);
+                    }
+                    "missing_drafter" => {
+                        let p = extract("model_draft").unwrap();
+                        eprintln!("drafter {p}: The system cannot find the file specified. (os error 2)");
+                        std::process::exit(1);
+                    }
+                    "missing_vision" => {
+                        let p = extract("model_vision").unwrap();
+                        eprintln!("vision encoder {p}: The system cannot find the file specified. (os error 2)");
+                        std::process::exit(1);
+                    }
+                    "other_error" => {
+                        eprintln!("the verification tree is missing");
+                        std::process::exit(1);
+                    }
+                    "bad_flag" => {
+                        let p = extract("model").unwrap();
+                        eprintln!("model {p}: The system cannot find the file specified. (os error 2)");
+                        std::process::exit(2);
+                    }
+                    _ => std::process::exit(3),
+                }
+            }
+        "#).unwrap();
+        let missing_model = data.path().join("missing_model.exe");
+        assert!(Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg(&source)
+            .arg("-o")
+            .arg(&missing_model)
+            .status()
+            .unwrap()
+            .success());
+        let warn_then_missing = data.path().join("warn_then_missing_model.exe");
+        let missing_drafter = data.path().join("missing_drafter.exe");
+        let missing_vision = data.path().join("missing_vision.exe");
+        let other_error = data.path().join("other_error.exe");
+        let bad_flag = data.path().join("bad_flag.exe");
+        for copy in [&warn_then_missing, &missing_drafter, &missing_vision, &other_error, &bad_flag] {
+            fs::copy(&missing_model, copy).unwrap();
+        }
+        let settings = Settings::default();
+        let gone_model = data.path().join("deleted-model");
+        let gone_drafter = data.path().join("deleted-drafter");
+        let gone_vision = data.path().join("deleted-mmproj.gguf");
+        let existing_model = data.path().join("existing-model");
+        fs::create_dir(&existing_model).unwrap();
+
+        fs::write(
+            engine::config_path(data.path()),
+            format!(
+                "model = '{}'\nmodel_draft = '{}'\nmodel_vision = '{}'\n",
+                gone_model.display(),
+                gone_drafter.display(),
+                gone_vision.display(),
+            ),
+        ).unwrap();
+        assert!(check_model(&missing_model, &settings, data.path()).is_ok());
+        assert!(check_model(&warn_then_missing, &settings, data.path()).is_ok());
+        assert!(check_model(&missing_drafter, &settings, data.path()).is_ok());
+        assert!(check_model(&missing_vision, &settings, data.path()).is_ok());
+        assert!(check_model(&other_error, &settings, data.path())
+            .unwrap_err()
+            .contains("verification tree is missing"));
+        assert!(check_model(&bad_flag, &settings, data.path())
+            .unwrap_err()
+            .contains("Straydog"));
+
+        // When the configured model folder actually exists on disk, a `model <path>: ...`
+        // failure is a genuine incompatibility and must still block the update.
+        fs::write(
+            engine::config_path(data.path()),
+            format!("model = '{}'\n", existing_model.display()),
+        ).unwrap();
+        assert!(check_model(&missing_model, &settings, data.path()).is_err());
     }
 
     /// A new engine whose model check runs out of time (Defender looking at it the first time it runs) is not selected, and nothing holds it against
