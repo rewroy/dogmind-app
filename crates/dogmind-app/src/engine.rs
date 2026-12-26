@@ -61,9 +61,9 @@ impl Bundle {
         self.quant == set_up.quant && same(&self.model, &set_up.model) && same(&self.provider, &set_up.provider)
     }
 
-    /// Whether DFlash2 is made for this bundle's model: Qwen3.8-Flash-Next and Qwen4-35B-A3B.
+    /// Whether DFlash2 is made for this bundle's model: Qwen3.8-Flash-Next, Qwen4-35B-A3B, and Muse-Glimmer-1.5-30B.
     pub fn has_dflash2(&self) -> bool {
-        matches!(self.model.as_deref(), Some(QWEN) | Some("Qwen4-35B-A3B"))
+        matches!(self.model.as_deref(), Some(QWEN) | Some("Qwen4-35B-A3B") | Some(crate::drafter::MUSE_GLIMMER))
     }
 
     /// What a person reads as its name: the labels it has, in order.
@@ -134,6 +134,8 @@ pub struct CatalogEntry {
     pub dflash_bytes: Option<u64>,
     /// DFlash2 is this bundle's drafter here: this Straydog fetches it, and it is made for the bundle's model (`offer_dflash2`).
     pub dflash: bool,
+    /// DFlash2 is included in `download_bytes` by default (Muse-Glimmer-1.5-30B's prebuilt companion GGUF), rather than opt-in via `--dflash`.
+    pub dflash_bundled: bool,
     /// The model's own file holds its MTP layer (Qwen4's): MTP drafts with no download, the settings' `model_draft` naming the model's own folder.
     pub mtp_in_model: bool,
     /// What DSpark takes to download, where the list names it (DeepSeek-V4.1's and Inkling-2-Mini's drafter, beside the bundle). The total counts it, as setup
@@ -167,6 +169,23 @@ impl CatalogEntry {
         }
     }
 
+    /// Resolves a UI `drafter::Pick` for this bundle so selecting `Pick::Mtp` on a model without MTP
+    /// (such as Muse-Glimmer-1.5-30B or DeepSeek-V4.1) maps to its recommended drafter rather than an unsupported MTP choice,
+    /// while preserving `Mtp` for the legacy `parse_catalog` auto-choice entry (`bundle: None`).
+    pub fn resolve_pick(&self, pick: crate::drafter::Pick) -> Option<DrafterKind> {
+        match pick {
+            crate::drafter::Pick::Off => None,
+            crate::drafter::Pick::Recommended => self.drafter().or_else(|| self.bundle.is_none().then_some(DrafterKind::Mtp)),
+            crate::drafter::Pick::Mtp => {
+                if self.drafter_bytes.is_some() || self.mtp_in_model || self.bundle.is_none() {
+                    Some(DrafterKind::Mtp)
+                } else {
+                    self.drafter()
+                }
+            }
+        }
+    }
+
     /// What a drafter takes to download: DFlash2's as the list says it, or the size of the tensors it is made from; MTP's as the list says it.
     pub fn drafter_download(&self, kind: DrafterKind) -> Option<u64> {
         match kind {
@@ -177,14 +196,17 @@ impl CatalogEntry {
         }
     }
 
-    /// What it all takes to download, with the vision file or without, and with the drafter chosen or none. The list's total counts the extras setup adds unless it is told not to,
-    /// MTP's among them, and not DFlash2's, which setup gets only when asked for it in MTP's place (`setup --dflash`): MTP's is taken out, and the drafter chosen is counted once.
+    /// What it all takes to download, with the vision file or without, and with the drafter chosen or none. The list's total counts the extras setup adds unless it is told not to
+    /// (MTP, DSpark, and Muse-Glimmer's bundled DFlash2; Qwen's opt-in DFlash2 is not in the total): default drafter bytes are taken out, and the drafter chosen is counted once.
     pub fn download(&self, vision: bool, drafter: Option<DrafterKind>) -> Option<u64> {
         let mut total = self.download_bytes?;
         if !vision {
             total = total.saturating_sub(self.vision_bytes.unwrap_or(0));
         }
         total = total.saturating_sub(self.drafter_bytes.unwrap_or(0)).saturating_sub(self.dspark_bytes.unwrap_or(0));
+        if self.dflash_bundled {
+            total = total.saturating_sub(self.dflash_bytes.unwrap_or(0));
+        }
         if let Some(kind) = drafter {
             total += self.drafter_download(kind).unwrap_or(0);
         }
@@ -247,7 +269,7 @@ pub struct Catalog {
 /// quantization names of 0.1.3 and before, which `legacy_labels` reads. What it does not say or does not read is not offered, and Straydog's own choice
 /// always is. It says no creator and no licence of a bundle.
 pub fn parse_catalog(help: &str) -> Vec<CatalogEntry> {
-    let mut entries = vec![CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, mtp_in_model: false, dspark_bytes: None, bundle: None, name: t("The best for this PC").into(), origin: String::new(), detail: t("Straydog looks at this machine and chooses").into(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true }];
+    let mut entries = vec![CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, dflash_bundled: false, mtp_in_model: false, dspark_bytes: None, bundle: None, name: t("The best for this PC").into(), origin: String::new(), detail: t("Straydog looks at this machine and chooses").into(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true }];
     for line in help.lines().filter(|line| line.contains(" GB)")) {
         let line = line.split(". ").next().unwrap_or(line);
         for part in line.split(';') {
@@ -262,7 +284,7 @@ pub fn parse_catalog(help: &str) -> Vec<CatalogEntry> {
                 }
                 let Some((labelled, provider, quant)) = legacy_labels(quant).filter(|(labelled, ..)| labelled.starts_with(model)) else { continue };
                 let bundle = Bundle::new(labelled, provider, quant);
-                entries.push(CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, mtp_in_model: false, dspark_bytes: None, name: bundle.name(), bundle: Some(bundle), origin: origin("", provider), detail: size.to_string(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true });
+                entries.push(CatalogEntry { download_bytes: None, vision_bytes: None, drafter_bytes: None, dflash_bytes: None, dflash: false, dflash_bundled: false, mtp_in_model: false, dspark_bytes: None, name: bundle.name(), bundle: Some(bundle), origin: origin("", provider), detail: size.to_string(), context: None, context_max: None, disk_bytes: None, licence: None, runs: true });
             }
         }
     }
@@ -473,12 +495,15 @@ pub fn parse_list(json: &str, driver_here: bool) -> Option<Catalog> {
         };
         let extra = |name: &str| bundle.get("extras").and_then(Value::as_array).into_iter().flatten().find(|extra| word(extra, "name") == name).and_then(|extra| extra.get("download_bytes")).and_then(Value::as_u64);
         let named = Bundle::new(&model, &provider, &quant);
+        let dflash_bytes = extra("dflash2").or_else(|| extra("dflash"));
+        let dflash_bundled = crate::drafter::model_has_bundled_dflash(Some(&model)) && dflash_bytes.is_some();
         let entry = CatalogEntry {
             download_bytes: Some(download),
             vision_bytes: extra("vision"),
             drafter_bytes: extra("mtp"),
-            dflash_bytes: extra("dflash2").or_else(|| extra("dflash")),
-            dflash: false,
+            dflash_bytes,
+            dflash: dflash_bundled,
+            dflash_bundled,
             mtp_in_model: bundle.get("mtp_in_model").and_then(Value::as_bool).unwrap_or(false),
             dspark_bytes: extra("dspark"),
             name: named.name(),
@@ -667,6 +692,87 @@ pub fn is_set_up(folder: &Path) -> bool {
     config_path(folder).is_file()
 }
 
+/// Valid `--expert-keep` range `(min, max)` for models that support routed-expert pruning in Straydog `0.1.35`.
+/// Values equal to `max` keep all experts (equivalent to omitting the flag); unsupported models return `None`.
+pub fn expert_keep_bounds(model: Option<&str>) -> Option<(u32, u32)> {
+    match model {
+        Some(QWEN) => Some((256, 512)),
+        Some("DeepSeek-V4.1-Flash-1214") => Some((256, 384)),
+        _ => None,
+    }
+}
+
+/// UI presets for `--expert-keep` (excluding the default "All"), ordered from most conservative to most aggressive.
+pub fn expert_keep_presets(model: Option<&str>) -> &'static [u32] {
+    match model {
+        Some(QWEN) => &[480, 320, 256],
+        Some("DeepSeek-V4.1-Flash-1214") => &[320, 256],
+        _ => &[],
+    }
+}
+
+/// Validates `keep` against `model`'s supported `--expert-keep` bounds; returns `None` when unset, unsupported, out of range, or equal to full expert count.
+pub fn effective_expert_keep(keep: Option<u32>, model: Option<&str>) -> Option<u32> {
+    let n = keep?;
+    let (min, max) = expert_keep_bounds(model)?;
+    (n >= min && n < max).then_some(n)
+}
+
+/// Normalizes a `--parallel` setting (`"auto"` or integer `1..=16`); returns `None` for empty/invalid input so Straydog uses its default (`auto`).
+pub fn valid_parallel(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Some("auto".to_string());
+    }
+    let parsed: u32 = trimmed.parse().ok()?;
+    (1..=16).contains(&parsed).then(|| parsed.to_string())
+}
+
+/// Reads the installed model's canonical name from `engine.toml` in `folder`, if set up.
+pub fn installed_model_name(folder: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(config_path(folder)).ok()?;
+    crate::vision::installed(&text)?.bundle.model
+}
+
+/// Whether `straydog` supports `--expert-keep` for `model`.
+/// DeepSeek-V4.1-Flash-1214 gained `--expert-keep` in 0.1.34; Qwen3.8-Flash-Next gained it in 0.1.35 alongside `--parallel`,
+/// so probing `--parallel` prevents passing `--expert-keep` for Qwen3.8 to an older 0.1.34 `straydog.exe` that would refuse to start.
+pub fn server_supports_expert_keep(straydog: &Path, model: Option<&str>) -> bool {
+    if !server_takes(straydog, "--expert-keep") {
+        return false;
+    }
+    match model {
+        Some("DeepSeek-V4.1-Flash-1214") => true,
+        Some(QWEN) => server_takes(straydog, "--parallel"),
+        _ => false,
+    }
+}
+
+/// Filters `settings` to the CLI flags supported by `straydog` and the model installed in `folder`.
+pub fn resolved_settings_for(straydog: &Path, settings: &Settings, folder: &Path) -> Settings {
+    let installed_model = installed_model_name(folder);
+    let mut expert_keep = std::collections::BTreeMap::new();
+    if let (Some(model), true) = (installed_model.as_deref(), server_supports_expert_keep(straydog, installed_model.as_deref())) {
+        if let Some(keep) = effective_expert_keep(settings.expert_keep_for(Some(model)), Some(model)) {
+            expert_keep.insert(model.to_string(), keep);
+        }
+    }
+    Settings {
+        keep_conversation: settings.keep_conversation && server_takes(straydog, "--keep-conversation"),
+        speed_first: settings.speed_first && server_takes(straydog, "--expert-floor"),
+        expert_keep,
+        parallel: valid_parallel(settings.parallel.as_deref())
+            .filter(|_| server_takes(straydog, "--parallel")),
+        no_prefix_cache: settings.no_prefix_cache && server_takes(straydog, "--no-prefix-cache"),
+        gpu: settings.gpu.clone().filter(|_| server_takes(straydog, "--gpu")),
+        split_mode: settings.split_mode.clone().filter(|_| server_takes(straydog, "--split-mode")),
+        ..settings.clone()
+    }
+}
+
 pub fn engine_arguments(settings: &Settings, folder: &Path) -> Vec<String> {
     let mut args: Vec<String> = vec!["--config".into(), config_path(folder).display().to_string(),
         "--host".into(), "127.0.0.1".into(), "--port".into(), settings.port.to_string(), "--log-file".into(), log_path(folder).display().to_string()];
@@ -687,6 +793,13 @@ pub fn engine_arguments(settings: &Settings, folder: &Path) -> Vec<String> {
     if settings.speed_first {
         args.extend(["--expert-floor".to_string(), SPEED_FIRST_FLOOR.to_string()]);
     }
+    let installed_model = installed_model_name(folder);
+    if let Some(keep) = effective_expert_keep(settings.expert_keep_for(installed_model.as_deref()), installed_model.as_deref()) {
+        args.extend(["--expert-keep".to_string(), keep.to_string()]);
+    }
+    if let Some(parallel) = valid_parallel(settings.parallel.as_deref()) {
+        args.extend(["--parallel".to_string(), parallel]);
+    }
     if settings.no_prefix_cache {
         args.push("--no-prefix-cache".to_string());
     }
@@ -704,7 +817,10 @@ const SPEED_FIRST_FLOOR: &str = "0.04";
 /// For a model that is there and has no vision file: setup does not fetch again what it has, and checks it. The drafter stays as the settings have it, for setup rewrites them; a DeepSeek drafter that is not there is not wanted here.
 /// Setup keeps MTP's when asked to, and knows nothing of DFlash2's: that one is left out of setup's own rewrite (`--no-mtp`, which fetches nothing), and put back after it (`drafter::keep`).
 pub fn vision_arguments(installed: &crate::vision::Installed, config: &Path) -> Vec<String> {
-    let drafter = installed.drafter_kind().filter(|kind| *kind == DrafterKind::Mtp);
+    let model = installed.bundle.model.as_deref();
+    let drafter = installed.drafter_kind().filter(|kind| {
+        *kind == DrafterKind::Mtp || (*kind == DrafterKind::Dflash2 && crate::drafter::model_has_bundled_dflash(model))
+    });
     let mut args = setup_arguments(Some(&installed.bundle), &installed.model, config, drafter, true);
     // (the model is there: without this its shards are all read again, for one small file)
     if !args.iter().any(|arg| arg == "--no-dspark") {
@@ -794,6 +910,12 @@ pub fn for_this_straydog(straydog: &Path, args: Vec<String>) -> Vec<String> {
         let instead = if has_fetch_dflash(straydog) { "--no-mtp" } else { "--mtp" };
         args = args.into_iter().map(|arg| if arg == "--dflash" { instead.to_string() } else { arg }).collect();
     }
+    if args.iter().any(|arg| arg == "--no-dflash") && !setup_takes(straydog, "--no-dflash") {
+        args.retain(|arg| arg != "--no-dflash");
+    }
+    if args.iter().any(|arg| arg == "--no-dspark") && !setup_takes(straydog, "--no-dspark") {
+        args.retain(|arg| arg != "--no-dspark");
+    }
     if args.iter().any(|arg| arg == "--mtp") && !setup_takes(straydog, "--mtp") {
         args.retain(|arg| arg != "--mtp");
     }
@@ -821,13 +943,28 @@ pub fn setup_arguments(bundle: Option<&Bundle>, folder: &Path, config: &Path, dr
     if let Some(bundle) = bundle {
         args.extend(bundle.arguments());
     }
-    args.push(match drafter {
-        Some(DrafterKind::Mtp) => "--mtp",
-        Some(DrafterKind::Dflash2) => "--dflash",
-        Some(DrafterKind::Dspark) | None => "--no-mtp",
-    }.into());
+    let model = bundle.and_then(|b| b.model.as_deref());
+    if crate::drafter::model_has_bundled_dflash(model) {
+        // Muse-Glimmer-1.5-30B ships a prebuilt DFlash2 GGUF on by default (no MTP); opt out via `--no-dflash`.
+        if drafter != Some(DrafterKind::Dflash2) {
+            args.push("--no-dflash".into());
+        }
+    } else {
+        args.push(match drafter {
+            Some(DrafterKind::Mtp) => "--mtp",
+            Some(DrafterKind::Dflash2) => "--dflash",
+            Some(DrafterKind::Dspark) | None => "--no-mtp",
+        }.into());
+        // When Straydog chooses the bundle itself (`bundle = None`) and the user opted out of drafters,
+        // pass `--no-dflash` and `--no-dspark` too so neither Muse-Glimmer's DFlash2 nor DeepSeek's DSpark is downloaded
+        // (`for_this_straydog` strips unsupported flags on older builds).
+        if bundle.is_none() && drafter.is_none() {
+            args.push("--no-dflash".into());
+            args.push("--no-dspark".into());
+        }
+    }
     // (DSpark, which setup gets for its models unless told not to: left out where it is not the drafter chosen)
-    if drafter != Some(DrafterKind::Dspark) && bundle.is_some_and(|bundle| crate::drafter::model_has_dspark(bundle.model.as_deref())) {
+    if drafter != Some(DrafterKind::Dspark) && crate::drafter::model_has_dspark(model) {
         args.push("--no-dspark".into());
     }
     if !vision {
@@ -963,15 +1100,8 @@ impl Engine {
     pub fn start(straydog: &Path, settings: &Settings, folder: &Path) -> Result<Engine, String> {
         std::fs::create_dir_all(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
         rotate_log_if_large(folder);
-        // (a Straydog that does not know an option is started without it)
-        let settings = &Settings {
-            keep_conversation: settings.keep_conversation && server_takes(straydog, "--keep-conversation"),
-            speed_first: settings.speed_first && server_takes(straydog, "--expert-floor"),
-            no_prefix_cache: settings.no_prefix_cache && server_takes(straydog, "--no-prefix-cache"),
-            gpu: settings.gpu.clone().filter(|_| server_takes(straydog, "--gpu")),
-            split_mode: settings.split_mode.clone().filter(|_| server_takes(straydog, "--split-mode")),
-            ..settings.clone()
-        };
+        // (a Straydog that does not know an option, or an installed model that does not support it, starts without it)
+        let settings = &resolved_settings_for(straydog, settings, folder);
         let mut command = Command::new(straydog);
         command.args(engine_arguments(settings, folder)).stdin(if settings.keep_conversation { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::null()).stderr(Stdio::piped());
         hidden(&mut command);
@@ -2527,5 +2657,181 @@ mod tests {
         assert_eq!(wait_ready(&client, &|| true, &mut |_| {}), Err(t(STOPPED_ANSWERING).to_string()));
         // (three refused connections and the pauses between them: seconds, as a refused connection takes a couple of seconds to be said on Windows; not the minute of three silent polls)
         assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn expert_keep_and_parallel_validation_and_arguments() {
+        // Model-specific bounds for --expert-keep
+        assert_eq!(effective_expert_keep(Some(480), Some("Qwen3.8-Flash-Next")), Some(480));
+        assert_eq!(effective_expert_keep(Some(256), Some("Qwen3.8-Flash-Next")), Some(256));
+        assert_eq!(effective_expert_keep(Some(512), Some("Qwen3.8-Flash-Next")), None, "full expert count omits flag");
+        assert_eq!(effective_expert_keep(Some(255), Some("Qwen3.8-Flash-Next")), None, "below min rejected");
+        assert_eq!(effective_expert_keep(Some(320), Some("DeepSeek-V4.1-Flash-1214")), Some(320));
+        assert_eq!(effective_expert_keep(Some(384), Some("DeepSeek-V4.1-Flash-1214")), None, "DeepSeek max omits flag");
+        assert_eq!(effective_expert_keep(Some(480), Some("DeepSeek-V4.1-Flash-1214")), None, "Qwen3.8 preset out of DeepSeek range");
+        assert_eq!(effective_expert_keep(Some(320), Some("Qwen4-35B-A3B")), None, "unsupported model never gets --expert-keep");
+        assert_eq!(effective_expert_keep(Some(320), Some(crate::drafter::MUSE_GLIMMER)), None);
+        assert_eq!(effective_expert_keep(Some(320), None), None);
+
+        // --parallel validation
+        assert_eq!(valid_parallel(None), None);
+        assert_eq!(valid_parallel(Some("  ")), None);
+        assert_eq!(valid_parallel(Some("AUTO")), Some("auto".into()));
+        assert_eq!(valid_parallel(Some("1")), Some("1".into()));
+        assert_eq!(valid_parallel(Some("4")), Some("4".into()));
+        assert_eq!(valid_parallel(Some("16")), Some("16".into()));
+        assert_eq!(valid_parallel(Some("0")), None);
+        assert_eq!(valid_parallel(Some("17")), None);
+        assert_eq!(valid_parallel(Some("bogus")), None);
+
+        // engine_arguments emits --expert-keep only for the installed model in engine.toml, and --parallel when valid
+        let dir = crate::in_container::tempdir().unwrap();
+        std::fs::write(
+            config_path(dir.path()),
+            "model = 'D:\\m\\Qwen3.8'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ2_XS\"\n",
+        )
+        .unwrap();
+        let mut s = Settings { parallel: Some("2".into()), ..Settings::default() };
+        s.set_expert_keep_for("Qwen3.8-Flash-Next", Some(480));
+        let args = engine_arguments(&s, dir.path());
+        assert!(args.windows(2).any(|w| w == ["--expert-keep", "480"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--parallel", "2"]), "{args:?}");
+
+        // Switching engine.toml to an unsupported model prevents --expert-keep even if Qwen's setting is stored
+        std::fs::write(
+            config_path(dir.path()),
+            "model = 'D:\\m\\Muse'\nmodel_name = \"Muse-Glimmer-1.5-30B\"\nprovider = \"Unsloth\"\nquant = \"UD-Q4_K_XL\"\n",
+        )
+        .unwrap();
+        let muse_args = engine_arguments(&s, dir.path());
+        assert!(!muse_args.iter().any(|a| a == "--expert-keep"), "{muse_args:?}");
+
+        // Older v0.1.34 straydog.exe (has --expert-keep, no --parallel) must NOT receive --expert-keep for Qwen3.8,
+        // while DeepSeek-V4.1-Flash-1214 still receives it; v0.1.35 (has --parallel) enables both.
+        let fake_0134 = dir.path().join("straydog_0134.cmd");
+        std::fs::write(&fake_0134, "@echo off\r\necho       --expert-keep ^<EXPERTS^>  DeepSeek only\r\necho       --expert-floor ^<W^>\r\n").unwrap();
+        let fake_0135 = dir.path().join("straydog_0135.cmd");
+        std::fs::write(&fake_0135, "@echo off\r\necho       --expert-keep ^<EXPERTS^>  DeepSeek and Qwen\r\necho       --parallel ^<MODE^>  Concurrent slots\r\n").unwrap();
+
+        assert!(!server_supports_expert_keep(&fake_0134, Some("Qwen3.8-Flash-Next")));
+        assert!(server_supports_expert_keep(&fake_0134, Some("DeepSeek-V4.1-Flash-1214")));
+        assert!(server_supports_expert_keep(&fake_0135, Some("Qwen3.8-Flash-Next")));
+        assert!(server_supports_expert_keep(&fake_0135, Some("DeepSeek-V4.1-Flash-1214")));
+
+        std::fs::write(
+            config_path(dir.path()),
+            "model = 'D:\\m\\Qwen3.8'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ2_XS\"\n",
+        )
+        .unwrap();
+        let res_34 = resolved_settings_for(&fake_0134, &s, dir.path());
+        assert!(res_34.expert_keep.is_empty(), "v0.1.34 must drop Qwen3.8 --expert-keep");
+        assert_eq!(res_34.parallel, None, "v0.1.34 must drop --parallel");
+        let res_35 = resolved_settings_for(&fake_0135, &s, dir.path());
+        assert_eq!(res_35.expert_keep_for(Some("Qwen3.8-Flash-Next")), Some(480));
+        assert_eq!(res_35.parallel.as_deref(), Some("2"));
+
+        // New UI strings all have Japanese translations
+        for key in [
+            "All",
+            "Auto",
+            "Experts kept",
+            "Experts kept ({0})",
+            "Concurrent requests",
+            "Concurrent requests ({0})",
+            "Concurrent requests ({0} active)",
+            "Leaves out rarely used experts to save graphics memory and read prompts faster; answers may change slightly. Takes effect when the engine starts again.",
+            "Concurrent request slots (Auto adapts to free graphics memory; fixed counts may split conversation length or fall back to 1 when memory is tight). Takes effect when the engine starts again.",
+        ] {
+            assert!(crate::lang::has_japanese(key), "missing Japanese translation for {key}");
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_and_nemochonk_catalog_downloads_and_setup_arguments() {
+        let json = r#"{
+            "machine": {"gpus": [{"name": "RTX 5070 Ti", "total_bytes": 17066360832}], "ram_bytes": 66126708736},
+            "bundles": [
+                {
+                    "model": "Muse-Glimmer-1.5-30B",
+                    "provider": "Unsloth",
+                    "quant": "UD-Q4_K_XL",
+                    "creator": "Meta",
+                    "license": "Apache-2.0",
+                    "license_url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B",
+                    "download_bytes": 19625558432,
+                    "disk_bytes": 19780116896,
+                    "extras": [
+                        {"name": "dflash", "purpose": "faster replies", "download_bytes": 1883987232},
+                        {"name": "vision", "purpose": "image input", "download_bytes": 2055298080}
+                    ],
+                    "mtp_in_model": false,
+                    "context": 262144,
+                    "context_max": 1048576,
+                    "fit": "ram",
+                    "runs": true,
+                    "note": "fits",
+                    "recommended": false
+                },
+                {
+                    "model": "NemoChonk-Nano-95B-A7B-Preview",
+                    "provider": "Unsloth",
+                    "quant": "UD-Q4_K_XL",
+                    "creator": "Mistral AI",
+                    "license": "Mistral-5",
+                    "license_url": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md",
+                    "download_bytes": 60252853984,
+                    "disk_bytes": 60727305952,
+                    "extras": [
+                        {"name": "mtp", "purpose": "faster replies", "download_bytes": 3530492736},
+                        {"name": "vision", "purpose": "image input", "download_bytes": 3339516384}
+                    ],
+                    "mtp_in_model": false,
+                    "context": 262144,
+                    "context_max": 1048576,
+                    "fit": "drive",
+                    "runs": true,
+                    "note": "fits",
+                    "recommended": false
+                }
+            ]
+        }"#;
+        let mut catalog = parse_list(json, true).unwrap();
+        offer_dflash2(&mut catalog);
+        let muse = catalog.entries.iter().find(|e| e.bundle.as_ref().and_then(|b| b.model.as_deref()) == Some(crate::drafter::MUSE_GLIMMER)).unwrap();
+        assert!(muse.dflash && muse.dflash_bundled);
+        assert_eq!(muse.drafter(), Some(DrafterKind::Dflash2));
+        // Bundled DFlash2 is already included in download_bytes: never double-counted when enabled, subtracted when disabled.
+        assert_eq!(muse.download(true, Some(DrafterKind::Dflash2)), Some(19_625_558_432));
+        assert_eq!(muse.download(true, None), Some(19_625_558_432 - 1_883_987_232));
+        assert_eq!(muse.download(false, None), Some(19_625_558_432 - 1_883_987_232 - 2_055_298_080));
+
+        let muse_on = setup_arguments(muse.bundle.as_ref(), Path::new("M"), Path::new("C"), Some(DrafterKind::Dflash2), true);
+        assert!(!muse_on.iter().any(|a| a == "--no-dflash" || a == "--no-mtp"), "{muse_on:?}");
+        let muse_off = setup_arguments(muse.bundle.as_ref(), Path::new("M"), Path::new("C"), None, true);
+        assert!(muse_off.iter().any(|a| a == "--no-dflash") && !muse_off.iter().any(|a| a == "--no-mtp"), "{muse_off:?}");
+        // Carrying over Pick::Mtp from Qwen onto Muse-Glimmer maps to DFlash2 instead of unsupported MTP.
+        assert_eq!(muse.resolve_pick(crate::drafter::Pick::Mtp), Some(DrafterKind::Dflash2));
+        assert_eq!(muse.resolve_pick(crate::drafter::Pick::Off), None);
+        // Auto-choice (`bundle = None`) with drafter off passes `--no-mtp`, `--no-dflash`, and `--no-dspark`.
+        let auto_off = setup_arguments(None, Path::new("M"), Path::new("C"), None, true);
+        assert!(
+            auto_off.iter().any(|a| a == "--no-mtp")
+                && auto_off.iter().any(|a| a == "--no-dflash")
+                && auto_off.iter().any(|a| a == "--no-dspark"),
+            "{auto_off:?}"
+        );
+        // Legacy `parse_catalog` auto-choice entry (`bundle: None`) still resolves `Pick::Recommended` to `Some(...)`.
+        let auto_entry = parse_catalog("").into_iter().next().unwrap();
+        assert!(auto_entry.bundle.is_none());
+        assert!(auto_entry.resolve_pick(crate::drafter::Pick::Recommended).is_some());
+        assert_eq!(auto_entry.resolve_pick(crate::drafter::Pick::Off), None);
+
+        let nemo = catalog.entries.iter().find(|e| e.bundle.as_ref().and_then(|b| b.model.as_deref()) == Some(crate::drafter::NEMOCHONK)).unwrap();
+        assert!(!nemo.dflash && !nemo.dflash_bundled);
+        assert_eq!(nemo.drafter(), Some(DrafterKind::Mtp));
+        assert_eq!(nemo.download(true, Some(DrafterKind::Mtp)), Some(60_252_853_984));
+        assert_eq!(nemo.download(true, None), Some(60_252_853_984 - 3_530_492_736));
+        let nemo_off = setup_arguments(nemo.bundle.as_ref(), Path::new("N"), Path::new("C"), None, true);
+        assert!(nemo_off.iter().any(|a| a == "--no-mtp") && !nemo_off.iter().any(|a| a == "--no-dflash"), "{nemo_off:?}");
     }
 }

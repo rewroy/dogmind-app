@@ -12,6 +12,11 @@ use std::path::{Path, PathBuf};
 const KEY: &str = "model_draft";
 const DRAFT_MAX_KEY: &str = "draft_max";
 
+/// Straydog model name for Muse-Glimmer-1.5-30B (ships with a prebuilt DFlash2 sidecar GGUF, no MTP).
+pub const MUSE_GLIMMER: &str = "Muse-Glimmer-1.5-30B";
+/// Straydog model name for NemoChonk-Nano-95B-A7B-Preview (ships with a prebuilt MTP sidecar GGUF, no DFlash2).
+pub const NEMOCHONK: &str = "NemoChonk-Nano-95B-A7B-Preview";
+
 /// Which drafter: each has a file of its own name, in a folder of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrafterKind {
@@ -47,11 +52,14 @@ impl DrafterKind {
         }
     }
 
-    /// Model-specific drafter filename (Qwen4-35B-A3B uses its own DFlash2 GGUF; DeepSeek-V4.1-Flash releases use `dspark-<model>-Q8_0.gguf`).
+    /// Model-specific drafter filename (Qwen4-35B-A3B uses its own DFlash2 GGUF; Muse-Glimmer uses its prebuilt DFlash2 GGUF;
+    /// NemoChonk uses its prebuilt MTP GGUF; DeepSeek-V4.1-Flash releases use `dspark-<model>-Q8_0.gguf`).
     pub fn file_name_for(self, model: Option<&str>) -> Cow<'static, str> {
         match self {
             DrafterKind::Dflash2 if model == Some("Qwen4-35B-A3B") => Cow::Borrowed("Qwen4-35B-A3B-DFlash2-Q8_0.gguf"),
+            DrafterKind::Dflash2 if model == Some(MUSE_GLIMMER) => Cow::Borrowed("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"),
             DrafterKind::Dflash2 => Cow::Borrowed("Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf"),
+            DrafterKind::Mtp if model == Some(NEMOCHONK) => Cow::Borrowed("mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"),
             DrafterKind::Mtp => Cow::Borrowed("Qwen3.8-Flash-Next-MTP-Q2_0.gguf"),
             DrafterKind::Dspark if model == Some("Inkling-2-Mini") => Cow::Borrowed("dspark-Inkling-2-Mini-Q8_0.gguf"),
             DrafterKind::Dspark if model == Some("DeepSeek-V4.1-Flash-1214") => Cow::Borrowed("dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"),
@@ -149,6 +157,75 @@ pub fn model_has_dspark(model: Option<&str>) -> bool {
     model.is_some_and(|name| name == "Inkling-2-Mini" || is_deepseek_v41_flash(name))
 }
 
+/// Whether `model` ships a prebuilt DFlash2 GGUF sidecar beside its bundle (on by default, opted out with `--no-dflash` / `draft_max = 0`).
+pub fn model_has_bundled_dflash(model: Option<&str>) -> bool {
+    model == Some(MUSE_GLIMMER)
+}
+
+/// Whether `model` ships a prebuilt MTP GGUF sidecar beside its bundle (on by default, opted out with `--no-mtp` / `draft_max = 0`).
+pub fn model_has_bundled_mtp(model: Option<&str>) -> bool {
+    model == Some(NEMOCHONK)
+}
+
+/// Whether `(model, kind)` is a prebuilt companion sidecar GGUF auto-discovered beside the bundle (DSpark, Muse-Glimmer DFlash2, or NemoChonk MTP).
+/// Unlike Qwen3.8/Qwen4's converted drafters, these are fetched by `straydog setup` and toggled via `draft_max = 0`.
+pub fn model_has_bundled_sidecar(model: Option<&str>, kind: DrafterKind) -> bool {
+    match kind {
+        DrafterKind::Dspark => model_has_dspark(model),
+        DrafterKind::Dflash2 => model_has_bundled_dflash(model),
+        DrafterKind::Mtp => model_has_bundled_mtp(model),
+    }
+}
+
+/// Directories Straydog searches for a prebuilt sidecar (`dflash` or `mtp`) beside a bundle: `root/<dir>`, `root/../<dir>`, `root`, `root/..`.
+fn sidecar_directories(installed: &Installed, subdir: &str) -> Vec<PathBuf> {
+    let root = if installed.model.is_file() {
+        installed.model.parent().map(Path::to_path_buf).unwrap_or_else(|| installed.model.clone())
+    } else {
+        installed.model.clone()
+    };
+    let parent = root.parent().map(Path::to_path_buf);
+    [
+        Some(root.join(subdir)),
+        parent.as_ref().map(|p| p.join(subdir)),
+        Some(root),
+        parent,
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Finds the exact pinned prebuilt sidecar drafter file beside `installed` (DSpark, Muse-Glimmer DFlash2, or NemoChonk MTP),
+/// matching Straydog's per-quantization manifest lookup so a file for another quantization is never mistaken as active.
+pub fn bundled_sidecar_file(installed: &Installed, kind: DrafterKind) -> Option<PathBuf> {
+    let model = installed.bundle.model.as_deref();
+    match kind {
+        DrafterKind::Dspark => dspark_file(installed),
+        DrafterKind::Dflash2 if model_has_bundled_dflash(model) => {
+            let exact_name = if installed.bundle.quant.eq_ignore_ascii_case("Q8_0") {
+                "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"
+            } else if installed.bundle.quant.eq_ignore_ascii_case("UD-Q4_K_XL") {
+                "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+            } else {
+                return None;
+            };
+            sidecar_directories(installed, "dflash")
+                .into_iter()
+                .map(|dir| dir.join(exact_name))
+                .find(|path| path.is_file())
+        }
+        DrafterKind::Mtp if model_has_bundled_mtp(model) => {
+            let exact_name = DrafterKind::Mtp.file_name_for(model);
+            sidecar_directories(installed, "mtp")
+                .into_iter()
+                .map(|dir| dir.join(exact_name.as_ref()))
+                .find(|path| path.is_file())
+        }
+        _ => None,
+    }
+}
+
 /// DSpark's file of the model set up, where the engine looks for it: the `dspark` folder in the bundle's folder or in the one above (`model` names the
 /// folder, or the first shard in it).
 pub fn dspark_file(installed: &Installed) -> Option<PathBuf> {
@@ -221,17 +298,16 @@ pub fn model_has_builtin_mtp(model: Option<&str>) -> bool {
     model == Some("Qwen4-35B-A3B")
 }
 
-fn has_builtin_mtp(config: &str) -> bool {
-    model_has_builtin_mtp(crate::vision::value_of(config, "model_name").as_deref())
-        || crate::vision::installed(config).is_some_and(|i| model_has_builtin_mtp(i.bundle.model.as_deref()))
-}
-
 /// Whether the engine drafts for the model set up in `config` unless its `draft_max = 0` says not to: a model whose own file holds its MTP layer,
-/// or one with DSpark beside its bundle.
+/// or one with a companion sidecar drafter beside its bundle (DSpark, Muse-Glimmer DFlash2, NemoChonk MTP).
 fn drafts_unless_told_not(config: &str) -> bool {
-    has_builtin_mtp(config)
-        || model_has_dspark(crate::vision::value_of(config, "model_name").as_deref())
-        || crate::vision::installed(config).is_some_and(|i| model_has_dspark(i.bundle.model.as_deref()))
+    let model_opt = crate::vision::value_of(config, "model_name");
+    let model = model_opt.as_deref();
+    let installed_model = crate::vision::installed(config).and_then(|i| i.bundle.model);
+    let check = |m: Option<&str>| {
+        model_has_builtin_mtp(m) || model_has_dspark(m) || model_has_bundled_dflash(m) || model_has_bundled_mtp(m)
+    };
+    check(model) || check(installed_model.as_deref())
 }
 
 /// The settings with `model_draft` put aside by a `#` (its value stays there to read). When `write_zero` is true
@@ -273,10 +349,16 @@ pub fn turn_on(config_file: &Path, directory: &Path, kind: DrafterKind) -> Resul
     if kind == DrafterKind::Dspark {
         return turn_on_dspark(config_file);
     }
+    let config = std::fs::read_to_string(config_file).map_err(|error| format!("{}: {error}", config_file.display()))?;
+    // Bundled sidecars (Muse-Glimmer DFlash2, NemoChonk MTP) are also auto-discovered beside the bundle: removing `draft_max = 0` re-enables them.
+    let model = crate::vision::value_of(&config, "model_name")
+        .or_else(|| crate::vision::installed(&config).and_then(|i| i.bundle.model));
+    if model_has_bundled_sidecar(model.as_deref(), kind) {
+        return turn_on_dspark(config_file);
+    }
     if !has_drafter(directory, kind) {
         return Err(tf("The faster-writing data is not in {0}.", &[&directory.display()]));
     }
-    let config = std::fs::read_to_string(config_file).map_err(|error| format!("{}: {error}", config_file.display()))?;
     let written = with_drafter(&config, directory).ok_or_else(|| t("No model is set up here.").to_string())?;
     if written.trim_end() == config.trim_end() {
         return Ok(false);
@@ -366,10 +448,12 @@ pub fn keep(config_file: &Path, before: &Installed) -> Result<bool, String> {
     }
 }
 
-/// Where DFlash2 goes for the model whose settings a setup has just written, when it is the model DFlash2 is made for; none for another model, or where there are no settings.
+/// Where DFlash2 goes for the model whose settings a setup has just written, when it is a model whose DFlash2 is fetched via `fetch-dflash` (Qwen3.8 / Qwen4);
+/// none for bundled-sidecar models like Muse-Glimmer (whose `setup` fetches DFlash2 directly), another model, or where there are no settings.
 pub fn dflash2_after_setup(config_file: &Path) -> Option<PathBuf> {
     let installed = crate::vision::installed(&std::fs::read_to_string(config_file).ok()?)?;
-    installed.bundle.has_dflash2().then(|| directory(&installed, DrafterKind::Dflash2))
+    (installed.bundle.has_dflash2() && !model_has_bundled_dflash(installed.bundle.model.as_deref()))
+        .then(|| directory(&installed, DrafterKind::Dflash2))
 }
 
 #[cfg(test)]
@@ -706,5 +790,55 @@ mod tests {
         std::fs::write(folder.join(DrafterKind::Dflash2.file_name_for(Some("Qwen4-35B-A3B")).as_ref()), b"x").unwrap();
         assert!(has_drafter_for(&folder, DrafterKind::Dflash2, Some("Qwen4-35B-A3B")));
         assert!(has_drafter(&folder, DrafterKind::Dflash2));
+    }
+
+    #[test]
+    fn muse_glimmer_dflash_and_nemochonk_mtp_sidecars_detect_and_toggle_via_draft_max_zero() {
+        let dir = crate::in_container::tempdir().unwrap();
+        // Muse-Glimmer-1.5-30B: prebuilt DFlash2 GGUF beside the bundle (or in dflash/), no MTP
+        let muse_dir = dir.path().join("Muse-Glimmer-1.5-30B").join("UD-Q4_K_XL");
+        std::fs::create_dir_all(&muse_dir).unwrap();
+        let muse_cfg = dir.path().join("muse.toml");
+        std::fs::write(
+            &muse_cfg,
+            format!("model = '{}'\nmodel_name = \"{MUSE_GLIMMER}\"\nprovider = \"Unsloth\"\nquant = \"UD-Q4_K_XL\"\n", muse_dir.display()),
+        )
+        .unwrap();
+        let read_muse = || crate::vision::installed(&std::fs::read_to_string(&muse_cfg).unwrap()).unwrap();
+        assert_eq!(read_muse().drafter_kind(), None, "no sidecar file yet");
+        // A Q8_0 DFlash2 file beside UD-Q4_K_XL is NOT matched (engine pins per-quant filename).
+        std::fs::write(muse_dir.join("dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"), b"x").unwrap();
+        assert_eq!(bundled_sidecar_file(&read_muse(), DrafterKind::Dflash2), None, "wrong quant sidecar must not match");
+        let muse_dflash = muse_dir.join("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf");
+        std::fs::write(&muse_dflash, b"x").unwrap();
+        assert_eq!(bundled_sidecar_file(&read_muse(), DrafterKind::Dflash2), Some(muse_dflash.clone()));
+        assert_eq!(read_muse().drafter_kind(), Some(DrafterKind::Dflash2));
+        assert_eq!(dflash2_after_setup(&muse_cfg), None, "Muse fetches DFlash2 in setup, not fetch-dflash");
+        assert_eq!(turn_off(&muse_cfg), Ok(true));
+        assert!(std::fs::read_to_string(&muse_cfg).unwrap().contains("draft_max = 0"));
+        assert_eq!(read_muse().drafter_kind(), None);
+        assert_eq!(turn_on(&muse_cfg, &muse_dir, DrafterKind::Dflash2), Ok(true));
+        assert_eq!(read_muse().drafter_kind(), Some(DrafterKind::Dflash2));
+
+        // NemoChonk-Nano-95B-A7B-Preview: prebuilt MTP GGUF in mtp/ or beside bundle, no DFlash2
+        let nemo_dir = dir.path().join("NemoChonk-Nano-95B-A7B-Preview").join("UD-Q4_K_XL");
+        std::fs::create_dir_all(nemo_dir.join("mtp")).unwrap();
+        let nemo_cfg = dir.path().join("nemo.toml");
+        std::fs::write(
+            &nemo_cfg,
+            format!("model = '{}'\nmodel_name = \"{NEMOCHONK}\"\nprovider = \"Unsloth\"\nquant = \"UD-Q4_K_XL\"\n", nemo_dir.display()),
+        )
+        .unwrap();
+        let read_nemo = || crate::vision::installed(&std::fs::read_to_string(&nemo_cfg).unwrap()).unwrap();
+        assert_eq!(read_nemo().drafter_kind(), None);
+        let nemo_mtp = nemo_dir.join("mtp").join("mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf");
+        std::fs::write(&nemo_mtp, b"x").unwrap();
+        assert_eq!(bundled_sidecar_file(&read_nemo(), DrafterKind::Mtp), Some(nemo_mtp));
+        assert_eq!(read_nemo().drafter_kind(), Some(DrafterKind::Mtp));
+        assert_eq!(turn_off(&nemo_cfg), Ok(true));
+        assert!(std::fs::read_to_string(&nemo_cfg).unwrap().contains("draft_max = 0"));
+        assert_eq!(read_nemo().drafter_kind(), None);
+        assert_eq!(turn_on(&nemo_cfg, &nemo_dir, DrafterKind::Mtp), Ok(true));
+        assert_eq!(read_nemo().drafter_kind(), Some(DrafterKind::Mtp));
     }
 }
