@@ -332,6 +332,8 @@ const ID_VISION: isize = 9903;
 const ID_VISION_DELETE: isize = 9904;
 const ID_ABOUT_REPORT: isize = 9919;
 const ID_DRAFTER_SEGMENT: isize = 9916; // ..+ 3
+const ID_EXPERT_KEEP_SEGMENT: isize = 9920; // ..+ 4
+const ID_PARALLEL_SEGMENT: isize = 9924; // ..+ 4
 const ID_VISION_OFFER: isize = 9905;
 const ID_UPDATE_OFFER: isize = 9906;
 const ID_RELEASE_OFFER: isize = 9907;
@@ -365,7 +367,6 @@ const TIMER_UPDATE: usize = 8;
 /// Whether it is time to ask GitHub for a newer release: the first time a little after the start, then once an hour (it asks only when six hours have gone by since the last
 /// answer; and when the window comes back from the tray, an hour: Self::tray_open).
 const TIMER_RELEASES: usize = 9;
-const TIMER_SKILL_SCROLL: usize = 10;
 /// While an MCP server the Tools page lists is starting: the page follows it until it is up.
 const TIMER_MCP: usize = 31;
 const FIRST_RELEASE_LOOK_MS: u32 = 30_000;
@@ -417,10 +418,6 @@ const SCROLL_UP_TAKES: std::time::Duration = std::time::Duration::from_millis(50
 const FOLLOW_TIME: f32 = 0.2;
 /// The slowest a following view moves, in pixels a second at 96 dpi: it arrives, rather than creeping for ever.
 const FOLLOW_LEAST: i32 = 30;
-/// How quickly the view covers what the wheel has asked for: in this many seconds, all but a third of it.
-const WHEEL_TIME: f32 = 0.045;
-/// The slowest it goes, in pixels a second at 96 dpi.
-const WHEEL_LEAST: i32 = 180;
 
 /// What the frames of an answer coming in are asked for with, and what keeps them from piling up on a busy window.
 struct FrameClock {
@@ -541,15 +538,6 @@ unsafe fn wheel_lines() -> u32 {
 fn wheel_distance(lines: u32, three: i32, page: i32) -> i32 {
     let most = (page * 9 / 10).max(1);
     if lines == u32::MAX { most } else { (i64::from(three) * i64::from(lines) / 3).min(i64::from(most)) as i32 }
-}
-
-/// One frame of a view the wheel moves: the whole pixels of the `left` it has to go, up or down, and the part of a pixel carried to the next frame.
-/// Fastest at once and slower as it arrives, so that the page answers the finger with the first frame.
-fn wheel_step(left: i32, carried: f32, seconds: f32, least: f32) -> (i32, f32) {
-    let distance = left.abs() as f32;
-    let reach = (distance * (1.0 - (-seconds / WHEEL_TIME).exp())).max(least * seconds) + carried;
-    let step = (reach as i32).min(left.abs());
-    (step * left.signum(), if step == left.abs() { 0.0 } else { reach - step as f32 })
 }
 
 // Menu ids.
@@ -2258,12 +2246,6 @@ enum PanelTab {
     Right(RightView),
 }
 
-struct SkillScroll {
-    from: i32,
-    to: i32,
-    began: std::time::Instant,
-}
-
 struct App {
     window: HWND,
     folder: PathBuf,
@@ -2450,7 +2432,6 @@ struct App {
     /// A switch for each skill found, made when the Skills page first needs it.
     skill_toggles: Vec<HWND>,
     skill_toggle_areas: Vec<(HWND, RECT)>,
-    skill_scroll: Option<SkillScroll>,
     /// What the model keeps between sessions, as the Memory page last read it, and a button to take out each.
     memory_notes: Vec<(&'static str, String)>,
     memory_remove: Vec<HWND>,
@@ -2695,6 +2676,10 @@ struct App {
     kind_chip: HWND,
     /// The faster-writing data: none, MTP's, or the one recommended (DFlash2, where this Straydog fetches it), side by side (`drafter::Pick::ALL`).
     drafter_segments: [HWND; 3],
+    /// Routed-expert pruning count (`--expert-keep`): "All" + model-specific presets (Qwen3.8 / DeepSeek-V4.1-Flash-1214).
+    expert_keep_segments: [HWND; 4],
+    /// Concurrent request slots (`--parallel`): Auto, 1, 2, 4.
+    parallel_segments: [HWND; 4],
     /// Speed first for a PC short of memory: the engine's next start leaves the CPU's low-weight routes out.
     speed_chip: HWND,
     /// Whether the model reads pictures: a switch in a dialog, a choice on the first screens.
@@ -2724,6 +2709,8 @@ struct App {
     drafter_restart_waits: bool,
     /// The model set up as it was before a setup of its vision file, which rewrites the settings: a DFlash2 drafter they named is put back when it ends (`drafter::keep`).
     drafter_kept: Option<crate::vision::Installed>,
+    /// Whether a full model setup asked for a drafter (`Some(true)` clears any stale `draft_max = 0` from an earlier model; `Some(false)` ensures `draft_max = 0` for sidecar/built-in drafter models).
+    setup_drafter_wanted: Option<bool>,
     // State.
     pending: Option<Approval>,
     tools_running: HashMap<String, (String, String)>,
@@ -2865,11 +2852,6 @@ struct App {
     follow_end: bool,
     /// What a fine wheel has sent the transcript that has not added up to a pixel yet, in 120ths.
     wheel_rest: i32,
-    /// How far the wheel has the transcript still to go, in pixels, the part of a pixel not moved yet, and whether it was a fine one (a touchpad's),
-    /// which sends every step of its own glide.
-    wheel_left: i32,
-    wheel_carried: f32,
-    wheel_fine: bool,
     /// When the person last did.
     scrolled_up_at: Option<std::time::Instant>,
     line_start: bool,
@@ -3144,6 +3126,7 @@ fn mcp_state_words(name: &str, state: Option<&dogmind_agent::mcp::State>) -> Str
         Some(dogmind_agent::mcp::State::Up(1)) => t("1 tool").to_string(),
         Some(dogmind_agent::mcp::State::Up(tools)) => tf("{0} tools", &[tools]),
         Some(dogmind_agent::mcp::State::Disconnected) => tf("Disconnected. Use /mcp import {0} to reconnect.", &[&name]),
+        Some(dogmind_agent::mcp::State::AppClosed(address)) => tf("Its app is not connected ({0}). Open the app and turn its connection on.", &[address]),
         Some(dogmind_agent::mcp::State::Failed(why)) => tf("Did not start: {0}. To retry, open this server in Settings > Tools and choose Save.", &[&mcp_why(why)]),
         _ => t("Starting…").to_string(),
     }
@@ -3763,8 +3746,10 @@ impl App {
         // What the services ask to have drawn meanwhile is all of the paragraph the words go into, pages of it in a long answer, and all of the
         // view for the scroll to the caret and back: drawn again with each insertion, a maximized window spent most of its time on it. Where only
         // the end has changed, that is what is drawn (below). (Kept as it is where the window was not drawing before: what it missed is drawn then.)
-        let (missed, drawing) = (crate::textview::missed(edit), IsWindowVisible(edit) != 0);
+        let drawing = IsWindowVisible(edit) != 0;
         redraw(edit, false);
+        // (what waited to be drawn when it stopped is in this, and is drawn too: all of the view, where a bar above it has just moved it)
+        let missed = crate::textview::missed(edit);
         hold_layout(self.transcript_document, true);
         SendMessageW(edit, EM_SETSEL, usize::MAX, -1);
         insert(edit);
@@ -7706,6 +7691,16 @@ impl App {
         for segment in self.drafter_choices() {
             show(segment, drafter_row);
         }
+        let expert_keep_row = self.panel == Panel::Models && !refused && self.expert_keep_row_shown();
+        for segment in self.expert_keep_segments {
+            show(segment, false);
+        }
+        for segment in self.expert_keep_choices() {
+            show(segment, expert_keep_row);
+        }
+        for segment in self.parallel_segments {
+            show(segment, self.panel == Panel::Models && !refused);
+        }
         show(self.vram_slider, self.panel == Panel::Models && !refused);
         show(self.context_slider, self.panel == Panel::Models && !refused);
         show(self.speed_chip, self.panel == Panel::Models && !refused);
@@ -7791,6 +7786,8 @@ impl App {
                 names.push(t("Graphics memory limit (GB)"));
                 names.push(t("Longest conversation (tokens)"));
                 names.push(t("Faster-writing data (5 GB)"));
+                names.push(t("Experts kept"));
+                names.push(t("Concurrent requests"));
             }
             if self.panel == Panel::Models {
                 let about = self.about_this_pc();
@@ -7808,7 +7805,7 @@ impl App {
             let widths: Vec<i32> = (0..button_count).map(|at| (text_width(self.fonts.strong, &get_text(self.buttons[at])) + s(ds::size::BUTTON_PADDING)).max(s(96))).collect();
             let places = wrap_row(&widths, s(ds::space::S), column);
             let button_rows = places.last().map_or(1, |(row, _)| row + 1);
-            let below = field_count as i32 * (row + s(ds::space::S) + label_row) + if self.panel == Panel::Models { 2 * (row + s(30) + label_row) + s(ds::size::LINK) + s(ds::size::TEXT_LINE) } else { 0 } + button_rows * s(ds::size::HEAD) + s(70);
+            let below = field_count as i32 * (row + s(ds::space::S) + label_row) + if self.panel == Panel::Models { 4 * (row + s(30) + label_row) + s(ds::size::LINK) + s(ds::size::TEXT_LINE) } else { 0 } + button_rows * s(ds::size::HEAD) + s(70);
             if has_list {
                 // (what the window does not have, scrolling does)
                 let list_height = if self.panel == Panel::Setup { self.list_rows.len() as i32 * s(47) + s(ds::space::M) } else { (height - top - self.panel_scroll - below - s(ds::space::L)).max(s(100)) };
@@ -7850,6 +7847,20 @@ impl App {
                     place_segments(self.fonts.body, self.dpi, frame, &self.drafter_choices());
                     top += row + s(ds::space::XS);
                 }
+                if self.expert_keep_row_shown() {
+                    shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: self.expert_keep_row(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
+                    top += label_row;
+                    let frame = rect(field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
+                    shapes.push(Shape::Round { area: frame, radius: s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(theme::line()) });
+                    place_segments(self.fonts.body, self.dpi, frame, &self.expert_keep_choices());
+                    top += row + s(ds::space::XS);
+                }
+                shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: self.parallel_row(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
+                top += label_row;
+                let parallel_frame = rect(field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
+                shapes.push(Shape::Round { area: parallel_frame, radius: s(ds::radius::CONTROL), fill: Some(theme::surface()), border: Some(theme::line()) });
+                place_segments(self.fonts.body, self.dpi, parallel_frame, &self.parallel_segments);
+                top += row + s(ds::space::XS);
                 shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: t("Speed first (for a PC short of memory)").into(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
                 top += label_row;
                 place(self.speed_chip, field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
@@ -7921,6 +7932,8 @@ impl App {
     fn shared_controls(&self) -> Vec<HWND> {
         let mut all = vec![self.list, self.doc, self.kind_chip, self.speed_chip, self.vision_chip, self.licence_link, self.toggle_display, self.provider_up, self.provider_down, self.vram_slider, self.context_slider];
         all.extend(self.drafter_segments);
+        all.extend(self.expert_keep_segments);
+        all.extend(self.parallel_segments);
         all.extend(self.fields);
         all.extend(self.buttons);
         all
@@ -8359,6 +8372,10 @@ impl App {
                 if self.drafter_row_shown() {
                     chosen.segments(&self.drafter_row(), &self.drafter_choices());
                 }
+                if self.expert_keep_row_shown() {
+                    chosen.segments(&self.expert_keep_row(), &self.expert_keep_choices());
+                }
+                chosen.segments(&self.parallel_row(), &self.parallel_segments);
                 chosen.toggle(t("Speed first (for a PC short of memory)"), self.speed_chip);
                 if let Some(words) = self.vision_row() {
                     chosen.toggle(&words, self.vision_chip);
@@ -8918,6 +8935,8 @@ impl App {
         self.update_licence_link();
         self.update_vision_chip();
         self.update_drafter_segments();
+        self.update_expert_keep_segments();
+        self.update_parallel_segments();
         if self.panel_log == t("Asking Straydog...") {
             self.panel_log.clear();
         }
@@ -9778,7 +9797,6 @@ impl App {
 
     /// The view to a turn: its message near the top, as far as the conversation goes.
     unsafe fn jump_to_turn(&mut self, at: usize) {
-        self.stop_wheel();
         let Some(turn) = self.rail_turns.get(at) else { return };
         let edit = self.transcript;
         let mut point = POINT { x: 0, y: 0 };
@@ -9849,7 +9867,6 @@ impl App {
 
     /// Dragging: the view follows the pointer.
     unsafe fn drag_thumb(&mut self, y: i32, grab: i32) {
-        self.stop_wheel();
         let bar = self.transcript_bar();
         let strip = self.thumb_strip();
         let (range, page) = (bar.nMax - bar.nMin + 1, bar.nPage as i32);
@@ -10028,7 +10045,6 @@ impl App {
         EnableWindow(self.buttons[1], 1);
         self.panel_log.clear();
         self.panel_problem = false;
-        self.stop_skill_scroll();
         self.panel_scroll = 0;
         self.machine_line.clear();
         self.refusal = None;
@@ -10427,6 +10443,8 @@ impl App {
                 self.context_steps = self.settings.context.map_or(0, |tokens| (tokens / 1024) as i32);
                 self.context_max_steps = 256;
                 self.update_drafter_segments();
+                self.update_expert_keep_segments();
+                self.update_parallel_segments();
                 self.update_speed_chip();
                 self.update_vision_chip();
                 set_text(self.vision_delete, t("Delete"));
@@ -12675,15 +12693,124 @@ impl App {
         !self.drafter_entry().is_some_and(|entry| entry.download_bytes.is_some() && entry.drafter().is_none())
     }
 
-    /// The choices the row offers, left to right: none and MTP's always, and DFlash2 where this Straydog fetches it for the model, or where the settings name it already.
+    /// The choices the row offers, left to right:
+    /// - DSpark models (DeepSeek-V4.1, Inkling) and bundled-DFlash2 models (Muse-Glimmer): `[None, Recommended]` (no MTP)
+    /// - Models with both MTP and DFlash2 (Qwen3.8, Qwen4): `[None, MTP, DFlash2 (recommended)]`
+    /// - MTP-only models (NemoChonk): `[None, MTP]`
     fn drafter_choices(&self) -> Vec<HWND> {
-        // (a model with DSpark beside its bundle has no MTP drafter to offer: none, or DSpark)
-        if self.dspark_row() {
+        if self.dspark_row() || self.bundled_dflash_row() {
             return vec![self.drafter_segments[0], self.drafter_segments[2]];
         }
         let dflash2 = Some(drafter::DrafterKind::Dflash2);
         let offered = self.drafter_entry().and_then(CatalogEntry::drafter) == dflash2 || self.drafter_selected() == dflash2;
         self.drafter_segments[..if offered { 3 } else { 2 }].to_vec()
+    }
+
+    /// Whether the row is about a model whose bundled drafter is DFlash2 with no MTP option (Muse-Glimmer-1.5-30B).
+    fn bundled_dflash_row(&self) -> bool {
+        let model = self.drafter_entry().and_then(|entry| entry.bundle.as_ref()).and_then(|bundle| bundle.model.as_deref());
+        drafter::model_has_bundled_dflash(model)
+    }
+
+    /// Model name currently targeted by the Models panel (installed model when inspecting it, else the selected catalog row).
+    fn expert_keep_model(&self) -> Option<&str> {
+        self.drafter_entry().and_then(|entry| entry.bundle.as_ref()).and_then(|bundle| bundle.model.as_deref())
+    }
+
+    /// Presets for `--expert-keep` on the currently targeted model (empty when the model does not support `--expert-keep`).
+    fn expert_keep_presets(&self) -> &'static [u32] {
+        engine::expert_keep_presets(self.expert_keep_model())
+    }
+
+    fn expert_keep_row_shown(&self) -> bool {
+        if self.expert_keep_presets().is_empty() {
+            return false;
+        }
+        engine::find(&self.settings)
+            .is_none_or(|exe| engine::server_supports_expert_keep(&exe, self.expert_keep_model()))
+    }
+
+    fn expert_keep_choices(&self) -> Vec<HWND> {
+        self.expert_keep_segments[..1 + self.expert_keep_presets().len()].to_vec()
+    }
+
+    fn expert_keep_row(&self) -> String {
+        let model = self.expert_keep_model();
+        let presets = self.expert_keep_presets();
+        match engine::effective_expert_keep(self.settings.expert_keep_for(model), model) {
+            Some(n) if !presets.contains(&n) => tf("Experts kept ({0})", &[&n]),
+            _ => t("Experts kept").to_string(),
+        }
+    }
+
+    unsafe fn update_expert_keep_segments(&self) {
+        let model = self.expert_keep_model();
+        let presets = self.expert_keep_presets();
+        let effective = engine::effective_expert_keep(self.settings.expert_keep_for(model), model);
+        let tip = t("Leaves out rarely used experts to save graphics memory and read prompts faster; answers may change slightly. Takes effect when the engine starts again.");
+        set_text(self.expert_keep_segments[0], t("All"));
+        set_button_style(self.expert_keep_segments[0], if effective.is_none() { ButtonKind::SegmentOn } else { ButtonKind::Segment }, theme::surface());
+        self.tip(self.expert_keep_segments[0], tip);
+        for (idx, segment) in self.expert_keep_segments[1..].iter().enumerate() {
+            if let Some(&preset) = presets.get(idx) {
+                set_text(*segment, &preset.to_string());
+                set_button_style(*segment, if effective == Some(preset) { ButtonKind::SegmentOn } else { ButtonKind::Segment }, theme::surface());
+                self.tip(*segment, tip);
+            } else {
+                set_text(*segment, "");
+                set_button_style(*segment, ButtonKind::Segment, theme::surface());
+            }
+        }
+    }
+
+    unsafe fn expert_keep_chosen(&mut self, index: usize) {
+        let Some(model) = self.expert_keep_model().map(str::to_string) else { return };
+        let presets = engine::expert_keep_presets(Some(&model));
+        let keep = if index == 0 { None } else { presets.get(index - 1).copied() };
+        self.settings.set_expert_keep_for(&model, keep);
+        self.save();
+        self.update_expert_keep_segments();
+        self.layout();
+    }
+
+    fn parallel_row(&self) -> String {
+        let embedded = self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded);
+        let active_slots = embedded
+            .then(|| self.server_info.as_ref().map(|info| info.total_slots))
+            .flatten()
+            .filter(|&slots| slots > 0);
+        match engine::valid_parallel(self.settings.parallel.as_deref()).as_deref() {
+            Some(v) if !matches!(v, "auto" | "1" | "2" | "4") => tf("Concurrent requests ({0})", &[&v]),
+            _ => match active_slots {
+                Some(slots) if slots > 1 => tf("Concurrent requests ({0} active)", &[&slots]),
+                _ => t("Concurrent requests").to_string(),
+            },
+        }
+    }
+
+    unsafe fn update_parallel_segments(&self) {
+        let current = engine::valid_parallel(self.settings.parallel.as_deref());
+        let selected: Option<usize> = match current.as_deref() {
+            None | Some("auto") => Some(0),
+            Some("1") => Some(1),
+            Some("2") => Some(2),
+            Some("4") => Some(3),
+            Some(_) => None,
+        };
+        let tip = t("Concurrent request slots (Auto adapts to free graphics memory; fixed counts may split conversation length or fall back to 1 when memory is tight). Takes effect when the engine starts again.");
+        for ((idx, segment), label) in self.parallel_segments.iter().enumerate().zip([t("Auto"), "1", "2", "4"]) {
+            set_text(*segment, label);
+            set_button_style(*segment, if selected == Some(idx) { ButtonKind::SegmentOn } else { ButtonKind::Segment }, theme::surface());
+            self.tip(*segment, tip);
+        }
+    }
+
+    unsafe fn parallel_chosen(&mut self, index: usize) {
+        const CHOICES: [Option<&str>; 4] = [None, Some("1"), Some("2"), Some("4")];
+        self.settings.parallel = CHOICES.get(index).copied().flatten().map(str::to_string);
+        self.save();
+        self.update_parallel_segments();
+        self.layout();
     }
 
     /// Whether this PC's own engine, running the model set up, said it left its DSpark drafter out (`ServerInfo::dspark_placed`).
@@ -12705,7 +12832,7 @@ impl App {
         }
         match self.drafter_for_installed() {
             Some(installed) => installed.drafter_kind(),
-            None => self.drafter_pick.drafter(self.chosen_entry().and_then(CatalogEntry::drafter)),
+            None => self.chosen_entry().and_then(|entry| entry.resolve_pick(self.drafter_pick)),
         }
     }
 
@@ -12720,7 +12847,10 @@ impl App {
         match self.drafter_selected() {
             Some(drafter::DrafterKind::Dflash2) => tf("Faster-writing data ({0})", &[&engine::gb_file(self.dflash2_bytes())]),
             Some(drafter::DrafterKind::Mtp) if self.drafter_entry().is_some_and(|entry| entry.mtp_in_model) => t("Faster-writing data (built in)").to_string(),
-            Some(drafter::DrafterKind::Mtp) => t("Faster-writing data (5 GB)").to_string(),
+            Some(drafter::DrafterKind::Mtp) => match self.drafter_entry().and_then(|entry| entry.drafter_bytes) {
+                Some(bytes) => tf("Faster-writing data ({0})", &[&engine::gb_file(bytes)]),
+                None => t("Faster-writing data (5 GB)").to_string(),
+            },
             // (the engine that runs it said it left DSpark out, as a partly resident Inkling-2-Mini does: chosen, it is not drafting)
             Some(drafter::DrafterKind::Dspark) if self.dspark_left_out() => match self.drafter_entry().and_then(|entry| entry.dspark_bytes) {
                 Some(bytes) => tf("Faster-writing data ({0}, not used on this PC)", &[&engine::gb_file(bytes)]),
@@ -12747,7 +12877,7 @@ impl App {
     fn drafter_for_setup(&self, entry: &CatalogEntry) -> Option<drafter::DrafterKind> {
         match self.drafter_for_installed() {
             Some(installed) => installed.drafter_kind(),
-            None => self.drafter_pick.drafter(entry.drafter()),
+            None => entry.resolve_pick(self.drafter_pick),
         }
     }
 
@@ -12793,10 +12923,10 @@ impl App {
             }
             return;
         }
-        // (DSpark lies beside the bundle: the settings' draft_max = 0 goes where its file is there, and where it is not, a setup of the bundle again gets it
-        // first, which reads none of the shards of a bundle read on demand)
-        if kind == drafter::DrafterKind::Dspark {
-            if drafter::dspark_file(&installed).is_some() {
+        // Bundled companion sidecar drafters (DSpark on DeepSeek/Inkling, prebuilt DFlash2 on Muse-Glimmer, prebuilt MTP on NemoChonk):
+        // removing `draft_max = 0` re-enables them when the file is already beside the bundle; otherwise `setup --force` fetches only the missing sidecar.
+        if drafter::model_has_bundled_sidecar(installed.bundle.model.as_deref(), kind) {
+            if drafter::bundled_sidecar_file(&installed, kind).is_some() {
                 match drafter::turn_on_dspark(&engine::config_path(&self.folder)) {
                     Ok(_) => {
                         self.update_drafter_segments();
@@ -12806,7 +12936,7 @@ impl App {
                     Err(error) => if self.panel == Panel::Chat { self.say(&error) } else { self.problem_in_panel(&error) },
                 }
             } else {
-                self.start_dspark_setup(&installed);
+                self.start_bundled_drafter_setup(&installed, kind);
             }
             return;
         }
@@ -12836,16 +12966,14 @@ impl App {
         }
     }
 
-    /// DSpark for the model set up, whose file is not there: a setup of its bundle again, which reads none of its shards and fetches only what is missing, while
-    /// the engine goes on with what it has (`--force`: the VRAM the running engine holds is not free for setup to count). Its end takes the settings'
-    /// `draft_max = 0` away (`drafter::turn_on`).
-    unsafe fn start_dspark_setup(&mut self, installed: &crate::vision::Installed) {
+    /// Companion sidecar drafter (DSpark, Muse-Glimmer DFlash2, NemoChonk MTP) for an installed model whose file is missing:
+    /// runs `setup --force` so Straydog downloads the missing sidecar (re-verifying existing files as needed), then `Note::SetupDone` clears `draft_max = 0`.
+    unsafe fn start_bundled_drafter_setup(&mut self, installed: &crate::vision::Installed, kind: drafter::DrafterKind) {
         let Some(straydog) = engine::find(&self.settings) else {
             let words = engine::not_found_words();
             if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
             return;
         };
-        let kind = drafter::DrafterKind::Dspark;
         let mut args = engine::setup_arguments(Some(&installed.bundle), &installed.model, &engine::config_path(&self.folder), Some(kind), self.vision_is_on());
         if engine::setup_can_force(&straydog) {
             args.push("--force".into());
@@ -12890,8 +13018,12 @@ impl App {
         match drafter::turn_off(&engine::config_path(&self.folder)) {
             Ok(_) => {
                 let folder = installed.drafter.clone().unwrap_or_else(|| {
-                    if let Some(dspark) = drafter::dspark_file(installed).and_then(|file| file.parent().map(Path::to_path_buf)) {
-                        dspark
+                    if let Some(sidecar) = [drafter::DrafterKind::Dspark, drafter::DrafterKind::Dflash2, drafter::DrafterKind::Mtp]
+                        .into_iter()
+                        .find_map(|kind| drafter::bundled_sidecar_file(installed, kind))
+                        .and_then(|file| file.parent().map(Path::to_path_buf))
+                    {
+                        sidecar
                     } else if drafter::model_has_builtin_mtp(installed.bundle.model.as_deref()) {
                         installed.model.clone()
                     } else {
@@ -14212,7 +14344,7 @@ impl App {
             self.mcp_page_states = states;
             self.layout();
         }
-        if self.panel != Panel::Tools || !self.mcp_page_states.iter().any(|(_, state)| matches!(state, dogmind_agent::mcp::State::Up(_) | dogmind_agent::mcp::State::Starting)) {
+        if self.panel != Panel::Tools || !self.mcp_page_states.iter().any(|(_, state)| matches!(state, dogmind_agent::mcp::State::Up(_) | dogmind_agent::mcp::State::AppClosed(_) | dogmind_agent::mcp::State::Starting)) {
             KillTimer(self.window, TIMER_MCP);
         }
     }
@@ -14348,7 +14480,6 @@ impl App {
     /// The same, to a place. A dialog's page is laid out again alone: the window behind it does not change as it scrolls, and laying all of
     /// it out again for every notch of the wheel made the page slow to follow.
     unsafe fn scroll_panel_to(&mut self, to: i32) {
-        self.stop_skill_scroll();
         self.move_panel_scroll(to);
     }
 
@@ -14391,42 +14522,6 @@ impl App {
         }
         // Paint while the pointer is still moving, including the child controls at their new positions.
         RedrawWindow(self.pane, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-    }
-
-    unsafe fn wheel_skill_scroll(&mut self, by: i32) {
-        if self.pane_thumb_grab.is_some() || by == 0 {
-            return;
-        }
-        let most = (self.panel_extent - self.panel_view()).max(0);
-        let to = (self.skill_scroll.as_ref().map_or(self.panel_scroll, |scroll| scroll.to) + by).clamp(0, most);
-        if to == self.panel_scroll {
-            self.stop_skill_scroll();
-            return;
-        }
-        let mut animate = 1i32;
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, std::ptr::addr_of_mut!(animate).cast(), 0);
-        if animate == 0 || (self.skill_scroll.is_none() && SetTimer(self.window, TIMER_SKILL_SCROLL, 16, None) == 0) {
-            self.scroll_panel_to(to);
-            return;
-        }
-        self.skill_scroll = Some(SkillScroll { from: self.panel_scroll, to, began: std::time::Instant::now() });
-    }
-
-    unsafe fn tick_skill_scroll(&mut self) {
-        let Some(scroll) = &self.skill_scroll else { return };
-        let elapsed = (scroll.began.elapsed().as_secs_f64() / 0.12).min(1.0);
-        let step = 1.0 - (1.0 - elapsed).powi(3);
-        let to = scroll.from + (f64::from(scroll.to - scroll.from) * step).round() as i32;
-        self.move_panel_scroll(to);
-        if elapsed == 1.0 {
-            self.stop_skill_scroll();
-        }
-    }
-
-    unsafe fn stop_skill_scroll(&mut self) {
-        if self.skill_scroll.take().is_some() {
-            KillTimer(self.window, TIMER_SKILL_SCROLL);
-        }
     }
 
     /// The page where its thumb, held this far from its top, is at the pointer.
@@ -15371,12 +15466,7 @@ impl App {
         if trace.is_some() {
             SendMessageW(self.transcript, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(view.0) as LPARAM);
         }
-        // (a view that follows the end is not the wheel's any more)
-        if self.follow_end {
-            self.stop_wheel();
-        }
-        let turned = self.scroll_with_wheel(self.frame_at.elapsed().as_secs_f32().min(0.05));
-        let settled = self.scroll_toward_end() && turned;
+        let settled = self.scroll_toward_end();
         if let Some(trace) = &mut trace {
             SendMessageW(self.transcript, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(view.1) as LPARAM);
             trace.part(1);
@@ -15429,7 +15519,6 @@ impl App {
 
     /// The view at the end, at once, however much has just gone in below it.
     unsafe fn view_to_end(&mut self) {
-        self.stop_wheel();
         let behind = self.behind_the_end();
         if behind > 0 {
             let mut position = POINT { x: 0, y: 0 };
@@ -15438,51 +15527,6 @@ impl App {
             SendMessageW(self.transcript, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
         }
         self.place_thumb();
-    }
-
-    /// The wheel has turned by as many pixels of the transcript: its frames take the view there.
-    unsafe fn turn_wheel(&mut self, pixels: i32, fine: bool) {
-        if pixels == 0 {
-            return;
-        }
-        // (turned back, it goes back from where the view is, and not once it has been where it was going)
-        if (self.wheel_left > 0) != (pixels > 0) {
-            self.stop_wheel();
-        }
-        self.wheel_left += pixels;
-        self.wheel_fine = fine;
-        // (with Windows's animations off too, as the view that follows an answer: it is the page under the finger, and a leap of a notch loses the line being read)
-        self.want_frames();
-    }
-
-    /// What the wheel had still to go is not gone: something else says where the view is now.
-    fn stop_wheel(&mut self) {
-        (self.wheel_left, self.wheel_carried) = (0, 0.0);
-    }
-
-    /// A frame of `seconds` of the wheel's scrolling. True once the view is where it was to be.
-    unsafe fn scroll_with_wheel(&mut self, seconds: f32) -> bool {
-        if self.wheel_left == 0 {
-            return true;
-        }
-        let edit = self.transcript;
-        let mut position = POINT { x: 0, y: 0 };
-        SendMessageW(edit, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(position) as LPARAM);
-        // (no further than the end at the foot of the view: RichEdit takes a place past it, with nothing but the page under the last answer)
-        let bar = self.transcript_bar();
-        let last = (bar.nMax - bar.nPage as i32 + 1).max(0);
-        self.wheel_left = (position.y + self.wheel_left).clamp(0, last.max(position.y)) - position.y;
-        let (step, carried) = if self.wheel_fine { (self.wheel_left, 0.0) } else { wheel_step(self.wheel_left, self.wheel_carried, seconds, scale(self.dpi, WHEEL_LEAST) as f32) };
-        self.wheel_left -= step;
-        self.wheel_carried = carried;
-        if step != 0 {
-            position.y += step;
-            SendMessageW(edit, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
-            self.place_thumb();
-            // (what moved under the pointer is what it is on now)
-            self.overlay_pointer_again();
-        }
-        self.wheel_left == 0
     }
 
     /// True once the view is at the end, or does not follow it.
@@ -16628,6 +16672,7 @@ impl App {
                 let drafter_fetched = self.drafter_fetch.take();
                 let was_drafter = drafter_fetched.is_some();
                 let kept = self.drafter_kept.take();
+                let setup_drafter_wanted = self.setup_drafter_wanted.take();
                 if was_vision && result.is_ok() {
                     self.vision_offer = None;
                     self.vision_told = false;
@@ -16637,6 +16682,20 @@ impl App {
                     (Ok(()), Some((folder, kind))) => drafter::turn_on(&engine::config_path(&self.folder), &folder, kind).map(|_| ()),
                     (result, _) => result,
                 };
+                // Straydog's `setup` merges into existing `engine.toml` and preserves `draft_max = 0` for models without an in-model MTP flag
+                // (DeepSeek, Muse-Glimmer, NemoChonk). Reconcile `draft_max = 0` after a full setup so an earlier model's disabled drafter never carries over.
+                if result.is_ok() && !was_vision && !was_drafter {
+                    let cfg = engine::config_path(&self.folder);
+                    match setup_drafter_wanted {
+                        Some(true) => {
+                            let _ = drafter::turn_on_dspark(&cfg);
+                        }
+                        Some(false) => {
+                            let _ = drafter::turn_off(&cfg);
+                        }
+                        None => {}
+                    }
+                }
                 // (setup rewrote the settings for the vision file, and has no word for DFlash2: the drafter they named is put back, however the setup ended)
                 if let Some(before) = kept {
                     let put_back = drafter::keep(&engine::config_path(&self.folder), &before);
@@ -16647,6 +16706,8 @@ impl App {
                 if self.panel == Panel::Models {
                     self.update_vision_chip();
                     self.update_drafter_segments();
+                    self.update_expert_keep_segments();
+                    self.update_parallel_segments();
                 }
                 if self.panel == Panel::Chat {
                     self.layout();
@@ -16756,6 +16817,7 @@ impl App {
             }
             args.push("--force".into());
         }
+        self.setup_drafter_wanted = Some(drafter.is_some());
         self.run_setup(straydog, args, tf("Setting up {0}...", &[&entry.name]));
     }
 
@@ -17265,6 +17327,8 @@ impl App {
         self.update_chips();
         self.update_toggles();
         self.update_drafter_segments();
+        self.update_expert_keep_segments();
+        self.update_parallel_segments();
         self.update_speed_chip();
         // (with an empty box from the start, not lit until the first thing is typed and taken back)
         self.update_send_enabled();
@@ -17668,9 +17732,6 @@ unsafe extern "system" fn transcript_subclass(window: HWND, message: u32, wparam
     let wheel_up = message == WM_MOUSEWHEEL && ((wparam >> 16) & 0xFFFF) as u16 as i16 > 0;
     let bar_up = message == WM_VSCROLL && matches!((wparam & 0xFFFF) as i32, SB_LINEUP | SB_PAGEUP | SB_THUMBTRACK | SB_THUMBPOSITION);
     let keys_up = message == WM_KEYDOWN && matches!(wparam as u16, VK_UP | VK_PRIOR | VK_HOME);
-    if matches!(message, WM_VSCROLL | WM_KEYDOWN | WM_LBUTTONDOWN) {
-        app.stop_wheel();
-    }
     if wheel_up || bar_up || keys_up {
         app.follow_end = false;
         app.scrolled_up_at = Some(std::time::Instant::now());
@@ -17704,15 +17765,23 @@ unsafe extern "system" fn transcript_subclass(window: HWND, message: u32, wparam
         app.wheel_rest -= delta * wheel_distance(wheel_lines(), scale(app.dpi, 100), client.bottom);
         let pixels = app.wheel_rest / 120;
         app.wheel_rest -= pixels * 120;
-        app.turn_wheel(pixels, delta % 120 != 0);
+        if pixels != 0 {
+            let mut position = POINT { x: 0, y: 0 };
+            SendMessageW(window, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(position) as LPARAM);
+            // (no further than the end at the foot of the view: RichEdit takes a place past it, with nothing but the page under the last answer)
+            let bar = app.transcript_bar();
+            let last = (bar.nMax - bar.nPage as i32 + 1).max(0);
+            position.y = (position.y + pixels).clamp(0, last.max(position.y));
+            SendMessageW(window, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
+        }
         0
     } else {
         CallWindowProcW(base, window, message, wparam, lparam)
     };
-    if matches!(message, WM_VSCROLL | WM_KEYDOWN | WM_LBUTTONUP | WM_SIZE) {
+    if matches!(message, WM_VSCROLL | WM_MOUSEWHEEL | WM_KEYDOWN | WM_LBUTTONUP | WM_SIZE) {
         app.place_thumb();
         // (what moved under the pointer is what it is on now)
-        if matches!(message, WM_VSCROLL | WM_KEYDOWN) {
+        if matches!(message, WM_VSCROLL | WM_MOUSEWHEEL | WM_KEYDOWN) {
             app.overlay_pointer_again();
         }
     }
@@ -19096,11 +19165,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         WM_MOUSEWHEEL if app.panel != Panel::Chat => {
             let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
-            if app.modal_open && app.panel == Panel::Skills {
-                app.wheel_skill_scroll(-delta * scale(app.dpi, 240) / 120);
-            } else {
-                app.scroll_panel(-delta * scale(app.dpi, 120) / 120);
-            }
+            app.scroll_panel(-delta * scale(app.dpi, 120) / 120);
             0
         }
         WM_MOUSEMOVE if app.panel == Panel::Chat => {
@@ -19189,10 +19254,6 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         WM_TIMER if wparam == TIMER_MCP => {
             app.mcp_tick();
-            0
-        }
-        WM_TIMER if wparam == TIMER_SKILL_SCROLL => {
-            app.tick_skill_scroll();
             0
         }
         WM_CTLCOLORLISTBOX => {
@@ -19389,6 +19450,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     }
                 }
                 _ if (ID_DRAFTER_SEGMENT..ID_DRAFTER_SEGMENT + 3).contains(&id) => app.drafter_chosen(drafter::Pick::ALL[(id - ID_DRAFTER_SEGMENT) as usize]),
+                _ if (ID_EXPERT_KEEP_SEGMENT..ID_EXPERT_KEEP_SEGMENT + 4).contains(&id) => app.expert_keep_chosen((id - ID_EXPERT_KEEP_SEGMENT) as usize),
+                _ if (ID_PARALLEL_SEGMENT..ID_PARALLEL_SEGMENT + 4).contains(&id) => app.parallel_chosen((id - ID_PARALLEL_SEGMENT) as usize),
                 ID_SPEED_FIRST => {
                     app.settings.speed_first = !app.settings.speed_first;
                     app.save();
@@ -19632,6 +19695,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     app.update_licence_link();
                     app.update_vision_chip();
                     app.update_drafter_segments();
+                    app.update_expert_keep_segments();
+                    app.update_parallel_segments();
                     app.layout();
                 }
                 ID_LIST if code == LBN_DBLCLK as usize && app.panel == Panel::Sessions => app.on_button(0),
@@ -21000,7 +21065,6 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             size_segments: std::array::from_fn(|at| make_button(pane, ID_TEXT_SIZE + at as isize, "", ButtonKind::Segment, theme::surface())),
             skill_toggles: Vec::new(),
             skill_toggle_areas: Vec::new(),
-            skill_scroll: None,
             memory_notes: Vec::new(),
             memory_remove: Vec::new(),
             tasks: tasks_panel::Tasks::new(window, pane, control(pane, "EDIT", "", WS_TABSTOP | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32, 0, 0)),
@@ -21190,6 +21254,8 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             buttons: std::array::from_fn(|at| make_button(window, ID_BUTTONS + at as isize, "", ButtonKind::Secondary, theme::background())),
             kind_chip: make_button(window, ID_KIND_CHIP, "", ButtonKind::Select, theme::background()),
             drafter_segments: std::array::from_fn(|at| make_button(window, ID_DRAFTER_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
+            expert_keep_segments: std::array::from_fn(|at| make_button(window, ID_EXPERT_KEEP_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
+            parallel_segments: std::array::from_fn(|at| make_button(window, ID_PARALLEL_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
             speed_chip: make_button(window, ID_SPEED_FIRST, "", ButtonKind::Chip, theme::background()),
             vision_chip: make_button(window, ID_VISION, "", ButtonKind::Chip, theme::background()),
             vision_delete: make_button(pane, ID_VISION_DELETE, "", ButtonKind::Secondary, theme::background()),
@@ -21210,6 +21276,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             drafter_fetch: None,
             drafter_restart_waits: false,
             drafter_kept: None,
+            setup_drafter_wanted: None,
             pending: None,
             tools_running: HashMap::new(),
             running: false,
@@ -21294,9 +21361,6 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             follow_carried: 0.0,
             follow_end: true,
             wheel_rest: 0,
-            wheel_left: 0,
-            wheel_carried: 0.0,
-            wheel_fine: false,
             scrolled_up_at: None,
             line_start: true,
             thinking_written: false,
@@ -22927,28 +22991,6 @@ mod tests {
         assert_eq!(wheel_distance(100, 100, 900), 810);
         assert_eq!(wheel_distance(u32::MAX, 100, 900), 810);
         assert_eq!(wheel_distance(u32::MAX, 100, 0), 1);
-    }
-
-    #[test]
-    fn a_view_the_wheel_moves_answers_at_once_and_arrives_at_any_frame_rate() {
-        assert_eq!(wheel_step(0, 0.0, 0.016, 180.0), (0, 0.0));
-        for notch in [100, -100, 175, -1] {
-            for rate in [30.0, 60.0, 120.0, 240.0] {
-                let (mut left, mut carried, mut frames, mut before) = (notch, 0.0, 0, i32::MAX);
-                while left != 0 {
-                    let (step, rest) = wheel_step(left, carried, 1.0 / rate, 180.0);
-                    assert!(step.abs() <= left.abs() && step * notch >= 0, "{step} of {left}");
-                    // (a pixel more for the parts of one that are carried)
-                    assert!(step.abs() <= before.saturating_add(1), "{step} after {before} of {notch} at {rate}");
-                    if frames == 0 && notch.abs() > 1 {
-                        assert!(step.abs() * 20 >= notch.abs(), "{step} of {notch} at {rate}");
-                    }
-                    (left, carried, frames, before) = (left - step, rest, frames + 1, step.abs());
-                }
-                assert!(frames as f32 / rate < 0.35, "{notch}: {frames} frames at {rate}");
-            }
-        }
-        assert_eq!(wheel_step(-40, 0.0, f32::INFINITY, 180.0).0, -40);
     }
 
     #[test]

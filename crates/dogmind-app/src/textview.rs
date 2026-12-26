@@ -931,8 +931,11 @@ unsafe extern "system" fn set_focus(this: *mut Host) {
     SetFocus(host(this).window);
 }
 
+/// None is asked for with each character typed, to hide the pointer until it moves. It was then gone over all of the app, and for as long as the answer to what was typed took: it stays.
 unsafe extern "system" fn set_cursor(_this: *mut Host, cursor: HCURSOR, _text: i32) {
-    SetCursor(cursor);
+    if !cursor.is_null() {
+        SetCursor(cursor);
+    }
 }
 
 unsafe extern "system" fn screen_to_client(this: *mut Host, point: *mut POINT) -> i32 {
@@ -1098,7 +1101,7 @@ unsafe extern "system" fn get_east_asian_flags(_this: *mut Host, flags: *mut i32
 }
 
 unsafe extern "system" fn set_cursor2(_this: *mut Host, cursor: HCURSOR, _text: i32) -> HCURSOR {
-    SetCursor(cursor)
+    if cursor.is_null() { windows_sys::Win32::UI::WindowsAndMessaging::GetCursor() } else { SetCursor(cursor) }
 }
 
 unsafe extern "system" fn free_text_services_notification(_this: *mut Host) {}
@@ -1337,7 +1340,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         WM_SETREDRAW => {
             // The window keeps its visible bit off meanwhile, as any does; turned on, it is visible before the services hear of it, and what
-            // they asked to have drawn while it was not is asked again.
+            // they asked to have drawn while it was not is asked again. So is what waited to be drawn before: turned off, the window forgets it.
+            if wparam == 0 && IsWindowVisible(window) != 0 {
+                let mut waiting = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                if windows_sys::Win32::Graphics::Gdi::GetUpdateRect(window, &mut waiting, 0) != 0 {
+                    host.missing(waiting);
+                }
+            }
             let result = DefWindowProcW(window, message, wparam, lparam);
             host.send(message, wparam, lparam);
             if wparam != 0 {
@@ -2311,6 +2320,54 @@ mod tests {
             for window in [from, plain, rich] {
                 DestroyWindow(window);
             }
+        }
+    }
+
+    #[test]
+    fn what_waits_to_be_drawn_still_does_after_the_window_drew_nothing_for_a_while() {
+        use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
+        unsafe {
+            register(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()));
+            let (class, title) = (crate::paint::wide(CLASS), crate::paint::wide(""));
+            // (visible, as only such a window has anything to draw: off every screen, and never given the focus)
+            let (tool, no_activate, shown) = (0x80, 0x0800_0000, 0x1000_0000);
+            let window = CreateWindowExW(tool | no_activate, class.as_ptr(), title.as_ptr(), WS_POPUP | shown | ES_MULTILINE | ES_READONLY, -20000, 0, 400, 300, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let waiting = || {
+                let mut area = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                GetUpdateRect(window, &mut area, 0);
+                (area.left, area.top, area.right, area.bottom)
+            };
+            ValidateRect(window, std::ptr::null());
+            assert_eq!(waiting(), (0, 0, 0, 0));
+            let asked = RECT { left: 10, top: 20, right: 300, bottom: 200 };
+            InvalidateRect(window, &asked, 0);
+            assert_eq!(waiting(), (10, 20, 300, 200));
+            // As the end of a conversation is written: what the services ask for meanwhile is let go, and what waited before is not.
+            set_missed(window, None);
+            SendMessageW(window, WM_SETREDRAW, 0, 0);
+            let before = missed(window);
+            host_of(window).unwrap().missing(RECT { left: 0, top: 0, right: 400, bottom: 300 });
+            set_missed(window, before);
+            SendMessageW(window, WM_SETREDRAW, 1, 0);
+            assert_eq!(waiting(), (10, 20, 300, 200));
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn the_pointer_stays_shown_while_a_text_is_typed_in() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursor, LoadCursorW, IDC_ARROW};
+        unsafe {
+            register(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()));
+            let (class, title) = (crate::paint::wide(CLASS), crate::paint::wide(""));
+            let window = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_POPUP | ES_MULTILINE, 0, 0, 400, 300, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let arrow = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+            // (this thread's own cursor: it is on no window of it, and the person's pointer is not touched)
+            SetCursor(arrow);
+            SendMessageW(window, 0x102, 'a' as usize, 1); // WM_CHAR
+            assert_eq!(SendMessageW(window, 0x0E, 0, 0), 1, "typed"); // WM_GETTEXTLENGTH
+            assert_eq!(GetCursor(), arrow);
+            DestroyWindow(window);
         }
     }
 

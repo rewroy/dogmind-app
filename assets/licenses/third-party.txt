@@ -70,9 +70,9 @@ regex-automata 0.4.18  MIT OR Apache-2.0
 regex-syntax 0.8.11  MIT OR Apache-2.0
 relative-path 2.0.3  MIT OR Apache-2.0
 ring 0.17.14  Apache-2.0 AND ISC
-rquickjs 0.14.0  MIT
-rquickjs-core 0.14.0  MIT
-rquickjs-sys 0.14.0  MIT
+rquickjs 0.15.0  MIT
+rquickjs-core 0.15.0  MIT
+rquickjs-sys 0.15.0  MIT
 salsa20 0.10.2  MIT OR Apache-2.0
 same-file 1.0.6  Unlicense/MIT
 schannel 0.1.30  MIT
@@ -4291,7 +4291,7 @@ OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
 CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ------------------------------------------------------------------------
-These crates: rquickjs 0.14.0
+These crates: rquickjs 0.15.0
 ------------------------------------------------------------------------
 MIT License
 
@@ -5582,8 +5582,8 @@ freely, subject to the following restrictions:
 
 ------------------------------------------------------------------------
 These crates ship no license file, and are under the license named, in its standard words:
-rquickjs-core 0.14.0  MIT  (c) Mees Delzenne <mees.delzenne@gmail.com>, K. <kayo@illumium.org>
-rquickjs-sys 0.14.0  MIT  (c) Mees Delzenne <mees.delzenne@gmail.com>
+rquickjs-core 0.15.0  MIT  (c) Mees Delzenne <mees.delzenne@gmail.com>, K. <kayo@illumium.org>
+rquickjs-sys 0.15.0  MIT  (c) Mees Delzenne <mees.delzenne@gmail.com>
 webview2-com 0.39.1  MIT
 webview2-com-macros 0.8.1  MIT
 webview2-com-sys 0.39.1  MIT

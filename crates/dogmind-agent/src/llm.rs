@@ -616,6 +616,10 @@ pub trait Provider: Send + Sync {
     fn warm(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
         self.stream(request, cancel, on)
     }
+    /// A conversation read-ahead: [`Provider::stream`] limited to a single token so the server finishes cleanly without a client cancel.
+    fn warm_conversation(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
+        self.stream(request, cancel, on)
+    }
     /// Whether the provider sends past `reasoning_content` back on later requests.
     fn replays_reasoning(&self) -> bool {
         true
@@ -814,7 +818,7 @@ impl Provider for Client {
         if self.replay_reasoning { self.tool_writing } else { self.base.host.eq_ignore_ascii_case("api.openai.com") }
     }
 
-    /// Straydog's `/slots`: idle where no slot is processing. No answer, or one it cannot read, is not idle: a warm-up can always be left out.
+    /// Straydog's `/slots`: idle where at least one slot is reported and no slot is processing. No answer, or one it cannot read, is not idle: a warm-up can always be left out.
     /// Public non-Straydog cloud endpoints are never probed or warmed.
     fn idle(&self) -> bool {
         if !self.replay_reasoning && is_public_host(&self.base) {
@@ -822,13 +826,21 @@ impl Provider for Client {
         }
         let cancel = AtomicBool::new(false);
         let Ok((200, slots)) = self.get_json(&self.root("/slots"), &cancel, IDLE_ASK_WITHIN) else { return false };
-        slots.as_array().is_some_and(|slots| slots.iter().all(|slot| slot.get("is_processing").and_then(Value::as_bool) == Some(false)))
+        slots.as_array().is_some_and(|slots| !slots.is_empty() && slots.iter().all(|slot| slot.get("is_processing").and_then(Value::as_bool) == Some(false)))
     }
 
     /// Straydog keeps of a request that says `checkpoint: false` only its system prompt's checkpoint: the checkpoints another
     /// conversation resumes from (where its last reply began) stay as they were.
     fn warm(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
         match self.post_with_app_role(&self.warm_body(request), &mut || self.warm_body(request), request.request_id, cancel, on) {
+            Ok(completion) => Ok(completion),
+            Err(Refused::Failed(error)) => Err(error),
+            Err(Refused::ImageNotHeld) => Err(LlmError::Rejected(IMAGE_NOT_HELD.to_string())),
+        }
+    }
+
+    fn warm_conversation(&self, request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Result<Completion, LlmError> {
+        match self.post_with_app_role(&self.warm_conversation_body(request), &mut || self.warm_conversation_body(request), request.request_id, cancel, on) {
             Ok(completion) => Ok(completion),
             Err(Refused::Failed(error)) => Err(error),
             Err(Refused::ImageNotHeld) => Err(LlmError::Rejected(IMAGE_NOT_HELD.to_string())),
@@ -967,15 +979,24 @@ impl Client {
     }
 
     /// The request a model's turn is sent as, for this server.
-    /// A warm-up's request: Straydog is told that no later request goes on from it (`checkpoint: false`).
+    /// A warm-up's request: Straydog is told that no later request goes on from it (`checkpoint: false`), and `max_tokens: 1`
+    /// ends it cleanly without cancelling the stream (which would show as interrupted and waste extra decode tokens).
     fn warm_body(&self, request: &Request) -> Value {
         let mut body = self.body_for(request);
+        body["max_tokens"] = json!(1);
         if self.replay_reasoning {
             if !body.get("straydog").is_some_and(Value::is_object) {
                 body["straydog"] = json!({});
             }
             body["straydog"]["checkpoint"] = json!(false);
         }
+        body
+    }
+
+    /// A conversation read-ahead's request: keeps the turn checkpoint so the next message resumes from it, while capping output at 1 token.
+    fn warm_conversation_body(&self, request: &Request) -> Value {
+        let mut body = self.body_for(request);
+        body["max_tokens"] = json!(1);
         body
     }
 
@@ -1232,6 +1253,7 @@ impl Client {
         let context = props.pointer("/default_generation_settings/n_ctx").and_then(Value::as_u64)
             .or_else(|| meta.get("n_ctx").and_then(Value::as_u64))
             .unwrap_or(0);
+        let total_slots = props.get("total_slots").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(1);
         let straydog = props.get("build_info").and_then(Value::as_str).is_some_and(|build| build.starts_with("straydog"))
             || models.pointer("/data/0/owned_by").and_then(Value::as_str) == Some("straydog");
         let vision = props.pointer("/modalities/vision").and_then(Value::as_bool)
@@ -1252,7 +1274,7 @@ impl Client {
             Value::Null => false,
             _ => true,
         });
-        Ok(ServerInfo { model, models: models_list, context, straydog, vision, suppresses_letters, tool_writing, reasoning_off, image_digests, latest_reminder, system_after_first, dspark_placed })
+        Ok(ServerInfo { model, models: models_list, context, total_slots, straydog, vision, suppresses_letters, tool_writing, reasoning_off, image_digests, latest_reminder, system_after_first, dspark_placed })
     }
 }
 
@@ -1278,6 +1300,8 @@ pub struct ServerInfo {
     /// All model ids `/v1/models` listed, in order.
     pub models: Vec<String>,
     pub context: u64,
+    /// Concurrent request slots advertised by `/props` (`total_slots`, defaulting to `1` when absent).
+    pub total_slots: u64,
     pub straydog: bool,
     /// Whether the model reads pictures, where the server says: none where it does not, and then only a request can tell.
     pub vision: Option<bool>,
@@ -1622,11 +1646,23 @@ mod tests {
     #[test]
     fn a_server_is_idle_only_where_it_says_that_no_slot_is_processing() {
         assert!(answering_slots(r#"[{"id": 0, "is_processing": false}]"#).idle());
+        assert!(answering_slots(r#"[{"id": 0, "is_processing": false}, {"id": 1, "is_processing": false}]"#).idle(), "all slots idle");
+        assert!(!answering_slots(r#"[]"#).idle(), "empty slot list is not idle");
         assert!(!answering_slots(r#"[{"id": 0, "is_processing": true}]"#).idle());
         assert!(!answering_slots(r#"[{"id": 0, "is_processing": false}, {"id": 1, "is_processing": true}]"#).idle(), "any slot at work");
         assert!(!answering_slots(r#"[{"id": 0}]"#).idle(), "a slot that does not say");
         assert!(!answering_slots(r#"{"error": "no"}"#).idle(), "an answer it cannot read");
         assert!(!Client::new("http://127.0.0.1:1/v1", None).unwrap().idle(), "no answer at all");
+    }
+
+    #[test]
+    fn props_reports_multi_slot_total_slots_and_per_slot_context() {
+        let multi = described(r#"{"build_info": "straydog-0.1.35", "total_slots": 4, "default_generation_settings": {"n_ctx": 65536}}"#);
+        assert_eq!((multi.total_slots, multi.context, multi.straydog), (4, 65536, true));
+        let single = described(r#"{"build_info": "straydog-0.1.34", "default_generation_settings": {"n_ctx": 262144}}"#);
+        assert_eq!((single.total_slots, single.context), (1, 262144));
+        let zero = described(r#"{"total_slots": 0, "default_generation_settings": {"n_ctx": 32768}}"#);
+        assert_eq!(zero.total_slots, 1, "zero total_slots falls back to 1");
     }
 
     /// Asked once to close the thinking, Straydog's next request has `straydog.reasoning` false, beside what else it asks, and the one after it does not.
@@ -1653,12 +1689,16 @@ mod tests {
         let request = Request { model: "m", messages: &messages, tools: Some(&tools), effort: None, images: None, japanese_letters: false, request_id: None };
         let mut client = Client::new("http://127.0.0.1:1/v1", None).unwrap();
         assert_eq!(client.warm_body(&request)["straydog"], json!({"checkpoint": false}));
+        assert_eq!(client.warm_body(&request)["max_tokens"], json!(1));
+        assert_eq!(client.warm_conversation_body(&request)["max_tokens"], json!(1));
+        assert!(client.warm_conversation_body(&request)["straydog"].get("checkpoint").is_none(), "conversation read-ahead keeps its checkpoint");
         client.tool_writing = true;
         assert_eq!(client.warm_body(&request)["straydog"], json!({"tool_writing": true, "checkpoint": false}));
         assert!(client.body_for(&request)["straydog"].get("checkpoint").is_none(), "a request of the conversation keeps its checkpoints");
         client.replay_reasoning = false;
         client.tool_writing = false;
         assert!(client.warm_body(&request).get("straydog").is_none(), "only Straydog takes the field");
+        assert_eq!(client.warm_body(&request)["max_tokens"], json!(1));
     }
 
     /// The head of the request a server is sent by `stream`, as the server reads it, lower-cased.

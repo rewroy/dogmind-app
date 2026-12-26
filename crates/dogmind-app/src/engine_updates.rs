@@ -307,14 +307,8 @@ fn check_model(exe: &Path, settings: &Settings, data: &Path) -> std::result::Res
     if !engine::is_set_up(data) {
         return Ok(());
     }
-    let check_settings = Settings {
-        keep_conversation: false,
-        speed_first: settings.speed_first && engine::server_takes(exe, "--expert-floor"),
-        no_prefix_cache: settings.no_prefix_cache && engine::server_takes(exe, "--no-prefix-cache"),
-        gpu: settings.gpu.clone().filter(|_| engine::server_takes(exe, "--gpu")),
-        split_mode: settings.split_mode.clone().filter(|_| engine::server_takes(exe, "--split-mode")),
-        ..settings.clone()
-    };
+    let mut check_settings = engine::resolved_settings_for(exe, settings, data);
+    check_settings.keep_conversation = false;
     let mut command = Command::new(exe);
     command
         .args(engine::engine_arguments(&check_settings, data))

@@ -1395,13 +1395,31 @@ pub(crate) fn within(workspace: &Path, path: &Path) -> bool {
     }
 }
 
+/// The site a reach (see [`network_reach`]) is no more than a plain read of: a `curl` or a `wget` that only fetches, or a page's read, which is worded as its site alone. None for
+/// an install, a git fetch, a command with settings before it, and an address whose host is not a plain name (`{a,b}`, a sign-in in it).
+pub fn read_site(reach: &str) -> Option<String> {
+    let host = ["curl ", "wget "].iter().find_map(|program| reach.strip_prefix(program)).unwrap_or(reach);
+    let plain = host.contains(['.', ':']) && host.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '.' | '-' | ':'));
+    plain.then(|| crate::web::site_of(&format!("https://{host}"))).flatten()
+}
+
+/// Whether "always" was said to this reach, or to another plain read of the same site: a page's read and a download of it are one question.
+pub fn network_covered(reach: &str, networks: &[String]) -> bool {
+    networks.iter().any(|known| known == reach) || read_site(reach).is_some_and(|site| networks.iter().any(|known| read_site(known).as_ref() == Some(&site)))
+}
+
+/// Whether a command is one plain fetch, all of it as written: nothing cmd fills in first (`%NAME%` could put a value of this PC in the address), and no other command beside it.
+pub fn only_fetches(command: &str) -> bool {
+    matches!(line_parts(command), LineParts::Commands(parts) if parts.len() == 1 && parts[0] == command.trim()) && network_reach(command, false).is_some_and(|reach| read_site(&reach).is_some())
+}
+
 /// Whether what the person has said "always" to, this session, reaches this call.
 pub fn covered(scope: &AlwaysScope, files: &[PathBuf], folders: &[PathBuf], networks: &[String]) -> bool {
     let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
     match scope {
         AlwaysScope::File(file) => files.iter().any(|known| same(known, file)),
         AlwaysScope::Folders(wanted) => wanted.iter().all(|folder| folders.iter().any(|known| inside(known, folder))),
-        AlwaysScope::Network(reach) => networks.contains(reach),
+        AlwaysScope::Network(reach) => network_covered(reach, networks),
         // (its parts are each looked at on their own, as they come; a server's trust is in its file, and what it returns is no longer a reason)
         AlwaysScope::Parts(_) | AlwaysScope::Servers(_) | AlwaysScope::Cargo(_) | AlwaysScope::Outside(_) => false,
     }
@@ -2790,5 +2808,18 @@ mod tests {
         assert!(!delegated(Mode::Plan, "execute_command", Risk::Medium, None, false));
         assert!(delegated(Mode::Default, "execute_command", Risk::Safe, None, true));
         assert!(!delegated(Mode::Default, "execute_command", Risk::Medium, None, true));
+    }
+
+    #[test]
+    fn an_always_to_a_site_is_for_plain_reads_of_it_however_they_are_made() {
+        let known = |words: &str| vec![words.to_string()];
+        assert!(network_covered("curl example.com", &known("example.com")) && network_covered("example.com", &known("curl www.example.com")) && network_covered("wget example.com", &known("curl example.com")));
+        assert!(!network_covered("curl cdn.example.com", &known("example.com")) && !network_covered("curl example.com:8080", &known("example.com")));
+        assert!(network_covered("npm install", &known("npm install")) && !network_covered("npm install", &known("npm ci")));
+        assert!(read_site("npm install").is_none() && read_site("set A=1&& curl example.com").is_none() && read_site("curl {a.example,b.example}").is_none() && read_site("curl example.com@other.example").is_none());
+        assert!(only_fetches("curl -fL -o a.jpg https://example.com/a.jpg"));
+        for more in ["curl https://example.com/%TOKEN%", "curl https://example.com/a & del b", "curl https://example.com/a\ndel b", "curl https://example.com/a > b", "curl -T b https://example.com/a", "npm install x", "make"] {
+            assert!(!only_fetches(more), "{more}");
+        }
     }
 }
