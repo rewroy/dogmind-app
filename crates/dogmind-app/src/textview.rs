@@ -400,10 +400,30 @@ impl Host {
             ReleaseDC(self.window, device);
             if drawn {
                 self.laid_out.set(Some(rect));
+                self.page_changed();
                 return;
             }
         }
         self.lay_out();
+    }
+
+    /// The bar's page as tall as the view is now. The services tell the host of a range only when the range changes, and a new height alone changes none: a bar left with the page of a
+    /// taller view ends before the text does, and the wheel, which goes as far as the bar says, could not reach the last lines.
+    unsafe fn page_changed(&self) {
+        if self.style() & WS_VSCROLL == 0 {
+            return;
+        }
+        let call: unsafe extern "system" fn(*mut c_void, *mut i32, *mut i32, *mut i32, *mut i32, *mut i32) -> i32 = self.slot(slot::GET_VSCROLL);
+        let (mut page, mut on) = (0, 0);
+        // (with all of the text in view the bar is off, and its range is left from when there was more: a page given to it would turn it on)
+        if call(self.services.get(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut page, &mut on) < 0 || on == 0 {
+            return;
+        }
+        let mut info: SCROLLINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+        info.fMask = SIF_PAGE | if self.style() & ES_DISABLENOSCROLL != 0 { SIF_DISABLENOSCROLL } else { 0 };
+        info.nPage = page.max(0) as u32;
+        SetScrollInfo(self.window, SB_VERT as _, &info, 1);
     }
 
     /// All of the text laid out anew in its rectangle.
@@ -2408,6 +2428,45 @@ mod tests {
                 host.lay_out();
                 scroll_to(1500);
                 assert_eq!(given, places(), "{right} {bottom}");
+            }
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn the_scroll_bar_has_the_page_of_a_view_made_taller_or_lower() {
+        unsafe {
+            register(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()));
+            let (class, title) = (crate::paint::wide(CLASS), crate::paint::wide(""));
+            // (as the conversation has it: its bar is disabled where all of the text is in view, and not hidden)
+            let window = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_POPUP | ES_MULTILINE | ES_READONLY | ES_DISABLENOSCROLL | WS_VSCROLL, 0, 0, 700, 600, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let page_at = |height: i32| {
+                let area = RECT { left: 20, top: 0, right: 500, bottom: height };
+                SendMessageW(window, EM_SETRECT, 0, std::ptr::addr_of!(area) as LPARAM);
+                let mut bar: SCROLLINFO = std::mem::zeroed();
+                bar.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+                bar.fMask = SIF_ALL;
+                GetScrollInfo(window, SB_VERT, &mut bar);
+                bar.nPage as i32
+            };
+            let disabled = || {
+                let mut state: windows_sys::Win32::UI::WindowsAndMessaging::SCROLLBARINFO = std::mem::zeroed();
+                state.cbSize = std::mem::size_of_val(&state) as u32;
+                GetScrollBarInfo(window, -5, &mut state) != 0 && state.rgstate[0] & 1 != 0 // OBJID_VSCROLL, STATE_SYSTEM_UNAVAILABLE
+            };
+            page_at(600);
+            let words = crate::paint::wide(&"a line of the text that is wrapped where its column ends, 折り返される行 \r".repeat(200));
+            SendMessageW(window, 0xC2, 0, words.as_ptr() as LPARAM);
+            for height in [600, 502, 560, 120, 300] {
+                assert_eq!(page_at(height), height);
+                assert!(!disabled(), "{height}");
+            }
+            // A text that is all in view leaves the range of the one before it: its bar stays disabled at any height that shows all of it.
+            SendMessageW(window, 0x0C, 0, crate::paint::wide("one line").as_ptr() as LPARAM); // WM_SETTEXT
+            assert!(disabled());
+            for height in [400, 200, 600] {
+                page_at(height);
+                assert!(disabled(), "{height}");
             }
             DestroyWindow(window);
         }

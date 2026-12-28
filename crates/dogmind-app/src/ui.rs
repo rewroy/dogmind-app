@@ -493,6 +493,11 @@ fn thumb_height(track: i32, page: i32, range: i32, least: i32) -> i32 {
 fn thumb_offset(room: i32, position: i32, extent: i32) -> i32 {
     (i64::from(room) * i64::from(position.clamp(0, extent.max(1))) / i64::from(extent.max(1))) as i32
 }
+/// Where a view that was at the end, at `was`, goes as it gets lower by `lower` pixels (taller, where that is less than none): what stood at its foot stands there still. No further
+/// down than `last`, where the text ends at the foot of the view, and not above the first line.
+fn end_kept(was: i32, lower: i32, last: i32) -> i32 {
+    (was + lower).min(last.max(was)).max(0)
+}
 /// One frame of a view following the end: the whole pixels it moves of the `behind` it has to go, the speed it goes on at, and the part of a
 /// pixel it carries to the next frame. A critically damped spring, right for a frame of any length: it gathers speed and loses it, so that
 /// lines arriving one after another make one even glide and not a jerk and a stop for each of them.
@@ -7610,12 +7615,23 @@ impl App {
                 let bar = GetSystemMetricsForDpi(SM_CXVSCROLL, self.dpi);
                 // (the control keeps back this much of its text's width for the bar it has: measured, three fifths of the bar's own)
                 let area = RECT { left: text_left - main_left, top: 0, right: text_left - main_left + text_column + bar * 3 / 5, bottom: bottom - top };
-                if self.transcript_rect != (area.left, area.right, area.bottom) {
-                    self.transcript_rect = (area.left, area.right, area.bottom);
+                let resized = self.transcript_rect != (area.left, area.right, area.bottom);
+                if resized {
+                    let (was_left, was_right, was_bottom) = std::mem::replace(&mut self.transcript_rect, (area.left, area.right, area.bottom));
+                    // (another width wraps the text anew, and it is written again: `reflow` finds its place)
+                    let at_the_end = (was_left, was_right) == (area.left, area.right) && self.transcript_at_end();
+                    let mut was = POINT { x: 0, y: 0 };
+                    SendMessageW(self.transcript, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(was) as LPARAM);
                     SendMessageW(self.transcript, EM_SETRECT, 0, std::ptr::addr_of!(area) as LPARAM);
+                    if at_the_end {
+                        self.keep_the_end(was.y, was_bottom - area.bottom);
+                    }
                 }
                 // (where its text ends: the control's room for its own bar is not text)
                 self.column_right = text_left + text_column;
+                if resized {
+                    self.place_thumb();
+                }
                 // (the rail's place goes into the control's region, and that is set here too)
                 self.place_rail();
                 self.set_transcript_region();
@@ -15529,6 +15545,18 @@ impl App {
         self.place_thumb();
     }
 
+    /// The view, at the end when it was at `was`, there still now that it is lower by `lower` pixels: the notice of an update coming in over it, or a line more in the composer, covered
+    /// the last lines, and nothing brought them back until more was written.
+    unsafe fn keep_the_end(&mut self, was: i32, lower: i32) {
+        let mut position = POINT { x: 0, y: 0 };
+        SendMessageW(self.transcript, EM_GETSCROLLPOS, 0, std::ptr::addr_of_mut!(position) as LPARAM);
+        let to = end_kept(was, lower, position.y + self.behind_the_end());
+        if to != position.y {
+            position.y = to;
+            SendMessageW(self.transcript, EM_SETSCROLLPOS, 0, std::ptr::addr_of!(position) as LPARAM);
+        }
+    }
+
     /// True once the view is at the end, or does not follow it.
     unsafe fn scroll_toward_end(&mut self) -> bool {
         // (a window held up for long does not leap for it: the spring is told of a frame no longer than this)
@@ -22991,6 +23019,17 @@ mod tests {
         assert_eq!(wheel_distance(100, 100, 900), 810);
         assert_eq!(wheel_distance(u32::MAX, 100, 900), 810);
         assert_eq!(wheel_distance(u32::MAX, 100, 0), 1);
+    }
+
+    #[test]
+    fn a_view_at_the_end_stays_there_as_it_gets_lower_or_taller() {
+        // Lower by a notice, and as tall again once it is gone.
+        assert_eq!(end_kept(2991, 98, 3089), 3089);
+        assert_eq!(end_kept(3089, -98, 2991), 2991);
+        // No further than the text goes: one that is all in view stays where it is, and one that no longer is moves by what is hidden.
+        assert_eq!(end_kept(0, 98, -200), 0);
+        assert_eq!(end_kept(0, 98, 30), 30);
+        assert_eq!(end_kept(40, -98, -58), 0);
     }
 
     #[test]
