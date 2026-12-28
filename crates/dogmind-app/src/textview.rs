@@ -563,10 +563,11 @@ impl Host {
                 InvalidateRect(self.window, corner, 0);
             }
         }
-        self.draw_fades(&pieces);
+        // (under the fades, as the text is: the rows of a card the view's edge cuts stood out whole of the card faded around them)
         for piece in &pieces {
             crate::ui::paint_overlays(self.window, piece.device, -piece.left, -piece.top);
         }
+        self.draw_fades(&pieces);
         for piece in &pieces {
             if !piece.bitmap.is_null() {
                 let area = piece.area;
