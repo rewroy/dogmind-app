@@ -84,13 +84,16 @@ fn extension_flags(frames: Option<&Path>) -> String {
     }
 }
 
-/// Space for the window's frame, with a virtual display of exactly the requested size when supported.
+/// A virtual display of exactly the requested size, filled by the page, when supported; otherwise a window with space for its frame.
+/// `--window-size` is not given with the virtual display: with it, `--screenshot` takes that size from the document's top left corner, wherever the page is
+/// scrolled to, and what is scrolled out of the window is not painted (a page scrolled past one screen came out as its background alone). Without it
+/// the picture is of the window, at its scroll position and its exact size.
 fn view_window(width: u32, height: u32, virtual_screen: bool) -> String {
-    let mut options = format!("--window-size={},{}", width.max(600) + 64, height + 160);
     if virtual_screen {
-        options.push_str(&format!(" --kiosk --screen-info={{{width}x{height}}}"));
+        format!("--kiosk --screen-info={{{width}x{height}}}")
+    } else {
+        format!("--window-size={},{}", width.max(600) + 64, height + 160)
     }
-    options
 }
 
 /// The command line of a run that dumps the page's DOM, as the sandbox's shell is given it: `%TEMP%` is the container's own folder, where the run's profile is.
@@ -3144,6 +3147,33 @@ mod tests {
         let phone = check_page(&serde_json::json!({"path": "index.html", "views": ["mobile"]}), dir.path(), &AtomicBool::new(false)).unwrap();
         assert_eq!(take_runs().iter().map(|run| run.of).collect::<Vec<_>>(), ["page", "picture"], "{phone}");
         assert!(phone.contains("read at 1280x800"), "{phone}");
+    }
+
+    #[test]
+    fn a_virtual_screen_is_given_no_window_size() {
+        assert_eq!(view_window(1280, 800, true), "--kiosk --screen-info={1280x800}");
+        assert_eq!(view_window(390, 844, false), "--window-size=664,1004");
+    }
+
+    /// With the real browser, in the real sandbox: the picture of a page its steps scrolled is of where it is scrolled to, in the read's own run (one view)
+    /// and in a frame's (two views), with what is fixed to the window in its place.
+    #[test]
+    #[ignore = "starts Edge in the sandbox"]
+    fn a_scrolled_page_is_pictured_where_it_is_scrolled_to() {
+        let data = crate::in_container::tempdir().unwrap();
+        crate::workspace_grants::use_test_folder(data.path());
+        let (dir, _) = page(&[("index.html", "<!DOCTYPE html><title>s</title><style>body{margin:0;background:#f5eee3}.a{height:2000px;background:#cc3333}.b{height:2000px;background:#3366cc}.bar{position:fixed;top:0;left:0;right:0;height:40px;background:#22aa44}</style><div class=bar></div><div class=a></div><div class=b></div>")]);
+        for views in [serde_json::json!(["desktop"]), serde_json::json!(["desktop", "mobile"])] {
+            for steps in ["window.scrollTo(0, 1600); await wait(300);", "document.querySelector('.b').scrollIntoView(); await wait(300);"] {
+                let said = check_page(&serde_json::json!({"path": "index.html", "steps": steps, "views": views}), dir.path(), &AtomicBool::new(false)).unwrap();
+                let path = said.lines().find(|line| line.starts_with("How it looks at desktop ")).and_then(|line| line.split("`read_file` ").nth(1)).map(PathBuf::from).unwrap_or_else(|| panic!("{said}"));
+                let picture = image::open(path).unwrap().to_rgb8();
+                assert_eq!(picture.dimensions(), (1280, 800));
+                let above = if steps.contains("1600") { [0xcc, 0x33, 0x33] } else { [0x33, 0x66, 0xcc] };
+                let seen = [20, 200, 600].map(|y| picture.get_pixel(600, y).0);
+                assert_eq!(seen, [[0x22, 0xaa, 0x44], above, [0x33, 0x66, 0xcc]], "{views} {steps}: {said}");
+            }
+        }
     }
 
     /// With the real browser, in the real sandbox: what a page hides is not in what it shows, with steps and without them. (A style sheet that hides by class is known to the browser, which says
