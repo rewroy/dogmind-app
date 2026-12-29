@@ -935,7 +935,7 @@ enum Note {
     ServerRefreshed { generation: u64, provider: Arc<dyn Provider>, model: String, window: u64, straydog: bool, vision: Option<bool>, served: Option<String>, info: llm::ServerInfo },
     ConnectFailed(u64, String),
     /// What a Straydog said it can run here, and which Straydog it was.
-    Catalog(PathBuf, Result<Catalog, String>),
+    Catalog(PathBuf, Result<Catalog, String>, Option<bool>),
     /// The report is written, or why not.
     Report(Result<PathBuf, String>),
     /// What was left on this PC is gone, but for what this says.
@@ -2457,6 +2457,10 @@ struct App {
     /// An engine fetched and checked over the one that runs, waiting for the app's next start (`engine_updates::waiting`): the notice offers it with the
     /// app's own update, in one restart, or alone.
     engine_waiting: Option<String>,
+    /// True when the currently installed model needs an update for the active or waiting Straydog release.
+    model_update_needed: bool,
+    /// True while an in-flight setup is updating the currently installed model (not switching to another).
+    setup_updates_model: bool,
     /// Later was pressed on the notice of that engine alone.
     engine_notice_closed: bool,
     /// What About says of Straydog's update besides the engine that waits: the person's look going on, the download as it comes, or what a look came to.
@@ -8374,6 +8378,7 @@ impl App {
                         chosen.y += s(ds::size::LINK);
                     }
                     let state = match have {
+                        Have::InUse if self.model_update_needed => t("The model was updated to a new version."),
                         Have::InUse => t("In use: this PC's Straydog runs it"),
                         Have::Here => t("Downloaded"),
                         Have::None => "",
@@ -10099,7 +10104,7 @@ impl App {
                 // Whether it can, which takes a look at the GPU: the row changes when that has been done.
                 if let Some(straydog) = straydog.clone().filter(|_| !model_ready) {
                     let (poster, port) = (self.poster.clone(), self.engine.as_ref().map(|engine| engine.port));
-                    std::thread::spawn(move || { let said = engine::load_catalog(&straydog, engine::held_by_engine(port).as_deref()); poster.send(Note::Catalog(straydog, said)) });
+                    std::thread::spawn(move || { let said = engine::load_catalog(&straydog, engine::held_by_engine(port).as_deref()); poster.send(Note::Catalog(straydog, said, Some(false))) });
                 }
                 self.list_rows = vec![
                     ListRow { title: t("On this PC, with Straydog").into(), detail: this_pc.into(), active: false },
@@ -10473,7 +10478,7 @@ impl App {
                 if self.onboarding {
                     self.panel_title = t("Which model?").into();
                 }
-                match engine::find(&self.settings) {
+                match engine_updates::effective_engine(&self.settings, &self.folder) {
                     Some(straydog) => {
                         // (what this Straydog said last, at once, and asked again behind it: asking takes 0.3 to 1 s, and a few more the first time Windows sees a new engine)
                         let kept = self.kept_catalog.as_ref().filter(|(said_by, _)| *said_by == straydog).map(|(_, catalog)| catalog.clone());
@@ -10489,8 +10494,12 @@ impl App {
                             None => {}
                         }
                         // (what this app's running engine holds of the card counts as free: it stops for a model chosen here)
-                        let (poster, port) = (self.poster.clone(), self.engine.as_ref().map(|engine| engine.port));
-                        std::thread::spawn(move || { let said = engine::load_catalog(&straydog, engine::held_by_engine(port).as_deref()); poster.send(Note::Catalog(straydog, said)) });
+                        let (poster, port, settings, folder) = (self.poster.clone(), self.engine.as_ref().map(|engine| engine.port), self.settings.clone(), self.folder.clone());
+                        std::thread::spawn(move || {
+                            let said = engine::load_catalog(&straydog, engine::held_by_engine(port).as_deref());
+                            let needs_update = engine_updates::check_installed_model_needs_update(&straydog, &settings, &folder);
+                            poster.send(Note::Catalog(straydog, said, needs_update));
+                        });
                     }
                     None => self.panel_log = engine::not_found_words().into(),
                 }
@@ -11010,6 +11019,7 @@ impl App {
         let cancelling = self.setup_cancel.load(Ordering::Relaxed);
         // (what pressing it does to the model chosen: checks the one in use, switches to one on this PC, fetches another first)
         let idle = match (self.panel, self.chosen_model().and_then(|at| self.catalog_have.get(at))) {
+            (Panel::Models, Some(Have::InUse)) if self.model_update_needed => t("Update"),
             (Panel::Models, Some(Have::InUse)) => t("Verify"),
             (Panel::Models, Some(Have::Here)) => t("Use this"),
             (Panel::Models, Some(Have::None)) => t("Download and use"),
@@ -14177,6 +14187,7 @@ impl App {
         let mut right = area.right - s(ds::space::M);
         if self.panel == Panel::Models {
             let chip = match bundle_at.and_then(|at| self.catalog_have.get(at)) {
+                Some(Have::InUse) if self.model_update_needed => Some((t("Update available"), Some(theme::surface()), Some(theme::warn()), theme::warn())),
                 Some(Have::InUse) => Some((t("In use"), Some(theme::accent()), None, theme::on_accent())),
                 Some(Have::Here) => Some((t("Downloaded"), Some(theme::surface()), Some(theme::good()), theme::good())),
                 _ => None,
@@ -16254,6 +16265,10 @@ impl App {
             Note::ConnectFailed(generation, error) if generation == current => {
                 // (a connection that failed did so before it was ready)
                 let embedded = self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded);
+                if embedded && engine_updates::is_model_update_error(&self.folder, &error) {
+                    self.handle_model_update_start_failure(&error, false);
+                    return;
+                }
                 if engine_updates::roll_back_after_failed_start(&self.folder, embedded, true, self.connecting_engine.as_deref()) {
                     self.say(t("The newer Straydog could not start. The previous engine is being restored."));
                     self.connect();
@@ -16433,7 +16448,12 @@ impl App {
                     self.set_panel(Panel::Permissions);
                 }
             }
-            Note::Catalog(said_by, result) if self.panel == Panel::Setup => {
+            Note::Catalog(said_by, result, needs_update) if self.panel == Panel::Setup => {
+                if let Some(flag) = needs_update {
+                    if engine_updates::effective_engine(&self.settings, &self.folder).as_deref() == Some(said_by.as_path()) {
+                        self.model_update_needed = flag;
+                    }
+                }
                 self.keep_catalog(said_by, &result);
                 // The first screen's first row, and it is not offered first if it cannot run.
                 let said = match &result {
@@ -16448,7 +16468,14 @@ impl App {
                     InvalidateRect(self.list, std::ptr::null(), 1);
                 }
             }
-            Note::Catalog(said_by, result) => {
+            Note::Catalog(said_by, result, needs_update) => {
+                let mut update_changed = false;
+                if let Some(flag) = needs_update {
+                    if engine_updates::effective_engine(&self.settings, &self.folder).as_deref() == Some(said_by.as_path()) {
+                        update_changed = self.model_update_needed != flag;
+                        self.model_update_needed = flag;
+                    }
+                }
                 let same = self.keep_catalog(said_by, &result);
                 if self.panel != Panel::Models {
                     return;
@@ -16461,6 +16488,10 @@ impl App {
                             self.vram_steps = self.vram_steps.min(self.vram_max_steps);
                         }
                         self.machine_line = catalog.machine;
+                        if update_changed {
+                            self.show_setup_button();
+                            InvalidateRect(self.list, std::ptr::null(), 1);
+                        }
                         self.layout();
                         InvalidateRect(if self.modal_open { self.pane } else { self.window }, std::ptr::null(), 0);
                     }
@@ -16565,6 +16596,24 @@ impl App {
                                 self.engine_look = EngineLook::Said(words.clone(), false);
                             }
                             self.say(&words);
+                        }
+                    }
+                    engine_updates::Look::Staged(engine_updates::Result::ReadyNeedsModelUpdate(_version)) => {
+                        self.model_update_needed = true;
+                        self.engine_waiting = engine_updates::waiting(&self.folder);
+                        if self.engine_waiting.is_some() {
+                            self.engine_notice_closed = false;
+                            self.release_update_changed();
+                        }
+                        let words = t("The model was updated to a new version. Open Settings > Models on this PC and click Update.");
+                        if answering {
+                            self.engine_look = EngineLook::Said(words.to_string(), false);
+                        }
+                        self.say(words);
+                        if self.panel == Panel::Models {
+                            self.show_setup_button();
+                            self.layout();
+                            InvalidateRect(self.list, std::ptr::null(), 1);
                         }
                     }
                     engine_updates::Look::Staged(engine_updates::Result::ModelNotReady(reason)) => {
@@ -16701,6 +16750,7 @@ impl App {
                 let was_drafter = drafter_fetched.is_some();
                 let kept = self.drafter_kept.take();
                 let setup_drafter_wanted = self.setup_drafter_wanted.take();
+                let updates_model = std::mem::take(&mut self.setup_updates_model);
                 if was_vision && result.is_ok() {
                     self.vision_offer = None;
                     self.vision_told = false;
@@ -16713,6 +16763,14 @@ impl App {
                 // Straydog's `setup` merges into existing `engine.toml` and preserves `draft_max = 0` for models without an in-model MTP flag
                 // (DeepSeek, Muse-Glimmer, NemoChonk). Reconcile `draft_max = 0` after a full setup so an earlier model's disabled drafter never carries over.
                 if result.is_ok() && !was_vision && !was_drafter {
+                    self.model_update_needed = false;
+                    // Only clear PENDING when this setup actually updated the outdated in-use model
+                    // (so unrelated Verify or switching to another model keeps rollback protection).
+                    if updates_model {
+                        if let Some(active) = engine::find(&self.settings) {
+                            engine_updates::clear_pending(&self.folder, &active);
+                        }
+                    }
                     let cfg = engine::config_path(&self.folder);
                     match setup_drafter_wanted {
                         Some(true) => {
@@ -16801,6 +16859,43 @@ impl App {
         Ok(())
     }
 
+    /// Shared handler when an embedded Straydog engine fails to start because the configured
+    /// model on disk needs to be updated to its new pinned version. Clears `PENDING` without
+    /// rolling back the engine, restores composer/retry-cooldown state, and refreshes the Models UI.
+    unsafe fn handle_model_update_start_failure(&mut self, raw_error: &str, advance_generation: bool) {
+        if let Some(attempted) = self.connecting_engine.as_deref() {
+            engine_updates::clear_pending(&self.folder, attempted);
+        }
+        self.model_update_needed = true;
+        self.connected = false;
+        self.engine_waits = true;
+        self.connect_failed = false;
+        self.engine_failed_at = Some(std::time::Instant::now());
+        self.connection = "not connected".into();
+        if advance_generation {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        if !self.running {
+            self.queued_back_to_composer();
+            self.set_activity(String::new());
+            self.update_buttons();
+        }
+        let words = t("The model was updated to a new version. Open Settings > Models on this PC and click Update.");
+        if !self.engine_stop_told {
+            self.engine_stop_told = true;
+            self.end_line();
+            self.append(&format!("{words}\n"), Style::Bad);
+            self.start_failure_on_models_page(words, None);
+        }
+        keep_server_line(&self.folder, &self.leaving, &llm::gone_with_line(raw_error));
+        if self.panel == Panel::Models {
+            self.show_setup_button();
+            self.layout();
+            InvalidateRect(self.list, std::ptr::null(), 1);
+        }
+        self.update_status();
+    }
+
     unsafe fn start_setup(&mut self) {
         if self.setting_up {
             return;
@@ -16817,7 +16912,8 @@ impl App {
             self.problem_in_panel(t("Choose a folder for the model."));
             return;
         };
-        let Some(straydog) = engine::find(&self.settings) else {
+        let waiting_before = engine_updates::waiting_exe(&self.settings, &self.folder);
+        let Some(candidate_engine) = waiting_before.clone().or_else(|| engine::find(&self.settings)) else {
             self.problem_in_panel(engine::not_found_words());
             return;
         };
@@ -16839,12 +16935,27 @@ impl App {
         let mut args = engine::setup_arguments(entry.bundle.as_ref(), &folder, &engine::config_path(&self.folder), drafter, vision);
         // One short of graphics memory is set up only when chosen, and by a Straydog that is told so: it refuses otherwise.
         if !entry.runs {
-            if !engine::setup_can_force(&straydog) {
+            if !engine::setup_can_force(&candidate_engine) {
                 self.problem_in_panel(t("This Straydog does not set up a model that it finds too big for this PC. A newer Straydog does."));
                 return;
             }
             args.push("--force".into());
         }
+        // All validations succeeded: if a staged Straydog release is waiting, promote it now so
+        // setup uses the new engine's pins.
+        let straydog = if waiting_before.is_some() {
+            self.engine = None;
+            if let Some(version) = engine_updates::take_waiting(&self.folder) {
+                engine_updates::log_failure(&self.folder, &format!("Straydog {version} selected for model setup"));
+            }
+            self.engine_waiting = engine_updates::waiting(&self.folder);
+            self.release_update_changed();
+            engine::find(&self.settings).unwrap_or(candidate_engine)
+        } else {
+            candidate_engine
+        };
+        self.setup_updates_model = self.model_update_needed
+            && self.chosen_model().and_then(|at| self.catalog_have.get(at)) == Some(&Have::InUse);
         self.setup_drafter_wanted = Some(drafter.is_some());
         self.run_setup(straydog, args, tf("Setting up {0}...", &[&entry.name]));
     }
@@ -19015,7 +19126,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 let never_ready = !app.connected;
                 // (a newer engine that ended before it was ready is put back to the previous one here, as a connection that failed would: the generation moves on, and that failure would arrive too late)
                 let embedded = app.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded);
-                if engine_updates::roll_back_after_failed_start(&app.folder, embedded, never_ready, app.connecting_engine.as_deref()) {
+                if embedded && never_ready && engine_updates::is_model_update_error(&app.folder, &reason) {
+                    app.handle_model_update_start_failure(&reason, true);
+                } else if engine_updates::roll_back_after_failed_start(&app.folder, embedded, never_ready, app.connecting_engine.as_deref()) {
                     keep_server_line(&app.folder, &app.leaving, &llm::gone_with_line(&reason));
                     app.say(t("The newer Straydog could not start. The previous engine is being restored."));
                     app.connect();
@@ -21119,6 +21232,8 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             update_declined: None,
             restart_when_done: false,
             engine_waiting: None,
+            model_update_needed: false,
+            setup_updates_model: false,
             engine_notice_closed: false,
             engine_look: EngineLook::None,
             checking_setup: false,
@@ -21493,8 +21608,12 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         app.builds = std::env::current_exe().ok().into_iter().chain(engine::find(&app.settings)).map(|path| { let now = stamp(&path); (path, now) }).collect();
         // (asked once behind the start, for the models page to open on it: the first run of a new engine takes Windows' look at it, a second or more)
         if let Some(straydog) = engine::find(&app.settings) {
-            let poster = app.poster.clone();
-            std::thread::spawn(move || { let said = engine::load_catalog(&straydog, None); poster.send(Note::Catalog(straydog, said)) });
+            let (poster, settings, folder) = (app.poster.clone(), app.settings.clone(), app.folder.clone());
+            std::thread::spawn(move || {
+                let said = engine::load_catalog(&straydog, None);
+                let needs_update = engine_updates::check_installed_model_needs_update(&straydog, &settings, &folder);
+                poster.send(Note::Catalog(straydog, said, needs_update));
+            });
         }
         SetTimer(window, TIMER_UPDATE, 5000, None);
         SetTimer(window, TIMER_RELEASES, FIRST_RELEASE_LOOK_MS, None);
