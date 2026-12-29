@@ -1502,7 +1502,7 @@ const JA: &[(&str, &str)] = &[
     ("Asked the model to go on", "モデルに続けるよう伝えました"),
     ("Calls were cut off by a broken connection", "接続が切れて呼び出しが途切れました"),
     ("Told the model how much it has written", "ここまでの生成量をモデルに伝えました"),
-    ("Asked the model to check its work", "モデルに確認を促しました"),
+    ("Told the model its code had not been checked", "コードが未確認であることをモデルに伝えました"),
     ("Pointed out letters Japanese is not written with", "日本語で使わない文字を指摘しました"),
     ("Kept the turn from changing anything", "このターンでの変更を止めました"),
     ("Waited for the server to restart", "サーバーの再起動を待ちました"),

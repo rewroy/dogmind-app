@@ -1225,26 +1225,6 @@ fn command_failed(output: &str) -> bool {
     tools::command_exit_status(output).is_some_and(|status| status != "0")
 }
 
-/// Whether the person's message asks for what was written not to be run: then the app does not ask the model to check it (it is the person's call).
-fn asks_not_to_run(text: &str) -> bool {
-    const ENGLISH: [&str; 9] = ["do not run", "don't run", "dont run", "do not execute", "don't execute", "without running", "no need to run", "do not test", "don't test"];
-    const JAPANESE: [&str; 8] = ["実行しない", "実行せず", "実行は不要", "実行不要", "実行はしない", "動かさない", "走らせない", "テストしない"];
-    let lower = text.to_lowercase().replace('\u{2019}', "'");
-    ENGLISH.iter().any(|words| lower.contains(words)) || JAPANESE.iter().any(|words| text.contains(words))
-}
-
-/// Whether the person's message asks for something to be made or changed, by its words. A question that asks for neither (what to look at on a slow PC, what a
-/// thing is) is not checked by the app's word: a model that wrote a script of its own for one was told to check it, and answered with that check's report.
-fn asks_for_a_change(text: &str) -> bool {
-    static ENGLISH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    const JAPANESE: [&str; 26] = ["作って", "作る", "作成", "書いて", "書き換", "追加", "足して", "直して", "直す", "修正", "実装", "変更", "変えて", "改善", "更新",
-        "削除", "消して", "入れて", "組んで", "対応して", "移して", "置き換", "リファクタ", "ビルド", "生成", "編集"];
-    let english = ENGLISH.get_or_init(|| {
-        regex::Regex::new(r"(?i)\b(?:make|build|create|write|add|fix|implement|change|update|refactor|remove|delete|rename|port|migrate|install|set\s+up|convert|edit|improve|generate|replace)\b").expect("valid regex")
-    });
-    english.is_match(text) || JAPANESE.iter().any(|words| text.contains(words))
-}
-
 /// Whether a file is code, which the app's word about checking is about. A page or a stylesheet is not: nothing here can open one, and the model has been told so.
 fn is_code(path: &str) -> bool {
     const NOT_CODE: [&str; 36] = [
@@ -2856,10 +2836,7 @@ impl Agent {
         let (mut transient, mut overflow, mut failed_calls) = (0u32, 0u32, 0usize);
         let (mut cut_off, mut empties) = (0u32, 0u32);
         let mut repeats: HashMap<String, u32> = HashMap::new();
-        // (the person asked for it not to be run: the word about checking is not said, as it was once against their word)
-        let not_to_run = self.messages.iter().rev().filter(|message| message.role == "user").map(|message| message.content.as_deref().unwrap_or(""))
-            .find(|text| !text.starts_with("[From the app")).is_some_and(asks_not_to_run);
-        let (mut asked_to_check, mut told_of_failed_check) = (not_to_run, false);
+        let (mut told_of_unchecked, mut told_of_failed_check) = (false, false);
         let (mut said, mut asked_about_slips) = (String::new(), false);
         // Whether the rest of a file whose write was cut, given as the answer's text, has been told of: once a turn.
         let mut cut_as_text_told = false;
@@ -3278,20 +3255,13 @@ impl Agent {
                     continue;
                 }
             }
-            // Once a turn: a model that says it is done without having run what it wrote gets one word about it. Not for a question that asked for no change, where
-            // what is unchecked is only files the model made itself in this turn: checking those is not what was asked (a model that wrote a script of its own to answer what
-            // to look at on a slow PC was told to check it, and answered with that check's report); the word about the files it made follows, as for any.
-            if !self.unchecked_code.is_empty() && !asked_to_check && self.mode != Mode::Plan {
-                asked_to_check = true;
-                let asked = self.messages.iter().rev().find(|message| Self::of_the_person(message)).and_then(|message| message.content.as_deref()).map_or("", prompt::typed_text);
-                let its_own = self.unchecked_code.iter().all(|file| self.made_this_turn.iter().any(|made| same_file(made, file)));
-                if its_own && !asks_for_a_change(asked) {
-                    self.intervened("check_nudge_held", json!({"files": self.unchecked_code.len()}));
-                } else {
-                    self.intervened("check_nudge", json!({}));
-                    self.push(Message::text("user", prompt::CHECK_NUDGE));
-                    continue;
-                }
+            // Once a turn: a model that says it is done without having run what it wrote is told so. A fact, for any request: whether it matters here (the person asked for it not to be run,
+            // or the file was the model's own means to an answer) is in the person's words, which the model reads and the app does not judge.
+            if !self.unchecked_code.is_empty() && !told_of_unchecked && self.mode != Mode::Plan {
+                told_of_unchecked = true;
+                self.intervened("check_nudge", json!({}));
+                self.push(Message::text("user", prompt::CHECK_NUDGE));
+                continue;
             }
             // Once a turn: a model whose last check since its change to code failed, and which would end there. (A user's session ended so twice: once with "it shows
             // the cache's share now" and the failing tests not named, once with the failure named and nothing done about it; the user's next words were 「テストしました。
@@ -7426,48 +7396,25 @@ mod tests {
         assert_eq!(last.last().unwrap()["content"], prompt::CHECK_NUDGE);
     }
 
-    /// A question that asked for no change, answered with a script the model wrote for itself in this turn: no word about checking it, as that is not what was
-    /// asked. The same script for a request to make one, or a change to a file that was there before, has the word.
+    /// Code changed and not run since is told of by what was done, and not by how the request was worded: the same for a request, a question the model answered with a script of its own, and
+    /// one that asks for nothing to be run. The word is a fact and holds no order against the person's.
     #[test]
-    fn a_question_answered_with_a_script_of_its_own_gets_no_word_about_checking_it() {
-        let read = |path: &str| sse(&[serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "r", "type": "function", "function": {"name": "read_file", "arguments": serde_json::json!({"path": path}).to_string()}}]}, "finish_reason": "tool_calls"}]})]);
-        let write = |path: &str| sse(&[serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "w", "type": "function", "function": {"name": "create_file", "arguments": serde_json::json!({"path": path, "content": "x"}).to_string()}}]}, "finish_reason": "tool_calls"}]})]);
-        let turn = |asked: &str, existing: bool, read_first: bool| {
+    fn the_word_about_unchecked_code_goes_by_what_was_done_and_not_by_the_wording() {
+        let write = || calls(&[("create_file", serde_json::json!({"path": "diag.ps1", "content": "x"}))]);
+        let requests = |asked: &str, existing: bool| {
             let dir = crate::in_container::tempdir().unwrap();
             if existing {
                 std::fs::write(dir.path().join("diag.ps1"), "old").unwrap();
             }
-            let mut steps = Vec::new();
-            if read_first {
-                steps.push(read("diag.ps1"));
-            }
-            steps.extend([write("diag.ps1"), text_answer("look at the Task Manager"), text_answer("checked")]);
-            let (client, bodies) = server(steps);
-            let run = run_agent(dir.path(), client, Mode::Auto);
+            let (run, provider) = scripted(dir.path(), vec![write(), says("look at the Task Manager"), says("not run")], Mode::Auto);
             run.handle.commands.send(Command::Send(asked.into())).unwrap();
             until_end(&run, Decision::Approve);
-            let bodies = bodies.lock().unwrap();
-            bodies.len()
+            provider.requests()
         };
-        assert_eq!(turn("最近 PC が重いんですが、何を確認すればいいですか。", false, false), 2, "the answer stands");
-        assert_eq!(turn("PC の状態を調べるスクリプトを作って", false, false), 3, "a script asked for is checked");
-        assert_eq!(turn("最近 PC が重いんですが、何を確認すればいいですか。", true, true), 4, "a file that was there before has changed");
-        assert_eq!(turn("最近 PC が重いんですが、何を確認すればいいですか。", true, false), 2, "a failed overwrite changes nothing, so no check nudge");
-        assert!(asks_for_a_change("Add an option --format") && asks_for_a_change("このバグを直してください") && asks_for_a_change("ポモドーロタイマーを作ってください"));
-        assert!(!asks_for_a_change("Git の rebase と merge の違いがいまいち分かりません。") && !asks_for_a_change("Rust の所有権を説明してください"));
-    }
-
-    #[test]
-    fn code_the_person_said_not_to_run_gets_no_word_about_running_it() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let write = sse(&[serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "w", "type": "function", "function": {"name": "create_file", "arguments": "{\"path\":\"a.py\",\"content\":\"x\"}"}}]}, "finish_reason": "tool_calls"}]})]);
-        let (client, bodies) = server(vec![write, text_answer("done")]);
-        let run = run_agent(dir.path(), client, Mode::Auto);
-        run.handle.commands.send(Command::Send("Write a.py, then stop. Do not run it.".into())).unwrap();
-        until_end(&run, Decision::Approve);
-        assert_eq!(bodies.lock().unwrap().len(), 2, "no third request: the answer stands");
-        assert!(asks_not_to_run("Don\u{2019}t run the tests") && asks_not_to_run("作ったら実行しないでください") && asks_not_to_run("without running it"));
-        assert!(!asks_not_to_run("Run the tests and fix what fails") && !asks_not_to_run("実行して確認してください"));
+        for asked in ["PC の状態を調べるスクリプトを作って", "最近 PC が重いんですが、何を確認すればいいですか。", "Write diag.ps1, then stop. Do not run it."] {
+            assert_eq!(requests(asked, false), 3, "{asked}");
+        }
+        assert_eq!(requests("PC の状態を調べるスクリプトを作って", true), 2, "a failed overwrite changes nothing, so there is nothing to tell");
     }
 
     #[test]
@@ -7481,8 +7428,6 @@ mod tests {
         assert!(still_unchecked(false, &[call("execute_command", "{}"), call("create_file", r#"{"path":"a.rs"}"#)]), "run first, written after");
         assert!(still_unchecked(false, &[call("edit", r#"{"file_path":"a.rs"}"#)]), "edit uses file_path");
         assert!(!still_unchecked(false, &[call("create_file", r#"{"path":"Cargo.lock"}"#), call("create_file", r#"{"path":"icon.png"}"#)]));
-        assert!(!asks_for_a_change("What is the IP address of this machine?"));
-        assert!(!asks_for_a_change("Why did this stay unchanged?"));
 
         // note_repeats allows polling a live URL with check_page.
         let mut repeats = HashMap::new();
