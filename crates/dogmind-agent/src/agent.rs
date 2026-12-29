@@ -1375,11 +1375,6 @@ struct Agent {
     edited: bool,
     /// A command, or a background job looked at, has reported files it created, changed or deleted in the workspace since this was last looked at.
     changed_by_commands: bool,
-    /// The scratch folder this session has made, for when the person asks for no changes to the files: it goes when the session's agent does.
-    scratch_made: Option<PathBuf>,
-    /// This turn is read-only: the person's own words said so (`prompt::read_only_phrase`), and the plan mode they were not said in. The workspace is closed to the write tools while it holds.
-    /// Judged when the turn begins and by what the person adds to it, from nothing else: no plan, approval, tool result or note of the app's can make a turn read-only.
-    read_only: bool,
     /// When the person's message came: what has changed since is this turn's own work.
     turn_began: std::time::SystemTime,
     /// The web was turned on during this conversation: its next message brings the rules its system prompt does not have.
@@ -1431,36 +1426,6 @@ struct Warmed {
     prompt: String,
     tools: Value,
     skills: Vec<skills::Skill>,
-}
-
-/// A session's scratch folder: outside the workspace, in the sandbox's own temp area, which is the one place besides a workspace where a command may write. Named for the session's file.
-fn scratch_folder_of(session: Option<&Path>) -> PathBuf {
-    #[cfg(windows)]
-    let base = crate::sandbox::temp_folder();
-    #[cfg(not(windows))]
-    let base: Option<PathBuf> = None;
-    // (the session's file name is only one in its own folder: another app's data folder may have the same, begun in the same second)
-    let name = session.map_or_else(|| "session".to_string(), |path| format!("{}-{}", path.file_stem().map_or(String::new(), |stem| stem.to_string_lossy().into_owned()), &trajectory::short_hash(path.to_string_lossy().to_lowercase().as_bytes())[..6]));
-    base.unwrap_or_else(|| std::env::temp_dir().join("dogmind")).join("scratch").join(name)
-}
-
-/// The scratch folders of sessions that ended without the agent's own cleanup (the app was ended from outside) are taken away, a day after they were last used.
-fn forget_old_scratch_folders(folder: &Path) {
-    const LEFT: Duration = Duration::from_secs(24 * 3600);
-    for entry in folder.parent().and_then(|parent| std::fs::read_dir(parent).ok()).into_iter().flatten().flatten() {
-        let old = entry.metadata().ok().and_then(|meta| meta.modified().ok()).and_then(|at| at.elapsed().ok()).is_some_and(|age| age > LEFT);
-        if old && entry.path() != folder && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-impl Drop for Agent {
-    fn drop(&mut self) {
-        if let Some(folder) = self.scratch_made.take() {
-            let _ = std::fs::remove_dir_all(folder);
-        }
-    }
 }
 
 /// What a call's line in the trajectory needs from its beginning.
@@ -1665,8 +1630,6 @@ impl Agent {
             counted: 0,
             edited: false,
             changed_by_commands: false,
-            scratch_made: None,
-            read_only: false,
             turn_began: std::time::SystemTime::now(),
             web_rules_due: false,
             added_tools: Vec::new(),
@@ -2086,7 +2049,6 @@ impl Agent {
         self.japanese_session = false;
         self.told_unguarded = false;
         self.rewound.clear();
-        self.read_only = false;
         self.emit(Event::WebSeen(false));
         self.emit(Event::Todos(Vec::new()));
         self.messages.clear();
@@ -2502,13 +2464,6 @@ impl Agent {
         if let Some(note) = self.asked_skill(text) {
             notes.push(note);
         }
-        // A request that plainly asks for no changes to the work makes the turn read-only: the workspace is closed to the write tools and a folder outside it is open for experiments.
-        // Each request is judged on its own words, and the turn says so on the screen before anything is refused.
-        self.read_only = false;
-        self.bench.scratch = None;
-        if let Some(note) = self.make_read_only(text) {
-            notes.push(note);
-        }
         // The goal the person set, with the first message after it was set and after each compaction: the history holds it the rest of the time.
         if std::mem::take(&mut self.goal_due) {
             if let Some(goal) = &self.goal {
@@ -2733,9 +2688,7 @@ impl Agent {
             self.bench.web.note_typed(&text);
             let language = self.language_for(&text);
             self.bench.in_japanese = language == Some("Japanese");
-            // (what is added can make the turn read-only; it cannot lift it: that is a request of its own)
-            let mut notes: Vec<String> = self.make_read_only(&text).into_iter().collect();
-            notes.extend(self.mcp_note(&text, false));
+            let notes: Vec<String> = self.mcp_note(&text, false).into_iter().collect();
             self.push(Message::text("user", text.clone()));
             self.push(Message::text("user", prompt::app_facts(&now(), language, &notes)));
             self.emit(Event::Interjected(text));
@@ -3417,80 +3370,6 @@ impl Agent {
         ["中国語", "中文", "簡体", "繁体", "台湾", "Chinese"].iter().any(|word| typed.contains(word))
     }
 
-    /// Whether this turn is read-only. Plan mode is too, by its mode, and is no concern of this: its plan, once approved, is the person's go-ahead, so a phrase typed with a plan
-    /// request ("not yet") is not read there.
-    fn turn_is_read_only(&self) -> bool {
-        self.read_only
-    }
-
-    /// Judge what the person typed: if it plainly asks for no changes to the work, or is a suggestion put as a question (`prompt::suggestion_phrase`), the turn is read-only.
-    /// Says so on the screen and in the trajectory, once, opens the scratch folder, and gives the note for the model. None for a request that does not, and in plan mode.
-    fn make_read_only(&mut self, typed: &str) -> Option<String> {
-        if self.mode == Mode::Plan {
-            return None;
-        }
-        let (phrase, suggestion) = match prompt::read_only_phrase(typed) {
-            Some(phrase) => (phrase, false),
-            None => (prompt::suggestion_phrase(typed)?, true),
-        };
-        if !std::mem::replace(&mut self.read_only, true) {
-            let what = if suggestion { "turn_read_only_suggestion" } else { "turn_read_only" };
-            self.traj.intervention("no_change_guard", None, json!({"what": what, "phrase": phrase}));
-            self.emit(Event::Notice(if suggestion { prompt::SUGGESTION_NOTICE } else { prompt::READ_ONLY_NOTICE }.into()));
-        }
-        let folder = self.scratch_folder();
-        forget_old_scratch_folders(&folder);
-        // (in the sandbox's temp, where a program can make a junction: the folder is made only where it is under that folder as the file system has it)
-        #[cfg(windows)]
-        let made = match crate::sandbox::temp_folder() {
-            Some(temp) if folder.starts_with(&temp) => crate::temp_writes::folder_for(&temp, &folder).is_ok(),
-            _ => std::fs::create_dir_all(&folder).is_ok(),
-        };
-        #[cfg(not(windows))]
-        let made = std::fs::create_dir_all(&folder).is_ok();
-        if !made {
-            return None;
-        }
-        self.scratch_made = Some(folder.clone());
-        let note = if suggestion { prompt::suggestion_note(&folder) } else { prompt::no_change_note(&folder) };
-        self.bench.scratch = Some(folder);
-        Some(note)
-    }
-
-    /// Where the model may experiment while the person has asked for no changes to the files.
-    fn scratch_folder(&self) -> PathBuf {
-        scratch_folder_of(self.session.as_ref().map(|session| session.path.as_path()))
-    }
-
-    /// While the person's latest request forbids changes, the workspace is read-only to the write tools: such a call is not run, and says where the scratch folder is. A write into the
-    /// scratch folder is run with no one asked, as it is outside the workspace and goes with the session. None: this is no concern of the guard's.
-    fn no_change_guard(&mut self, tool: &str, arguments: &Value) -> Option<Permission> {
-        if !matches!(tool, "create_file" | "apply_patch") || !self.turn_is_read_only() {
-            return None;
-        }
-        let scratch = self.scratch_folder();
-        let targets = edited_paths(tool, arguments, &self.workspace);
-        let in_workspace: Vec<String> = targets.iter().filter(|path| safety::within(&self.workspace, path)).map(|path| path_for_trajectory(&path.to_string_lossy(), &self.workspace)).collect();
-        if !in_workspace.is_empty() {
-            self.intervened("no_change_guard", json!({"what": "write_refused", "tool": tool, "paths": in_workspace}));
-            return Some(Permission::Refused(prompt::no_change_refusal(&scratch), "refused_no_change"));
-        }
-        (!targets.is_empty() && targets.iter().all(|path| safety::within(&scratch, path))).then_some(Permission::Run)
-    }
-
-    /// While the person's latest request forbids changes, a command that reports files it changed in the workspace is not undone: its result says that the person asked for none, and
-    /// the trajectory has the count. What a command did in the scratch folder is none of this.
-    fn with_changes_noted(&mut self, tool: &str, arguments: &Value, result: Result<String, String>) -> Result<String, String> {
-        if !command_wrote(tool, &result) || !self.turn_is_read_only() || self.bench.in_scratch(tool, arguments) {
-            return result;
-        }
-        let Ok(mut output) = result else { return result };
-        let files = output.split(tools::CHANGED_BY_COMMAND).nth(1).map_or(0, |listed| listed.lines().take_while(|line| line.starts_with("- ")).count());
-        output.push_str(&prompt::no_change_made(&self.scratch_folder()));
-        self.intervened("no_change_guard", json!({"what": "command_changed", "tool": tool, "files": files}));
-        Ok(output)
-    }
-
     fn of_the_person(message: &Message) -> bool {
         message.role == "user" && !message.content.as_deref().is_some_and(prompt::is_nudge)
     }
@@ -3593,17 +3472,10 @@ impl Agent {
 
     /// Whether this call would run with no one asked.
     fn runs_unasked(&self, tool: &str, arguments: &Value) -> bool {
-        if matches!(tool, "create_file" | "apply_patch") && self.turn_is_read_only() {
-            let targets = edited_paths(tool, arguments, &self.workspace);
-            if targets.iter().any(|path| safety::within(&self.workspace, path)) {
-                return false;
-            }
-        }
-        let place = self.bench.scratch_for(arguments).filter(|_| tool == "execute_command").unwrap_or_else(|| self.workspace.clone());
-        match weigh(&self.gate, tool, arguments, &place).0 {
+        match weigh(&self.gate, tool, arguments, &self.workspace).0 {
             Verdict::Allow => true,
             Verdict::Deny(_) => false,
-            Verdict::Ask { risk, reason } => self.mode != Mode::Plan && (delegated(self.mode, tool, risk, reason.as_deref(), self.safe_commands) || (risk < Risk::High && reason.is_none() && rules::allows(&self.rules, &self.gate, &place, tool, arguments, risk))),
+            Verdict::Ask { risk, reason } => self.mode != Mode::Plan && (delegated(self.mode, tool, risk, reason.as_deref(), self.safe_commands) || (risk < Risk::High && reason.is_none() && rules::allows(&self.rules, &self.gate, &self.workspace, tool, arguments, risk))),
         }
     }
 
@@ -4062,7 +3934,6 @@ impl Agent {
             self.changed_by_commands = true;
             self.repeated.clear();
         }
-        let result = self.with_changes_noted(name, arguments, result);
         // (a command that ran and failed is a failure too: a model can spend an hour on those with nothing being wrong with a call)
         let failed = usize::from(result.as_ref().map_or(true, |output| name == "execute_command" && command_failed(output)));
         Ran { stranger: from_a_stranger && result.is_ok(), images, ..Ran::done(result, failed) }
@@ -4430,15 +4301,10 @@ impl Agent {
     }
 
     fn permission(&mut self, tool: &str, arguments: &Value) -> Permission {
-        if let Some(guarded) = self.no_change_guard(tool, arguments) {
-            return guarded;
-        }
         // (the person is not asked about a call that can only fail)
         if let Some(why) = tool.starts_with("mcp__").then(|| self.mcp.as_ref().and_then(|hub| hub.app_closed(tool))).flatten() {
             return Permission::Refused(why, "refused_gate");
         }
-        // A command in the scratch folder is weighed as it would be in a workspace of its own.
-        let place = self.bench.scratch_for(arguments).filter(|_| tool == "execute_command").unwrap_or_else(|| self.workspace.clone());
         // What a page said may be why this is being done: keys are asked for each time then, and so is what a page could have planted.
         // A command that does not get the network is weighed as it would be with no web content here: the sandbox keeps it to the workspace, and the person chose this.
         // (a server trusted since what it returned came in no longer counts, and the app's mark says so)
@@ -4446,7 +4312,7 @@ impl Agent {
         let web_seen = self.web_seen();
         let web_asks = web_seen && if tool == "execute_command" { safety::wants_network(arguments) } else { tool.starts_with("mcp__") };
         let from_web = web_asks || (web_seen && (tool == "remember" || tool == "forget"));
-        let (verdict, runs_as) = weigh(&self.gate, tool, arguments, &place);
+        let (verdict, runs_as) = weigh(&self.gate, tool, arguments, &self.workspace);
         let (risk, mut reason) = match verdict {
             Verdict::Allow if tool == "web_read" => {
                 let url = arguments.get("url").and_then(Value::as_str).unwrap_or("");
@@ -4500,7 +4366,7 @@ impl Agent {
             return Permission::Run;
         }
         // A line of several commands, each as it would be alone: what "always" allowed of each answers for it in any line.
-        let by_parts = self.by_parts(tool, arguments, &place, risk, reason.as_deref());
+        let by_parts = self.by_parts(tool, arguments, &self.workspace, risk, reason.as_deref());
         if matches!(by_parts, Some(ByParts::Allowed)) {
             return Permission::Run;
         }
@@ -4512,12 +4378,12 @@ impl Agent {
         }
         let key = always_key(tool, arguments);
         let free = risk < Risk::High && reason.is_none();
-        let scope = self.gate.always_scope(tool, arguments, &place);
+        let scope = self.gate.always_scope(tool, arguments, &self.workspace);
         // ("always" to a page's read is to its site, for this session: the card names it, and one asked of each address of a site the person had
         // allowed was asked again at every page)
         let scope = if tool == "web_read" { crate::web::site_of(arguments.get("url").and_then(Value::as_str).unwrap_or("")).map(AlwaysScope::Network).or(scope) } else { scope };
         // A file in the folder that runs in place of the installed program: "always" was said of the program the line names, and that is not what this runs. (in the line that runs as well as the one as written)
-        let planted = tool == "execute_command" && [Some(arguments), runs_as.as_ref()].into_iter().flatten().any(|call| self.gate.planted_program(call, &place).is_some());
+        let planted = tool == "execute_command" && [Some(arguments), runs_as.as_ref()].into_iter().flatten().any(|call| self.gate.planted_program(call, &self.workspace).is_some());
         // Something to say "always" to wherever that is not the same as saying it to anything: never of a high-risk command, nor of what a page may have asked for.
         // What a server the person does not trust returned is all that has this ask (no page, no search): "always" is trust in that server, which takes
         // the reason away for its later calls too. Settings shows it, and turns it back.
@@ -4550,10 +4416,10 @@ impl Agent {
             if cargo_covered || outside_covered || safety::covered(scope, &self.always_files, &self.always_folders, &self.always_networks) {
                 return Permission::Run;
             }
-        } else if (offered && self.always.contains(&key)) || (free && rules::allows(&self.rules, &self.gate, &place, tool, arguments, risk)) {
+        } else if (offered && self.always.contains(&key)) || (free && rules::allows(&self.rules, &self.gate, &self.workspace, tool, arguments, risk)) {
             return Permission::Run;
         }
-        let rule = if free { rules::proposed(&self.gate, &place, tool, arguments, risk) } else { None };
+        let rule = if free { rules::proposed(&self.gate, &self.workspace, tool, arguments, risk) } else { None };
         // (of a line of several, "always" is for each of its parts that asks, or not on the card at all: for the line alone it would never be of use again)
         let no_always = matches!(by_parts, Some(ByParts::NoAlways)).then(|| safety::NO_ALWAYS.to_string());
         let (offered, scope, rule, mut grants) = match by_parts {
@@ -9266,92 +9132,6 @@ Body").unwrap();
         assert_eq!(llm::Provider::restart(&gone, &AtomicBool::new(false)), llm::Restart::Silent);
     }
 
-    /// The scratch folder of the session whose files are in `sessions`, as a step of a script finds it when it runs.
-    fn scratch_of(sessions: &Path) -> PathBuf {
-        let session = std::fs::read_dir(sessions).unwrap().flatten().map(|entry| entry.path()).find(|path| path.extension().is_some_and(|ext| ext == "jsonl") && !trajectory::is_trajectory(path)).expect("the session's file");
-        scratch_folder_of(Some(&session))
-    }
-
-    /// A step whose calls are made when it runs, with the session's scratch folder.
-    fn calls_in_scratch(sessions: &Path, make: impl FnOnce(&Path) -> Vec<(&'static str, Value)> + Send + 'static) -> Step {
-        let sessions = sessions.to_path_buf();
-        Box::new(move |_: &AtomicBool| {
-            let list: Vec<crate::message::ToolCall> = make(&scratch_of(&sessions)).into_iter().enumerate().map(|(at, (name, arguments))| crate::message::ToolCall {
-                id: format!("s{at}"), kind: "function".into(), function: crate::message::FunctionCall { name: name.to_string(), arguments: arguments.to_string() },
-            }).collect();
-            Ok(llm::Completion { tool_calls: list, finish: "tool_calls".into(), ..llm::Completion::default() })
-        })
-    }
-
-    const NO_CHANGES: &str = "このコードを読んで、重要な問題を報告してください。ファイルは変更しないでください。";
-
-    /// The incident: asked to change no file, the model wrote files in the workspace, compiled and ran them there. Now a write to the workspace is not run and says where to experiment; the same
-    /// writes in the scratch folder, and a command run there, go through with no one asked; a command that writes in the workspace is run, and its result says that the person asked for none.
-    #[test]
-    fn when_the_person_asks_for_no_changes_the_workspace_is_closed_to_writes_and_the_scratch_folder_is_open() {
-        let dir = crate::in_container::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "before\n").unwrap();
-        let sessions = crate::in_container::tempdir().unwrap();
-        let steps: Vec<Step> = vec![
-            calls(&[("create_file", serde_json::json!({"path": "_scratch/deep.rs", "content": "fn main() {}\n"})), ("apply_patch", serde_json::json!({"edits": [{"path": "a.txt", "old_string": "before", "new_string": "after"}], "expected_files": ["a.txt"]}))]),
-            calls_in_scratch(sessions.path(), |scratch| vec![("create_file", serde_json::json!({"path": scratch.join("deep.rs"), "content": "fn main() {}\n"}))]),
-            calls_in_scratch(sessions.path(), |scratch| vec![("execute_command", serde_json::json!({"command": "echo made> there.txt", "cwd": scratch}))]),
-            calls(&[("execute_command", serde_json::json!({"command": "echo made> in_workspace.txt"}))]),
-            says("done"),
-        ];
-        let (run, _) = scripted_with(dir.path(), sessions, Scripted { steps: Mutex::new(steps.into()), ..Scripted::default() }, Mode::Auto);
-        run.handle.commands.send(Command::Send(NO_CHANGES.into())).unwrap();
-        let (log, _) = until_end(&run, Decision::Approve);
-        let results = tool_results(&log);
-        assert_eq!(results.len(), 5, "{log:?}");
-        let scratch = scratch_of(run._sessions.path());
-        for refused in &results[..2] {
-            assert!(refused.starts_with("false:true:") && refused.contains("asked for no changes") && refused.contains(&scratch.display().to_string()), "{refused}");
-        }
-        assert!(!dir.path().join("_scratch").exists() && std::fs::read_to_string(dir.path().join("a.txt")).unwrap() == "before\n", "nothing was written in the workspace");
-        assert!(results[2].starts_with("true:false:"), "the scratch folder is written in: {}", results[2]);
-        assert_eq!(std::fs::read_to_string(scratch.join("deep.rs")).unwrap(), "fn main() {}\n");
-        assert!(results[3].starts_with("true:false:") && results[3].contains("exit_code: 0") && scratch.join("there.txt").is_file(), "and a command runs in it: {}", results[3]);
-        assert!(!dir.path().join("there.txt").exists() && !results[3].contains("asked for no changes"), "and says nothing of the workspace");
-        assert!(results[4].contains(tools::CHANGED_BY_COMMAND) && results[4].contains("asked for no changes to the files") && results[4].contains("in_workspace.txt"), "{}", results[4]);
-        assert!(dir.path().join("in_workspace.txt").is_file(), "the app does not undo it");
-        assert!(!log.iter().any(|line| line.starts_with("approval:") && (line.contains("create_file") || line.contains("apply_patch"))), "no one was asked about a write: {log:?}");
-        let lines = trajectory_of(&run);
-        let guard: Vec<&Value> = of_kind(&lines, "intervention").into_iter().filter(|line| line["kind"] == "no_change_guard").collect();
-        let whats: Vec<&str> = guard.iter().map(|line| line["what"].as_str().unwrap()).collect();
-        assert_eq!(whats, ["turn_read_only", "write_refused", "write_refused", "command_changed"], "{guard:?}");
-        assert!(guard[3]["files"].as_u64().unwrap() >= 1);
-        let tools_run = of_kind(&lines, "tool");
-        assert_eq!(tools_run.iter().filter(|line| line["outcome"] == "refused_no_change").count(), 2, "{tools_run:?}");
-    }
-
-    /// With no such request nothing is different: a write is asked about or run as the mode says, and a command's changes are not noted.
-    #[test]
-    fn when_the_person_does_not_ask_for_no_changes_nothing_is_guarded() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let (run, _) = scripted(dir.path(), vec![calls(&[("create_file", serde_json::json!({"path": "_scratch/deep.rs", "content": "x\n"})), ("execute_command", serde_json::json!({"command": "echo made> in_workspace.txt"}))]), says("done")], Mode::AcceptEdits);
-        run.handle.commands.send(Command::Send("write the file, and one more".into())).unwrap();
-        let (log, _) = until_end(&run, Decision::Approve);
-        let results = tool_results(&log);
-        assert!(results[0].starts_with("true:false:") && dir.path().join("_scratch").join("deep.rs").is_file(), "{log:?}");
-        assert!(results[1].contains(tools::CHANGED_BY_COMMAND) && !results[1].contains("asked for no changes"), "{}", results[1]);
-        assert!(of_kind(&trajectory_of(&run), "intervention").iter().all(|line| line["kind"] != "no_change_guard"));
-    }
-
-    /// The guard follows the latest request: asked again for a change in a later turn, the person has lifted it.
-    #[test]
-    fn a_later_request_for_a_change_lifts_the_guard() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let write = || calls(&[("create_file", serde_json::json!({"path": "report.md", "content": "found nothing\n"}))]);
-        let (run, _) = scripted(dir.path(), vec![write(), says("not written"), write(), says("written")], Mode::AcceptEdits);
-        run.handle.commands.send(Command::Send(NO_CHANGES.into())).unwrap();
-        let (log, _) = until_end(&run, Decision::Approve);
-        assert!(tool_results(&log)[0].starts_with("false:true:") && !dir.path().join("report.md").exists(), "{log:?}");
-        run.handle.commands.send(Command::Send("では、報告を report.md に書いてください。".into())).unwrap();
-        let (log, _) = until_end(&run, Decision::Approve);
-        assert!(tool_results(&log)[0].starts_with("true:false:") && dir.path().join("report.md").is_file(), "{log:?}");
-    }
-
     /// What a run said, in order, up to the end of the turn: its notices, its tools as they began and ended, and the plan and the approvals as they were put to the person (all given).
     fn said_in_order(run: &Run) -> Vec<String> {
         let mut said = Vec::new();
@@ -9368,80 +9148,29 @@ Body").unwrap();
         }
     }
 
-    /// A suggestion put as a question makes its turn read-only, with its own line on the screen and its own note for the model; the change is refused there. The person's
-    /// 「じゃあやって。」 after it is a request, and the change is made.
+    /// The app reads nothing into how a request is worded: it is the model that reads the person's words. Whatever they are, the mode alone says whether a write is run, no line is shown and
+    /// the model is given the same notes. (Wordings that made a turn read-only until 2026-12-29, three of them requests for a change.)
     #[test]
-    fn a_suggestion_turn_is_read_only_and_the_go_ahead_after_it_is_not() {
-        let dir = crate::in_container::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "before\n").unwrap();
-        let patch = |from: &str, to: &str| calls(&[("apply_patch", serde_json::json!({"edits": [{"path": "a.txt", "old_string": from, "new_string": to}], "expected_files": ["a.txt"]}))]);
-        let (run, provider) = scripted(dir.path(), vec![patch("before", "after"), says("It would change a.txt."), patch("before", "after"), says("done")], Mode::Auto);
-        run.handle.commands.send(Command::Send("a.txt も after にしたほうがよくないかなあ。".into())).unwrap();
-        let said = said_in_order(&run);
-        let notices: Vec<&String> = said.iter().filter(|line| line.starts_with("notice:")).collect();
-        assert_eq!(notices, [&format!("notice:{}", prompt::SUGGESTION_NOTICE)], "{said:?}");
-        assert!(said.iter().any(|line| line.starts_with("ended:false:true:")), "the change was refused: {said:?}");
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "before\n");
-        let messages = provider.messages(0);
-        let note = user_text(&messages[2]);
-        assert!(note.contains("## A Suggestion") && note.contains("answer that question as asked"), "the note, with the way out of a wrong reading: {note}");
-        let lines = trajectory_of(&run);
-        assert!(of_kind(&lines, "intervention").iter().any(|line| line["kind"] == "no_change_guard" && line["what"] == "turn_read_only_suggestion" && line["phrase"] == "ほうがよくない"), "{lines:?}");
-        run.handle.commands.send(Command::Send("じゃあやって。".into())).unwrap();
-        let said = said_in_order(&run);
-        assert!(!said.iter().any(|line| line.starts_with("notice:")), "{said:?}");
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "after\n");
-    }
-
-    /// A read-only turn is seen before anything is refused: one line, ahead of the first tool, in the trajectory with the words that made it so. The next request, which says no such
-    /// thing, is not read-only, and says nothing.
-    #[test]
-    fn a_read_only_turn_says_so_before_anything_is_refused() {
-        let dir = crate::in_container::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "before\n").unwrap();
-        let patch = |from: &str, to: &str| calls(&[("apply_patch", serde_json::json!({"edits": [{"path": "a.txt", "old_string": from, "new_string": to}], "expected_files": ["a.txt"]}))]);
-        let read = || calls(&[("read_file", serde_json::json!({"path": "a.txt"}))]);
-        let (run, provider) = scripted(dir.path(), vec![patch("before", "after"), says("looked"), read(), patch("before", "after"), says("done")], Mode::Auto);
-        run.handle.commands.send(Command::Send("Look into why a.txt says before. Don't change any files.".into())).unwrap();
-        let said = said_in_order(&run);
-        let notices: Vec<&String> = said.iter().filter(|line| line.starts_with("notice:")).collect();
-        assert_eq!(notices, [&format!("notice:{}", prompt::READ_ONLY_NOTICE)], "{said:?}");
-        let (told, refused) = (said.iter().position(|line| line.starts_with("notice:")).unwrap(), said.iter().position(|line| line.starts_with("ended:false:true:")).unwrap());
-        assert!(told < said.iter().position(|line| line.starts_with("started:")).unwrap() && told < refused, "{said:?}");
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "before\n");
-        assert!(user_text(&provider.messages(0)[2]).contains("## No Changes"));
-        let lines = trajectory_of(&run);
-        let guard: Vec<&Value> = of_kind(&lines, "intervention").into_iter().filter(|line| line["kind"] == "no_change_guard" && line["what"] == "turn_read_only").collect();
-        assert_eq!(guard.len(), 1, "{lines:?}");
-        assert_eq!(guard[0]["phrase"], "don't change any files");
-        // (said so, and undone by saying so: the next request is its own)
-        run.handle.commands.send(Command::Send("Right, go ahead and change a.txt.".into())).unwrap();
-        let said = said_in_order(&run);
-        assert!(!said.iter().any(|line| line.starts_with("notice:")), "{said:?}");
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "after\n");
-    }
-
-    /// The incident of 2026-11-07: "Fix the bug ... without changing the tests" was a read-only turn, and the model changed only a copy. A phrase with something named after it limits that
-    /// thing: nothing is refused, no line is shown, and the model is not told of a scratch folder.
-    #[test]
-    fn a_phrase_with_an_object_leaves_the_request_as_it_was_written() {
-        let dir = crate::in_container::tempdir().unwrap();
-        std::fs::write(dir.path().join("calc.py"), "def add(a, b):\n    return a - b\n").unwrap();
-        for request in ["Fix the failing test in calc.py without changing the tests", "テストは変えずに、calc.py の add を直して"] {
-            let sessions = crate::in_container::tempdir().unwrap();
-            let fix = calls(&[("apply_patch", serde_json::json!({"edits": [{"path": "calc.py", "old_string": "a - b", "new_string": "a + b"}], "expected_files": ["calc.py"]}))]);
-            let (run, provider) = scripted_with(dir.path(), sessions, Scripted { steps: Mutex::new(vec![calls(&[("read_file", serde_json::json!({"path": "calc.py"}))]), fix, says("fixed"), says("checked")].into()), ..Scripted::default() }, Mode::Auto);
+    fn a_write_goes_by_the_mode_whatever_the_wording_of_the_request() {
+        let turn = |request: &str| {
+            let dir = crate::in_container::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), "before\n").unwrap();
+            let patch = calls(&[("apply_patch", serde_json::json!({"edits": [{"path": "a.txt", "old_string": "before", "new_string": "after"}], "expected_files": ["a.txt"]}))]);
+            let (run, provider) = scripted(dir.path(), vec![patch, says("done")], Mode::Auto);
             run.handle.commands.send(Command::Send(request.into())).unwrap();
             let said = said_in_order(&run);
             assert!(!said.iter().any(|line| line.starts_with("notice:")) && said.iter().any(|line| line.starts_with("ended:true:false:")), "{request}: {said:?}");
-            assert!(std::fs::read_to_string(dir.path().join("calc.py")).unwrap().contains("a + b"), "{request}: the fix is in the workspace");
-            assert!(!user_text(&provider.messages(0)[1]).contains("No Changes"), "{request}");
-            assert!(of_kind(&trajectory_of(&run), "intervention").iter().all(|line| line["kind"] != "no_change_guard"));
-            std::fs::write(dir.path().join("calc.py"), "def add(a, b):\n    return a - b\n").unwrap();
+            assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "after\n", "{request}");
+            assert!(of_kind(&trajectory_of(&run), "intervention").is_empty(), "{request}");
+            user_text(&provider.messages(0)[2]).lines().filter(|line| line.starts_with("## ")).map(str::to_string).collect::<Vec<_>>()
+        };
+        let plain = turn("Put the word after in a.txt");
+        for request in ["Users can't edit files. Fix a.txt.", "一覧を見るだけで状態が分かるように a.txt を書き換えて", "a.txt も after にしたほうがよくない？対応頼んだ", "a.txt も after にしたほうがよくないかなあ。", "Don't change any files."] {
+            assert_eq!(turn(request), plain, "{request}");
         }
     }
 
-    /// The incident of 0.1.7-dev.2: a plan asked for with "not yet" and approved with Carry it out, after which the model was told it might write only in the scratch folder. In plan mode the
+    /// The incident of 0.1.7-dev.2: a plan asked for with "not yet" and approved with Carry it out, after which the model was told it might not write in the workspace. In plan mode the
     /// plan is the read-only, and the approval is the go-ahead: the edit is run in the workspace. The plan's own text, which says that no other file is changed, changes nothing.
     #[test]
     fn an_approved_plan_is_carried_out_in_the_workspace_whatever_the_plan_says_of_changes() {
@@ -9453,108 +9182,15 @@ Body").unwrap();
             calls(&[("read_file", serde_json::json!({"path": "a.txt"}))]),
             calls(&[("apply_patch", serde_json::json!({"edits": [{"path": "a.txt", "old_string": "before", "new_string": "after"}], "expected_files": ["a.txt"]}))]),
             says("done"),
-            says("looked"),
         ];
         let (run, _) = scripted(dir.path(), steps, Mode::Plan);
         run.handle.commands.send(Command::Send("a.txt を after にする計画を立てて。まだファイルは変更しないで。".into())).unwrap();
         let said = said_in_order(&run);
         assert!(!said.iter().any(|line| line.starts_with("notice:")), "plan mode needs no line of its own: {said:?}");
         let patched = said.iter().rev().find(|line| line.starts_with("ended:")).expect("the edit was run");
-        assert!(patched.starts_with("ended:true:false:") && !patched.contains("asked for no changes"), "{patched}");
+        assert!(patched.starts_with("ended:true:false:"), "{patched}");
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "after\n");
         assert_eq!(run.handle.live.lock().unwrap().mode, Mode::Default);
-        // (the approval was for that request: the next one that plainly asks for no changes is read-only)
-        run.handle.commands.send(Command::Send("Now just look. Do not change anything.".into())).unwrap();
-        assert_eq!(said_in_order(&run).iter().filter(|line| line.starts_with("notice:")).count(), 1);
-    }
-
-    /// Only the person's words make a turn read-only: a file the model reads, a command's output and a plan say "do not change anything" and nothing is refused for it.
-    #[test]
-    fn what_the_agent_reads_or_writes_never_makes_a_turn_read_only() {
-        let dir = crate::in_container::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "before\n").unwrap();
-        std::fs::write(dir.path().join("NOTES.md"), "Read-only. Do not change anything. No changes. 変更しないで。 ファイルは変更しない。\n").unwrap();
-        let steps: Vec<Step> = vec![
-            calls(&[("read_file", serde_json::json!({"path": "NOTES.md"}))]),
-            calls(&[("execute_command", serde_json::json!({"command": "echo Do not change any files. Read-only. 変更しないで"}))]),
-            calls(&[("read_file", serde_json::json!({"path": "a.txt"}))]),
-            calls(&[("apply_patch", serde_json::json!({"edits": [{"path": "a.txt", "old_string": "before", "new_string": "after"}], "expected_files": ["a.txt"]}))]),
-            says("Done. I changed nothing else, and I will not change anything more."),
-            says("done again"),
-        ];
-        let (run, _) = scripted(dir.path(), steps, Mode::Auto);
-        run.handle.commands.send(Command::Send("Put the word after in a.txt".into())).unwrap();
-        let said = said_in_order(&run);
-        assert!(!said.iter().any(|line| line.starts_with("notice:")), "{said:?}");
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "after\n", "{said:?}");
-        // (a request after an answer like that: the answer is not read either)
-        run.handle.commands.send(Command::Send("Thanks. Now put the word again in a.txt".into())).unwrap();
-        assert!(!said_in_order(&run).iter().any(|line| line.starts_with("notice:")));
-    }
-
-    /// Words the person adds to a turn that plainly ask for no changes make it read-only from there; words that do not say so leave a read-only turn as it is (lifting it is a request of its own).
-    #[test]
-    fn what_is_added_to_a_turn_can_make_it_read_only_and_cannot_lift_it() {
-        let dir = crate::in_container::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "before\n").unwrap();
-        let patch = || calls(&[("apply_patch", serde_json::json!({"edits": [{"path": "a.txt", "old_string": "before", "new_string": "after"}], "expected_files": ["a.txt"]}))]);
-        let (run, _) = scripted(dir.path(), vec![patch(), says("not written")], Mode::Auto);
-        run.handle.commands.send(Command::Send("Look at a.txt".into())).unwrap();
-        run.handle.interject.lock().unwrap().push("Actually, don't change anything.".to_string());
-        let said = said_in_order(&run);
-        assert!(said.iter().any(|line| line.starts_with("notice:")) && said.iter().any(|line| line.starts_with("ended:false:true:")), "{said:?}");
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "before\n");
-
-        let (run, _) = scripted(dir.path(), vec![calls(&[("read_file", serde_json::json!({"path": "a.txt"}))]), patch(), says("not written")], Mode::Auto);
-        run.handle.commands.send(Command::Send(NO_CHANGES.into())).unwrap();
-        run.handle.interject.lock().unwrap().push("それと、ついでに a.txt の中身も見て".to_string());
-        let said = said_in_order(&run);
-        assert!(said.iter().any(|line| line.starts_with("ended:false:true:")), "{said:?}");
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "before\n");
-    }
-
-    /// A session whose app was ended from outside leaves its scratch folder: the next one takes it away after a day, and no one's newer one.
-    #[test]
-    #[cfg(windows)]
-    fn scratch_folders_left_behind_are_taken_after_a_day_and_not_before() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let base = crate::in_container::tempdir().unwrap();
-        let (old, fresh, mine) = (base.path().join("old"), base.path().join("fresh"), base.path().join("mine"));
-        for folder in [&old, &fresh, &mine] {
-            std::fs::create_dir(folder).unwrap();
-            std::fs::write(folder.join("x.txt"), "x").unwrap();
-        }
-        let long_ago = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
-        // (FILE_FLAG_BACKUP_SEMANTICS: how a folder is opened to set its time)
-        for folder in [&old, &mine] {
-            std::fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(folder).unwrap().set_modified(long_ago).unwrap();
-        }
-        forget_old_scratch_folders(&mine);
-        assert!(!old.exists() && fresh.exists() && mine.exists(), "an old one goes, a new one stays, and the session's own stays whatever its age");
-    }
-
-    /// The turn's note names the scratch folder, and only for a request that asks for no changes. The folder is made, and is gone when the session's agent is.
-    #[test]
-    fn the_note_of_a_turn_with_no_changes_names_the_scratch_folder_and_it_goes_with_the_session() {
-        let dir = crate::in_container::tempdir().unwrap();
-        let (run, provider) = scripted(dir.path(), vec![says("a"), says("b")], Mode::Default);
-        run.handle.commands.send(Command::Send(NO_CHANGES.into())).unwrap();
-        until_end(&run, Decision::Reject);
-        run.handle.commands.send(Command::Send("次は何を見ますか".into())).unwrap();
-        until_end(&run, Decision::Reject);
-        let (first, second) = (provider.messages(0), provider.messages(1));
-        let scratch = scratch_of(run._sessions.path());
-        let noted = user_text(&first[2]);
-        assert!(noted.contains("## No Changes") && noted.contains(&scratch.display().to_string()), "{noted}");
-        assert!(scratch.is_dir(), "made for the turn");
-        assert_eq!(second.iter().filter(|message| user_text(message).contains("## No Changes")).count(), 1, "only the turn that asked has it");
-        drop(run);
-        // (the agent's thread ends when its commands do)
-        let waited = Instant::now();
-        while scratch.exists() && waited.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!scratch.exists(), "and gone with the session");
     }
 
     #[test]
