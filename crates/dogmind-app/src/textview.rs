@@ -408,21 +408,35 @@ impl Host {
     }
 
     /// The bar's page as tall as the view is now. The services tell the host of a range only when the range changes, and a new height alone changes none: a bar left with the page of a
-    /// taller view ends before the text does, and the wheel, which goes as far as the bar says, could not reach the last lines.
+    /// taller view ends before the text does, and the wheel, which goes as far as the bar says, could not reach the last lines. Also clamps the vertical scroll offset when the view grows
+    /// taller so a pasted multi-line draft is never left stranded with only its last line at the top above empty space.
     unsafe fn page_changed(&self) {
         if self.style() & WS_VSCROLL == 0 {
             return;
         }
         let call: unsafe extern "system" fn(*mut c_void, *mut i32, *mut i32, *mut i32, *mut i32, *mut i32) -> i32 = self.slot(slot::GET_VSCROLL);
-        let (mut page, mut on) = (0, 0);
+        let (mut least, mut most, mut pos, mut page, mut on) = (0, 0, 0, 0, 0);
+        if call(self.services.get(), &mut least, &mut most, &mut pos, &mut page, &mut on) < 0 {
+            return;
+        }
+        let max_pos = if on == 0 { 0 } else { (most - page).max(least) };
+        let mut current = POINT { x: 0, y: 0 };
+        let _ = self.send(WM_USER + 221, 0, std::ptr::addr_of_mut!(current) as isize); // EM_GETSCROLLPOS
+        if pos > max_pos || current.y > max_pos {
+            let mut target = POINT { x: current.x, y: max_pos };
+            let _ = self.send(WM_USER + 222, 0, std::ptr::addr_of_mut!(target) as isize); // EM_SETSCROLLPOS
+            let _ = call(self.services.get(), &mut least, &mut most, &mut pos, &mut page, &mut on);
+            InvalidateRect(self.window, std::ptr::null(), 0);
+        }
         // (with all of the text in view the bar is off, and its range is left from when there was more: a page given to it would turn it on)
-        if call(self.services.get(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut page, &mut on) < 0 || on == 0 {
+        if on == 0 {
             return;
         }
         let mut info: SCROLLINFO = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
-        info.fMask = SIF_PAGE | if self.style() & ES_DISABLENOSCROLL != 0 { SIF_DISABLENOSCROLL } else { 0 };
+        info.fMask = SIF_PAGE | SIF_POS | if self.style() & ES_DISABLENOSCROLL != 0 { SIF_DISABLENOSCROLL } else { 0 };
         info.nPage = page.max(0) as u32;
+        info.nPos = pos;
         SetScrollInfo(self.window, SB_VERT as _, &info, 1);
     }
 
@@ -433,6 +447,7 @@ impl Host {
         let rect = self.text_rect();
         activate(self.services.get(), &rect);
         self.laid_out.set(Some(rect));
+        self.page_changed();
     }
 
     /// A part to be drawn again once the window draws: added to what is missed already.
@@ -1187,6 +1202,30 @@ pub unsafe fn fade_edges(window: HWND, dips: i32) {
     if !host.is_null() && is_of_class(window) {
         (*host).fade.set(dips);
         InvalidateRect(window, std::ptr::null(), 0);
+    }
+}
+
+/// Clamps the vertical scroll position of `window` (either our windowless `textview` or a fallback `RICHEDIT50W`)
+/// so expanding the composer after pasting multi-line text pulls earlier lines back into view instead of leaving
+/// only the last line at the top above blank space.
+pub unsafe fn clamp_scroll(window: HWND) {
+    let host = GetWindowLongPtrW(window, 0) as *const Host;
+    if !host.is_null() && is_of_class(window) {
+        (*host).page_changed();
+        return;
+    }
+    let mut info: SCROLLINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+    info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    if GetScrollInfo(window, SB_VERT, &mut info) == 0 {
+        return;
+    }
+    let max_pos = (info.nMax + 1 - info.nPage as i32).max(info.nMin).max(0);
+    let mut pos = POINT { x: 0, y: 0 };
+    SendMessageW(window, WM_USER + 221, 0, std::ptr::addr_of_mut!(pos) as LPARAM); // EM_GETSCROLLPOS
+    if pos.y > max_pos {
+        pos.y = max_pos;
+        SendMessageW(window, WM_USER + 222, 0, std::ptr::addr_of_mut!(pos) as LPARAM); // EM_SETSCROLLPOS
     }
 }
 
@@ -2468,6 +2507,42 @@ mod tests {
                 page_at(height);
                 assert!(disabled(), "{height}");
             }
+            DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn growing_a_scrolled_composer_pulls_earlier_lines_back_into_view() {
+        unsafe {
+            register(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()));
+            let (class, title) = (crate::paint::wide(CLASS), crate::paint::wide(""));
+            let window = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_POPUP | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, 0, 0, 600, 32, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let set_height = |height: i32| {
+                let area = RECT { left: 0, top: 0, right: 560, bottom: height };
+                SendMessageW(window, EM_SETRECT, 0, std::ptr::addr_of!(area) as LPARAM);
+            };
+            let scroll_y = || {
+                let mut pos = POINT { x: 0, y: 0 };
+                SendMessageW(window, WM_USER + 221, 0, std::ptr::addr_of_mut!(pos) as LPARAM); // EM_GETSCROLLPOS
+                pos.y
+            };
+            set_height(32);
+            let pasted = crate::paint::wide("line 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5\r\nline 6\r\nline 7\r\nline 8\r\nlast line");
+            SendMessageW(window, 0xC2, 0, pasted.as_ptr() as LPARAM); // EM_REPLACESEL
+            // Simulate the 1-line box scrolled down to its last line (as RichEdit does on paste in a focused composer).
+            let mut bottom = POINT { x: 0, y: 10_000 };
+            SendMessageW(window, WM_USER + 222, 0, std::ptr::addr_of_mut!(bottom) as LPARAM); // EM_SETSCROLLPOS
+            let scrolled_at_one_line = scroll_y();
+            assert!(scrolled_at_one_line > 0, "1-line box must be scrolled down to the last line");
+
+            // Expanding to a taller-but-still-scrolling height pulls earlier lines back down into view.
+            set_height(80);
+            let scrolled_at_mid = scroll_y();
+            assert!(scrolled_at_mid < scrolled_at_one_line, "growing box from 32 to 80 must reduce scroll_y ({scrolled_at_mid} < {scrolled_at_one_line})");
+
+            // Expanding enough to hold all lines pulls scroll_y all the way back to 0.
+            set_height(400);
+            assert_eq!(scroll_y(), 0, "expanding to fit all lines must scroll back to top");
             DestroyWindow(window);
         }
     }

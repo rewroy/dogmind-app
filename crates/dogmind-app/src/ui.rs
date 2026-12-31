@@ -6776,7 +6776,7 @@ impl App {
                     format!("Tools        {}", self.current_session.as_deref().and_then(session::tools_of).map_or("this session has not saved its own".to_string(), |tools| session::describe_tools(&tools))),
                     status_line("Engine", &engine_line),
                     status_line("Provider", &provider),
-                    status_line("Model", &self.model),
+                    status_line("Model", &self.displayed_model_label()),
                     status_line("Connection", t(&self.connection)),
                     status_line("Folder", &self.workspace.display()),
                     status_line("Branch", self.branch.as_deref().unwrap_or(t("none"))),
@@ -7040,10 +7040,43 @@ impl App {
         true
     }
 
+    /// Human-readable label for the active model in the session bar and right-hand Engine section:
+    /// shows the configured model/quantization for the embedded Straydog (even while switching/loading),
+    /// and appends `LoRA` when Straydog reports loaded LoRA adapters in `/v1/models`.
+    fn displayed_model_label(&self) -> String {
+        let active = self.settings.active_provider();
+        let embedded = active.is_some_and(|provider| provider.kind == Kind::Embedded);
+        let provider = active.map_or(String::new(), |provider| provider.name.clone());
+        let mut label = if !self.model.is_empty() {
+            let mut base = self.model.clone();
+            if embedded {
+                if let Some(installed) = self.vision_installed() {
+                    let quant = &installed.bundle.quant;
+                    if !quant.is_empty() && !base.contains(quant.as_str()) {
+                        base = format!("{base} · {quant}");
+                    }
+                }
+            }
+            base
+        } else if embedded {
+            match self.vision_installed() {
+                Some(installed) => match installed.bundle.model.as_deref() {
+                    Some(model) => format!("{model} · {}", installed.bundle.quant),
+                    None => installed.bundle.quant,
+                },
+                None => provider,
+            }
+        } else {
+            provider
+        };
+        if self.server_info.as_ref().is_some_and(|info| !info.lora.is_empty()) && !label.is_empty() {
+            label.push_str(" · LoRA");
+        }
+        label
+    }
+
     unsafe fn update_chips(&self) {
-        let provider = self.settings.active_provider().map_or(String::new(), |provider| provider.name.clone());
-        // (which provider is in the menu: the name of the model is what changes, and what there is room for)
-        let label = if self.model.is_empty() { provider } else { self.model.clone() };
+        let label = self.displayed_model_label();
         // (said again for every note of a download that goes by on the status line: a chip given the words it has is drawn again for nothing)
         set_text_if_changed(self.model_chip, &label);
         let mode = if self.tasks.by_itself { Mode::Auto } else { self.current_mode() };
@@ -8422,10 +8455,10 @@ impl App {
                         Have::Here => t("Downloaded"),
                         Have::None => "",
                     };
-                    chosen.note_with_button(state, self.buttons[0]);
+                    if !state.is_empty() {
+                        chosen.note(state, if have == Have::InUse && self.model_update_needed { theme::warn() } else { theme::muted() });
+                    }
                     chosen.note(&entry.detail, theme::soft());
-                } else {
-                    chosen.buttons(0, &[self.buttons[0]]);
                 }
                 chosen.select(t("Graphics memory limit (GB)"), self.vram_slider);
                 chosen.select(t("Longest conversation (tokens)"), self.context_slider);
@@ -8460,7 +8493,7 @@ impl App {
                 }
                 chosen.note(&log, log_color);
                 chosen.y += s(ds::space::S);
-                chosen.buttons(0, &[self.buttons[2], self.buttons[3], self.buttons[4]]);
+                chosen.buttons(0, &[self.buttons[0], self.buttons[2], self.buttons[3], self.buttons[4]]);
                 form.adopt(models);
                 form.adopt(chosen);
                 // (the line between the two)
@@ -9011,6 +9044,23 @@ impl App {
         }
     }
 
+    /// Recomputes `catalog_have` from disk and `engine.toml`, refreshes the models list and right-pane controls
+    /// while keeping the currently chosen bundle selected.
+    unsafe fn refresh_catalog_have(&mut self) {
+        if self.catalog.is_empty() {
+            return;
+        }
+        let installed = self.vision_installed().map(|installed| installed.bundle);
+        let root = self.settings.models_folder.clone();
+        self.catalog_have = self.catalog.iter().map(|entry| have_of(entry, installed.as_ref(), root.as_deref())).collect();
+        let chosen = self.chosen_model();
+        self.fill_models(chosen);
+        self.update_quant_select();
+        self.show_setup_button();
+        self.update_vision_chip();
+        self.update_lora_chip();
+    }
+
     /// The models list from the catalog, grouped one row per model family, with `chosen` as the active bundle in the right pane.
     unsafe fn fill_models(&mut self, chosen: Option<usize>) {
         self.model_rows = model_rows(&self.catalog, &self.catalog_have, &self.model_query);
@@ -9540,9 +9590,10 @@ impl App {
             self.dashboard_hit = Some((rect(x - s(6), link.top, width + s(ds::space::M), row), url));
             engine_top = link.top;
         }
-        if !self.model.is_empty() {
+        let engine_label = self.displayed_model_label();
+        if !engine_label.is_empty() {
             engine_top -= row;
-            shapes.push(Shape::Text { area: rect(x, engine_top, width, row), text: self.model.clone(), font: FontKind::Small, color: theme::muted(), flags: ONE_LINE });
+            shapes.push(Shape::Text { area: rect(x, engine_top, width, row), text: engine_label, font: FontKind::Small, color: theme::muted(), flags: ONE_LINE });
         }
         if engine_top < foot {
             engine_top -= s(ds::size::QUEUE_STEP);
@@ -11700,6 +11751,7 @@ impl App {
             self.composer_lines = lines;
             self.layout();
             SendMessageW(self.composer, EM_SCROLLCARET, 0, 0);
+            crate::textview::clamp_scroll(self.composer);
         }
     }
 
@@ -12814,9 +12866,14 @@ impl App {
             .then(|| tf("Improve Japanese (LoRA, {0})", &[&crate::lora::mb_file(crate::lora::JA_BYTES)]))
     }
 
-    /// The installed Qwen4 model when the Models page is currently focused on it.
+    /// The installed Qwen4 model whenever both the installed model and the selected Models row are Qwen4-35B-A3B.
+    /// The Japanese-fix LoRA lives beside the model family folder and applies across quantizations.
     fn lora_for_installed(&self) -> Option<crate::vision::Installed> {
-        let installed = self.vision_for_installed()?;
+        let chosen_model = self.chosen_entry()?.bundle.as_ref()?.model.as_deref();
+        if !crate::lora::supports_ja_lora(chosen_model) {
+            return None;
+        }
+        let installed = self.vision_installed()?;
         crate::lora::supports_ja_lora(installed.bundle.model.as_deref()).then_some(installed)
     }
 
@@ -12827,7 +12884,7 @@ impl App {
         }
         match self.lora_for_installed() {
             Some(installed) => self.settings.qwen4_ja_lora && crate::lora::find_ja(&installed).is_some(),
-            None => self.lora_wanted,
+            None => self.lora_wanted || self.settings.qwen4_ja_lora,
         }
     }
 
@@ -12857,7 +12914,12 @@ impl App {
             return;
         }
         let Some(installed) = self.lora_for_installed() else {
-            self.lora_wanted = !self.lora_wanted;
+            let next = !(self.lora_wanted || self.settings.qwen4_ja_lora);
+            self.lora_wanted = next;
+            if self.settings.qwen4_ja_lora != next {
+                self.settings.qwen4_ja_lora = next;
+                self.save();
+            }
             self.update_lora_chip();
             self.layout();
             return;
@@ -12868,21 +12930,25 @@ impl App {
             return;
         }
         let has_file = crate::lora::find_ja(&installed).is_some();
+        let should_restart = self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded)
+            && (self.engine.is_some() || (!self.engine_waits && !self.connect_failed));
         if self.settings.qwen4_ja_lora && has_file {
             self.settings.qwen4_ja_lora = false;
+            self.lora_wanted = false;
             self.save();
             self.update_lora_chip();
             self.layout();
-            if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) && !self.engine_waits && !self.connect_failed {
+            if should_restart {
                 self.engine = None;
                 self.connect();
             }
         } else if has_file {
             self.settings.qwen4_ja_lora = true;
+            self.lora_wanted = true;
             self.save();
             self.update_lora_chip();
             self.layout();
-            if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) && !self.engine_waits && !self.connect_failed {
+            if should_restart {
                 self.engine = None;
                 self.connect();
             }
@@ -16423,6 +16489,9 @@ impl App {
                 let _ = self.agent.commands.send(Command::Provider(provider, model, window));
                 let _ = self.agent.commands.send(Command::ServedModel(served));
                 self.update_status();
+                if self.panel == Panel::Chat {
+                    self.layout();
+                }
                 self.send_effort();
                 if !self.attachments.is_empty() || self.queued.iter().any(|item| !item.images.is_empty()) {
                     self.tell_about_vision();
@@ -16707,8 +16776,8 @@ impl App {
                     }
                     return;
                 }
-                // (shown from what was kept, and the engine says otherwise now, as what it recommends follows the free memory: the model chosen in the list stays chosen)
-                let chosen = if self.catalog_from_kept { self.chosen_model().and_then(|at| self.catalog.get(at)).map(|entry| entry.bundle.clone()) } else { None };
+                // Keep whatever model/quantization the person is currently inspecting when a background catalog refresh arrives.
+                let chosen = self.chosen_model().and_then(|at| self.catalog.get(at)).map(|entry| entry.bundle.clone());
                 self.catalog_from_kept = false;
                 match result {
                     Ok(catalog) => {
@@ -16954,6 +17023,7 @@ impl App {
                 match result {
                     Ok(_) => {
                         self.settings.qwen4_ja_lora = true;
+                        self.lora_wanted = true;
                         self.save();
                         if self.panel == Panel::Models {
                             self.panel_log.clear();
@@ -16961,7 +17031,9 @@ impl App {
                             self.update_lora_chip();
                             self.layout();
                         }
-                        if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) && !self.engine_waits && !self.connect_failed {
+                        if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded)
+                            && (self.engine.is_some() || (!self.engine_waits && !self.connect_failed))
+                        {
                             self.engine = None;
                             self.connect();
                         }
@@ -17044,6 +17116,15 @@ impl App {
                         }
                         None => {}
                     }
+                    // Switching or setting up a local model from Models on this PC makes this PC's embedded engine active.
+                    if !self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
+                        if let Some(name) = self.settings.providers.iter().find(|provider| provider.kind == Kind::Embedded).map(|provider| provider.name.clone()) {
+                            self.settings.active = name;
+                            self.save();
+                        }
+                    }
+                    self.refresh_catalog_have();
+                    self.update_status();
                 }
                 // (setup rewrote the settings for the vision file, and has no word for DFlash2: the drafter they named is put back, however the setup ended)
                 if let Some(before) = kept {
@@ -17225,7 +17306,7 @@ impl App {
             || (promoted_waiting && matches!(chosen_have, Some(Have::InUse | Have::Here)));
         self.setup_drafter_wanted = Some(drafter.is_some());
         self.setup_lora_wanted = crate::lora::supports_ja_lora(entry.bundle.as_ref().and_then(|b| b.model.as_deref()))
-            && if self.lora_for_installed().is_some() { self.settings.qwen4_ja_lora } else { self.lora_wanted };
+            && if self.lora_for_installed().is_some() { self.settings.qwen4_ja_lora } else { self.lora_wanted || self.settings.qwen4_ja_lora };
         self.run_setup(straydog, args, tf("Setting up {0}...", &[&entry.name]));
     }
 
@@ -17239,6 +17320,11 @@ impl App {
         // A verify needs the files to itself, and its VRAM probe needs the card. (The drafter's fetch needs neither.)
         if self.setup_holds_off_the_engine() {
             self.engine = None;
+            self.connected = false;
+            self.model.clear();
+            self.served_model = None;
+            self.server_info = None;
+            self.update_status();
         }
         self.show_setup_status(first_words);
         let (poster, cancel, config, lora_after) = (self.poster.clone(), self.setup_cancel.clone(), engine::config_path(&self.folder), self.setup_lora_wanted);
@@ -20241,8 +20327,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                             }
                         }
                         Some(ModelRow::Heading(_)) => {
-                            let chosen = app.model_chosen;
-                            app.fill_models(chosen);
+                            let row = app.model_chosen.and_then(|chosen| {
+                                app.model_rows.iter().position(|row| matches!(row, ModelRow::Model { bundles, .. } if bundles.contains(&chosen)))
+                            });
+                            SendMessageW(app.list, LB_SETCURSEL, row.unwrap_or(usize::MAX), 0);
                         }
                         None => {}
                     }

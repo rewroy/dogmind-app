@@ -1274,7 +1274,18 @@ impl Client {
             Value::Null => false,
             _ => true,
         });
-        Ok(ServerInfo { model, models: models_list, context, total_slots, straydog, vision, suppresses_letters, tool_writing, reasoning_off, image_digests, latest_reminder, system_after_first, dspark_placed })
+        let lora: Vec<String> = meta
+            .pointer("/placement/placement/lora")
+            .or_else(|| meta.pointer("/placement/lora"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("file").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(ServerInfo { model, models: models_list, context, total_slots, straydog, vision, suppresses_letters, tool_writing, reasoning_off, image_digests, latest_reminder, system_after_first, dspark_placed, lora })
     }
 }
 
@@ -1319,6 +1330,8 @@ pub struct ServerInfo {
     pub system_after_first: Option<bool>,
     /// Whether the server placed its model's DSpark drafter (`/v1/models` `meta.placement.dspark`): false where it left it out, none where it says nothing.
     pub dspark_placed: Option<bool>,
+    /// Filenames of LoRA adapters reported as loaded by Straydog (`/v1/models` `meta.placement.placement.lora`).
+    pub lora: Vec<String>,
 }
 
 impl ServerInfo {
@@ -2277,7 +2290,7 @@ mod tests {
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..n]);
                 let (status, body) = if head.starts_with("GET /sub/v1/models ") {
-                    ("200 OK", json!({"data": [{"id": "Qwen4-35B-A3B", "owned_by": "straydog", "meta": {"n_ctx": 131072, "vision": true, "tool_writing": true, "reasoning_off": true, "image_digests": true, "latest_reminder": true, "system_after_first": false, "suppress": [NOT_CP932_HAN], "placement": {"speculative_drafts": 0, "placement": {"dspark": false}}}}, {"id": "second-model"}]}).to_string())
+                    ("200 OK", json!({"data": [{"id": "Qwen4-35B-A3B", "owned_by": "straydog", "meta": {"n_ctx": 131072, "vision": true, "tool_writing": true, "reasoning_off": true, "image_digests": true, "latest_reminder": true, "system_after_first": false, "suppress": [NOT_CP932_HAN], "placement": {"speculative_drafts": 0, "placement": {"dspark": false, "lora": [{"file": "qwen4-35b-a3b-langfix-ja.gguf", "strength": 1.0}]}}}}, {"id": "second-model"}]}).to_string())
                 } else {
                     ("404 Not Found", "{}".to_string())
                 };
@@ -2292,6 +2305,7 @@ mod tests {
         assert!(info.straydog && info.vision == Some(true) && info.tool_writing && info.reasoning_off && info.image_digests && info.latest_reminder && info.suppresses_letters);
         assert_eq!(info.system_after_first, Some(false));
         assert_eq!(info.dspark_placed, Some(false), "a partly resident Inkling leaves DSpark out");
+        assert_eq!(info.lora, vec!["qwen4-35b-a3b-langfix-ja.gguf"]);
         client.reasoning_off = false;
         assert!(!client.close_thinking_once());
         assert!(!client.require_call_once());
