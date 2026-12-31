@@ -50,7 +50,15 @@ struct Candidate {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Result {
     Ready(String),
+    ReadyNeedsModelUpdate(String),
     ModelNotReady(String),
+    Failed(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ModelCheck {
+    Ready,
+    NeedsUpdate(String),
     Failed(String),
 }
 
@@ -303,9 +311,28 @@ thread_local! {
     static TEST_CHECK_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
 fn check_model(exe: &Path, settings: &Settings, data: &Path) -> std::result::Result<(), String> {
+    match check_model_status(exe, settings, data) {
+        ModelCheck::Ready => Ok(()),
+        ModelCheck::NeedsUpdate(reason) | ModelCheck::Failed(reason) => Err(reason),
+    }
+}
+
+/// Checks whether the currently installed model needs an update for `exe` (fast, non-hashing `--check-model`).
+/// Returns `Some(true)` if a pinned model update is required, `Some(false)` if ready, or `None` if
+/// the check could not determine status (timeout / error), so callers never overwrite known state.
+pub fn check_installed_model_needs_update(exe: &Path, settings: &Settings, data: &Path) -> Option<bool> {
+    match check_model_status(exe, settings, data) {
+        ModelCheck::Ready => Some(false),
+        ModelCheck::NeedsUpdate(_) => Some(true),
+        ModelCheck::Failed(_) => None,
+    }
+}
+
+fn check_model_status(exe: &Path, settings: &Settings, data: &Path) -> ModelCheck {
     if !engine::is_set_up(data) {
-        return Ok(());
+        return ModelCheck::Ready;
     }
     let mut check_settings = engine::resolved_settings_for(exe, settings, data);
     check_settings.keep_conversation = false;
@@ -321,12 +348,15 @@ fn check_model(exe: &Path, settings: &Settings, data: &Path) -> std::result::Res
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let mut child = command.spawn().map_err(|error| {
-        tf(
-            "The new Straydog model check could not start: {0}",
-            &[&error],
-        )
-    })?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return ModelCheck::Failed(tf(
+                "The new Straydog model check could not start: {0}",
+                &[&error],
+            ));
+        }
+    };
     // Drain stdout and stderr concurrently so output larger than the ~4 KiB Windows pipe buffer never deadlocks try_wait().
     fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
@@ -341,15 +371,17 @@ fn check_model(exe: &Path, settings: &Settings, data: &Path) -> std::result::Res
     let err_reader = drain(child.stderr.take());
     let start = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => return ModelCheck::Failed(error.to_string()),
         }
         if start.elapsed() >= model_check_limit() {
             let _ = child.kill();
             let _ = child.wait();
             let _ = out_reader.join();
             let _ = err_reader.join();
-            return Err(t("The new Straydog model check timed out.").into());
+            return ModelCheck::Failed(t("The new Straydog model check timed out.").into());
         }
         std::thread::sleep(Duration::from_millis(25));
     };
@@ -358,24 +390,156 @@ fn check_model(exe: &Path, settings: &Settings, data: &Path) -> std::result::Res
     if status.success() {
         let said = String::from_utf8_lossy(&stdout);
         if said.lines().count() == 1 && said.starts_with("Straydog model ready: ") {
-            return Ok(());
+            return ModelCheck::Ready;
         }
-        return Err(t("The new Straydog returned an unreadable model check result.").into());
+        return ModelCheck::Failed(t("The new Straydog returned an unreadable model check result.").into());
     }
     if status.code() == Some(2) {
-        return Err(
+        return ModelCheck::Failed(
             t("The new Straydog does not support model checks, so it was not selected.").into(),
         );
     }
-    let reason = String::from_utf8_lossy(&stderr)
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    let reason = stderr_text
         .lines()
         .next()
         .unwrap_or(t("Model check failed."))
         .to_string();
-    Err(tf(
+    let error_line = stderr_text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(&reason);
+    if status.code() == Some(1) && missing_configured_path(data, error_line) {
+        return ModelCheck::Ready;
+    }
+    if status.code() == Some(1) && is_model_update_error(data, &stderr_text) {
+        return ModelCheck::NeedsUpdate(reason);
+    }
+    ModelCheck::Failed(tf(
         "The new Straydog cannot use this model: {0}",
         &[&reason],
     ))
+}
+
+/// Whether a filename is a model-specific GGUF shard that `straydog setup` can safely replace
+/// when a bundle updates (matching Straydog's `is_replaceable_shard` rule).
+fn is_replaceable_gguf_name(name: &str) -> bool {
+    let base = Path::new(name.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    base.ends_with(".gguf") && !base.starts_with("mmproj")
+}
+
+/// Extracts a leading filename token (up to whitespace, `)`, `;`, `:`, or end of string)
+/// and checks whether it is a replaceable model-specific GGUF shard (excluding `mmproj*`).
+fn leading_replaceable_gguf(rest: &str) -> bool {
+    let token = rest
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || matches!(c, ')' | ';' | ':'))
+        .next()
+        .unwrap_or("");
+    is_replaceable_gguf_name(token)
+}
+
+/// Whether a Straydog startup error is caused by transient host/GPU resource exhaustion
+/// (such as another process holding VRAM or the GPU budget being too small for the model)
+/// rather than a broken engine build. Such failures must not roll back a newly selected
+/// Straydog release or permanently block it in `failed.txt`.
+pub fn is_transient_resource_start_error(text: &str) -> bool {
+    text.lines().any(|line| {
+        if line.contains("the GPU budget cannot hold ")
+            || line.contains("too little free GPU memory for Straydog")
+            || line.contains("another process holds its memory")
+            || line.contains("the reduced startup budget is still too small for this placement")
+            || line.contains("not enough GPU memory to serve this request")
+        {
+            return true;
+        }
+        line.to_ascii_lowercase().contains("out of memory")
+    })
+}
+
+/// Whether a Straydog `--check-model` or startup error indicates that an existing model's
+/// replaceable GGUF shard on disk no longer matches the new Straydog release's pinned asset
+/// size/verity (e.g. the model was updated to a new quantization/version). Excludes OS I/O
+/// errors and non-shard files so genuine engine regressions still roll back normally.
+pub fn is_model_update_error(data: &Path, text: &str) -> bool {
+    let Ok(config) = fs::read_to_string(engine::config_path(data)) else {
+        return false;
+    };
+    let Some(model_path) = crate::vision::value_of(&config, "model") else {
+        return false;
+    };
+    if model_path.is_empty() || !Path::new(&model_path).is_dir() {
+        return false;
+    }
+    text.lines().any(|line| {
+        if line.contains("(os error ") {
+            return false;
+        }
+        if let Some((before, _)) = line.split_once(" bytes where the pinned file has ") {
+            if let Some((path, _)) = before.rsplit_once(": ") {
+                return is_replaceable_gguf_name(path);
+            }
+        }
+        if let Some((_, rest)) = line.split_once(" (not the pinned ") {
+            if let Some((name, _)) = rest.split_once(')') {
+                return is_replaceable_gguf_name(name);
+            }
+        }
+        if let Some((_, rest)) = line.split_once("Straydog asset size mismatch: ") {
+            return leading_replaceable_gguf(rest);
+        }
+        if let Some((_, rest)) = line.split_once("Straydog verity tree of ") {
+            if let Some((name, _)) = rest.split_once(':') {
+                return is_replaceable_gguf_name(name);
+            }
+        }
+        if let Some((_, rest)) = line.split_once("verity digest mismatch: ") {
+            return leading_replaceable_gguf(rest);
+        }
+        if let Some((_, rest)) = line.split_once("size mismatch: ") {
+            if let Some((name, _)) = rest.split_once(" (run `straydog fetch`") {
+                return is_replaceable_gguf_name(name);
+            }
+        }
+        false
+    })
+}
+
+/// Whether `--check-model` failed only because a path written in `engine.toml`
+/// (`model`, `model_draft`, or `model_vision`) no longer exists on disk (e.g. the user
+/// deleted or moved an old model folder). In that case the new `straydog.exe` already
+/// started, loaded its libraries, and parsed our flags, so a stale path must not block
+/// updating Straydog.
+fn missing_configured_path(data: &Path, error_line: &str) -> bool {
+    let (key, prefix) = if error_line.starts_with("model ") {
+        ("model", "model ")
+    } else if error_line.starts_with("drafter ") {
+        ("model_draft", "drafter ")
+    } else if error_line.starts_with("vision encoder ") {
+        ("model_vision", "vision encoder ")
+    } else {
+        return false;
+    };
+    let Ok(config) = fs::read_to_string(engine::config_path(data)) else {
+        return false;
+    };
+    let Some(path) = crate::vision::value_of(&config, key) else {
+        return false;
+    };
+    if path.is_empty() {
+        return false;
+    }
+    let matches_error = error_line
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix(&path))
+        .is_some_and(|tail| tail.starts_with(": "))
+        || (key == "model" && error_line == format!("model directory not found: {path}"));
+    matches_error
+        && matches!(fs::metadata(&path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn root(data: &Path) -> PathBuf {
@@ -459,6 +623,9 @@ pub fn mark_ready(data: &Path, started: &Path) {
         selected(data).and_then(|exe| exe.parent()?.file_name()?.to_str().map(str::to_string));
     if pending.is_some() && pending.as_deref().map(str::trim) == active.as_deref() {
         let _ = fs::remove_file(root(data).join(PENDING));
+    }
+    if let Some(version) = active.as_deref().and_then(|name| name.strip_prefix('v')) {
+        clear_failed_if_matches(data, version);
     }
 }
 
@@ -677,7 +844,7 @@ pub fn look_and_stage_with_metered(settings: &Settings, data: &Path, stop: &Atom
             None => not(t("No Straydog release for this PC was found on GitHub.").into(), true),
         };
     };
-    if failed_before(data, &release) {
+    if should_skip_failed(asked, data, &release) {
         return not(tf("Straydog {0} failed to start on this PC before, so it was not fetched again.", &[&release.version]), true);
     }
     if !asked && metered {
@@ -744,11 +911,28 @@ fn running_engine(data: &Path) -> Option<PathBuf> {
     selected(data).or_else(|| bundled.is_file().then_some(bundled))
 }
 
-/// Whether this release's engine was selected before and failed to start (its version in [`FAILED`]): it is not fetched again.
+/// Whether this release's engine was selected before and failed to start (its version in [`FAILED`]): it is not fetched again automatically.
 fn failed_before(data: &Path, release: &Candidate) -> bool {
     fs::read_to_string(root(data).join(FAILED))
         .ok()
         .is_some_and(|failed| failed.trim() == format!("v{}", release.version))
+}
+
+/// Automatic background checks skip a release recorded in [`FAILED`]; an explicit manual check (`asked == true`)
+/// is allowed to retry so the user can recover after fixing an external condition (such as VRAM pressure or model updates).
+fn should_skip_failed(asked: bool, data: &Path, release: &Candidate) -> bool {
+    !asked && failed_before(data, release)
+}
+
+/// Removes [`FAILED`] when it matches `version`, once that version has been staged again or started cleanly.
+fn clear_failed_if_matches(data: &Path, version: &str) {
+    let path = root(data).join(FAILED);
+    if fs::read_to_string(&path)
+        .ok()
+        .is_some_and(|failed| failed.trim() == format!("v{version}"))
+    {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// The engine for a first start, asked for by the person (the setup's "Straydog on this PC") where this app has none: the newest release's,
@@ -793,7 +977,9 @@ pub fn fetch_first(settings: &Settings, data: &Path, stop: &AtomicBool, told: &m
         result
     };
     match stage_with(&release, None, settings, data, stop, &mut fetch) {
-        Result::Ready(_) => selected(data).ok_or_else(|| t("The fetched Straydog engine could not be selected.").to_string()),
+        Result::Ready(_) | Result::ReadyNeedsModelUpdate(_) => {
+            selected(data).ok_or_else(|| t("The fetched Straydog engine could not be selected.").to_string())
+        }
         Result::ModelNotReady(reason) | Result::Failed(reason) => Err(reason),
     }
 }
@@ -802,11 +988,15 @@ pub fn fetch_first(settings: &Settings, data: &Path, stop: &AtomicBool, told: &m
 /// the person's one restart brings with the app's own update, so that the engine never changes under a conversation.
 fn staged(data: &Path, version: &str, running: Option<&Path>) -> std::io::Result<()> {
     if running.is_none() {
-        return select(data, version);
+        select(data, version)?;
+        clear_failed_if_matches(data, version);
+        return Ok(());
     }
     let folder = root(data);
     flushed_partial(&folder.join("waiting.partial"), version)?;
-    fs::rename(folder.join("waiting.partial"), folder.join(WAITING))
+    fs::rename(folder.join("waiting.partial"), folder.join(WAITING))?;
+    clear_failed_if_matches(data, version);
+    Ok(())
 }
 
 /// The engine that waits for the app's next start ([`staged`]): its version, where its folder holds it and it is not the one selected.
@@ -815,6 +1005,32 @@ pub fn waiting(data: &Path) -> Option<String> {
     let here = plain_version(&version) && root(data).join(format!("v{version}")).join("straydog.exe").is_file();
     let selected_now = selected(data).and_then(|exe| exe.parent()?.file_name()?.to_str().map(str::to_string));
     (here && selected_now.as_deref() != Some(format!("v{version}").as_str())).then_some(version)
+}
+
+/// The engine executable waiting for the app's next start ([`waiting`]), if present and
+/// no custom `settings.straydog` path overrides the managed engine.
+pub fn waiting_exe(settings: &Settings, data: &Path) -> Option<PathBuf> {
+    if settings.straydog.is_some() {
+        return None;
+    }
+    let version = waiting(data)?;
+    let path = root(data).join(format!("v{version}")).join("straydog.exe");
+    path.is_file().then_some(path)
+}
+
+/// The engine executable to query or use for model management: custom path in settings if set,
+/// else a staged waiting update if present, else the currently active engine.
+pub fn effective_engine(settings: &Settings, data: &Path) -> Option<PathBuf> {
+    if settings.straydog.is_some() {
+        return engine::find(settings);
+    }
+    waiting_exe(settings, data).or_else(|| engine::find(settings))
+}
+
+/// Clears `PENDING` for `attempted` without rolling back (used when the new engine started cleanly
+/// and stopped only because the configured model needs to be updated to its new version).
+pub fn clear_pending(data: &Path, attempted: &Path) {
+    mark_ready(data, attempted);
 }
 
 /// At the app's start, before any engine runs: the engine that waits is selected (its first start may roll it back, as any update's), and no
@@ -861,11 +1077,17 @@ where
                 && version(&ready).as_deref() == Some(release.version.as_str())
             {
                 grant_worker_access(&version_folder)?;
-                if let Err(reason) = check_model(&ready, settings, data) {
-                    return Ok(Result::ModelNotReady(reason));
+                match check_model_status(&ready, settings, data) {
+                    ModelCheck::Ready => {
+                        staged(data, &release.version, running).map_err(|error| error.to_string())?;
+                        return Ok(Result::Ready(release.version.clone()));
+                    }
+                    ModelCheck::NeedsUpdate(_) => {
+                        staged(data, &release.version, running).map_err(|error| error.to_string())?;
+                        return Ok(Result::ReadyNeedsModelUpdate(release.version.clone()));
+                    }
+                    ModelCheck::Failed(reason) => return Ok(Result::ModelNotReady(reason)),
                 }
-                staged(data, &release.version, running).map_err(|error| error.to_string())?;
-                return Ok(Result::Ready(release.version.clone()));
             }
             fs::remove_dir_all(&version_folder).map_err(|error| error.to_string())?;
         }
@@ -940,7 +1162,8 @@ where
             return Err(t("The engine version disagrees with the release tag.").into());
         }
         grant_worker_access(&partial)?;
-        if let Err(reason) = check_model(&exe, settings, data) {
+        let model_check = check_model_status(&exe, settings, data);
+        if let ModelCheck::Failed(reason) = model_check {
             fs::rename(&partial, &version_folder).map_err(|error| error.to_string())?;
             return Ok(Result::ModelNotReady(reason));
         }
@@ -949,14 +1172,17 @@ where
         }
         fs::rename(&partial, &version_folder).map_err(|error| error.to_string())?;
         staged(data, &release.version, running).map_err(|error| error.to_string())?;
-        Ok(Result::Ready(release.version.clone()))
+        match model_check {
+            ModelCheck::NeedsUpdate(_) => Ok(Result::ReadyNeedsModelUpdate(release.version.clone())),
+            _ => Ok(Result::Ready(release.version.clone())),
+        }
     };
     let outcome = attempt().unwrap_or_else(Result::Failed);
     match &outcome {
         Result::Failed(reason) | Result::ModelNotReady(reason) => log_failure(data, reason),
-        Result::Ready(_) => {}
+        Result::Ready(_) | Result::ReadyNeedsModelUpdate(_) => {}
     }
-    if !matches!(outcome, Result::Ready(_)) {
+    if !matches!(outcome, Result::Ready(_) | Result::ReadyNeedsModelUpdate(_)) {
         let _ = fs::remove_dir_all(&partial);
     }
     outcome
@@ -1941,6 +2167,305 @@ mod tests {
         assert!(check_model(&unknown, &settings, data.path())
             .unwrap_err()
             .contains("Straydog"));
+    }
+
+    /// When `engine.toml` points to a model, drafter, or vision path the user deleted or moved,
+    /// `straydog --check-model` still proves the new binary starts and parses flags, so a
+    /// missing-path error (os error 2) does not block updating Straydog — while real errors
+    /// (unsupported flags, other check failures, or errors on an existing path) still block it.
+    #[test]
+    fn a_model_check_allows_updating_when_the_configured_path_no_longer_exists_on_disk() {
+        if crate::in_container::cannot_run(crate::in_container::FOLDERS) {
+            return;
+        }
+        let data = crate::in_container::tempdir().unwrap();
+        let source = data.path().join("stale_check.rs");
+        fs::write(&source, r#"
+            fn main() {
+                let args: Vec<String> = std::env::args().collect();
+                if args.iter().any(|arg| arg == "--version") {
+                    println!("straydog 0.1.35");
+                    return;
+                }
+                if !args.iter().any(|arg| arg == "--check-model") {
+                    std::process::exit(2);
+                }
+                let at = args.iter().position(|arg| arg == "--config").unwrap();
+                let cfg = std::fs::read_to_string(&args[at + 1]).unwrap();
+                let mode = std::env::current_exe().unwrap();
+                let name = mode.file_stem().unwrap().to_str().unwrap();
+                let extract = |key: &str| -> Option<String> {
+                    cfg.lines().find_map(|line| {
+                        let (k, v) = line.split_once('=')?;
+                        (k.trim() == key).then(|| v.trim().trim_matches('\'').to_string())
+                    })
+                };
+                match name {
+                    "missing_model" => {
+                        let p = extract("model").unwrap();
+                        eprintln!("model {p}: The system cannot find the file specified. (os error 2)");
+                        std::process::exit(1);
+                    }
+                    "warn_then_missing_model" => {
+                        let p = extract("model").unwrap();
+                        eprintln!("pins warning: ignored");
+                        eprintln!("model {p}: The system cannot find the file specified. (os error 2)");
+                        std::process::exit(1);
+                    }
+                    "missing_drafter" => {
+                        let p = extract("model_draft").unwrap();
+                        eprintln!("drafter {p}: The system cannot find the file specified. (os error 2)");
+                        std::process::exit(1);
+                    }
+                    "missing_vision" => {
+                        let p = extract("model_vision").unwrap();
+                        eprintln!("vision encoder {p}: The system cannot find the file specified. (os error 2)");
+                        std::process::exit(1);
+                    }
+                    "other_error" => {
+                        eprintln!("the verification tree is missing");
+                        std::process::exit(1);
+                    }
+                    "bad_flag" => {
+                        let p = extract("model").unwrap();
+                        eprintln!("model {p}: The system cannot find the file specified. (os error 2)");
+                        std::process::exit(2);
+                    }
+                    _ => std::process::exit(3),
+                }
+            }
+        "#).unwrap();
+        let missing_model = data.path().join("missing_model.exe");
+        assert!(Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg(&source)
+            .arg("-o")
+            .arg(&missing_model)
+            .status()
+            .unwrap()
+            .success());
+        let warn_then_missing = data.path().join("warn_then_missing_model.exe");
+        let missing_drafter = data.path().join("missing_drafter.exe");
+        let missing_vision = data.path().join("missing_vision.exe");
+        let other_error = data.path().join("other_error.exe");
+        let bad_flag = data.path().join("bad_flag.exe");
+        for copy in [&warn_then_missing, &missing_drafter, &missing_vision, &other_error, &bad_flag] {
+            fs::copy(&missing_model, copy).unwrap();
+        }
+        let settings = Settings::default();
+        let gone_model = data.path().join("deleted-model");
+        let gone_drafter = data.path().join("deleted-drafter");
+        let gone_vision = data.path().join("deleted-mmproj.gguf");
+        let existing_model = data.path().join("existing-model");
+        fs::create_dir(&existing_model).unwrap();
+
+        fs::write(
+            engine::config_path(data.path()),
+            format!(
+                "model = '{}'\nmodel_draft = '{}'\nmodel_vision = '{}'\n",
+                gone_model.display(),
+                gone_drafter.display(),
+                gone_vision.display(),
+            ),
+        ).unwrap();
+        assert!(check_model(&missing_model, &settings, data.path()).is_ok());
+        assert!(check_model(&warn_then_missing, &settings, data.path()).is_ok());
+        assert!(check_model(&missing_drafter, &settings, data.path()).is_ok());
+        assert!(check_model(&missing_vision, &settings, data.path()).is_ok());
+        assert!(check_model(&other_error, &settings, data.path())
+            .unwrap_err()
+            .contains("verification tree is missing"));
+        assert!(check_model(&bad_flag, &settings, data.path())
+            .unwrap_err()
+            .contains("Straydog"));
+
+        // When the configured model folder actually exists on disk, a `model <path>: ...`
+        // failure is a genuine incompatibility and must still block the update.
+        fs::write(
+            engine::config_path(data.path()),
+            format!("model = '{}'\n", existing_model.display()),
+        ).unwrap();
+        assert!(check_model(&missing_model, &settings, data.path()).is_err());
+
+        // When the configured model folder exists and `--check-model` reports a pinned file
+        // size/verity mismatch (model updated to a new version), `is_model_update_error`
+        // recognizes it so the Straydog update proceeds and Dogmind guides the user to update.
+        let size_err = format!(
+            "{}: 24719106144 bytes where the pinned file has 25096552544",
+            existing_model.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf").display()
+        );
+        assert!(is_model_update_error(data.path(), &size_err));
+        assert!(is_model_update_error(data.path(), "tree root digest mismatch (not the pinned model-00001.gguf)"));
+        assert!(is_model_update_error(data.path(), "Straydog asset size mismatch: model-00001.gguf"));
+        assert!(is_model_update_error(data.path(), "Straydog failed to start (Straydog asset size mismatch: model-00001.gguf); see the server log"));
+        assert!(is_model_update_error(data.path(), "Straydog verity tree of model-00001.gguf: root digest mismatch"));
+        assert!(is_model_update_error(data.path(), "Straydog failed to start (verity digest mismatch: model-00001.gguf); see the server log"));
+        assert!(is_model_update_error(data.path(), "size mismatch: model-00001.gguf (run `straydog fetch` or `straydog setup` to update the model)"));
+        // Non-shard files (tokenizer.json, mmproj) and OS I/O errors must NOT be treated as replaceable model updates.
+        assert!(!is_model_update_error(data.path(), "C:\\m\\tokenizer.json: 100 bytes where the pinned file has 200"));
+        assert!(!is_model_update_error(data.path(), "C:\\m\\mmproj-BF16.gguf: 100 bytes where the pinned file has 200"));
+        assert!(!is_model_update_error(data.path(), "Straydog failed to start (verity digest mismatch: mmproj-BF16.gguf); see the server log"));
+        assert!(!is_model_update_error(data.path(), "Straydog verity tree of model-00001.gguf: Access is denied. (os error 5)"));
+        assert!(!is_model_update_error(data.path(), "Access is denied. (os error 5) (not the pinned model-00001.gguf)"));
+        assert!(!is_model_update_error(data.path(), "Straydog asset digest mismatch: model-00001.gguf"));
+        assert!(!is_model_update_error(data.path(), "the verification tree is missing"));
+        // If the model folder does not exist, it is not a model-version update.
+        fs::write(
+            engine::config_path(data.path()),
+            format!("model = '{}'\n", gone_model.display()),
+        ).unwrap();
+        assert!(!is_model_update_error(data.path(), &size_err));
+    }
+
+    /// When a new Straydog release updates a pinned model's asset (size or verity mismatch on an
+    /// existing model folder), `stage_with` stages the new engine cleanly and returns
+    /// `Result::ReadyNeedsModelUpdate` instead of blocking the Straydog update.
+    #[cfg(windows)]
+    #[test]
+    fn a_pinned_model_update_stages_the_new_engine_and_flags_model_update_needed() {
+        if crate::in_container::cannot_run(crate::in_container::FOLDERS) {
+            return;
+        }
+        let data = crate::in_container::tempdir().unwrap();
+        let model_dir = data.path().join("model-old");
+        fs::create_dir(&model_dir).unwrap();
+        let source = data.path().join("updated_pin.rs");
+        fs::write(&source, r#"
+            fn main() {
+                let args: Vec<String> = std::env::args().collect();
+                if args.iter().any(|arg| arg == "--version") { println!("straydog 0.1.37"); return }
+                if args.iter().any(|arg| arg == "--check-model") {
+                    eprintln!("C:\\models\\shard.gguf: 24719106144 bytes where the pinned file has 25096552544");
+                    std::process::exit(1);
+                }
+                if args.iter().any(|arg| arg == "--dlls") { println!("cublas64_13.dll cublasLt64_13.dll"); }
+            }
+        "#).unwrap();
+        let candidate_exe = data.path().join("updated_pin.exe");
+        assert!(Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg(&source)
+            .arg("-o")
+            .arg(&candidate_exe)
+            .status()
+            .unwrap()
+            .success());
+        let old = data.path().join("installed");
+        fs::create_dir(&old).unwrap();
+        let running = old.join("straydog.exe");
+        fs::copy(&candidate_exe, &running).unwrap();
+        for name in ["cublas64_13.dll", "cublasLt64_13.dll"] {
+            fs::write(old.join(name), b"MZ").unwrap();
+        }
+        let hash = sha256(&candidate_exe).unwrap();
+        let sums = format!("{hash}  {EXE}\n");
+        let release = Candidate {
+            version: "0.1.37".into(),
+            exe: Setup { url: EXE.into(), size: fs::metadata(&candidate_exe).unwrap().len(), sha256: hash, parts: None },
+            sums: Setup { url: SUMS.into(), size: sums.len() as u64, sha256: format!("{:x}", Sha256::digest(sums.as_bytes())), parts: None },
+            zip: None,
+        };
+        let settings = Settings::default();
+        let stop = AtomicBool::new(false);
+        fs::write(engine::config_path(data.path()), format!("model = '{}'\n", model_dir.display())).unwrap();
+        let mut fetched = |asset: &Setup, path: &Path, _: &AtomicBool| {
+            if asset.url == SUMS {
+                fs::write(path, &sums).unwrap()
+            } else {
+                fs::copy(&candidate_exe, path).unwrap();
+            }
+            Ok(())
+        };
+        let outcome = stage_with(&release, Some(&running), &settings, data.path(), &stop, &mut fetched);
+        assert_eq!(outcome, Result::ReadyNeedsModelUpdate("0.1.37".into()));
+        let waiting_path = waiting_exe(&settings, data.path()).expect("new engine staged and waiting");
+        assert_eq!(check_installed_model_needs_update(&waiting_path, &settings, data.path()), Some(true));
+        assert_eq!(effective_engine(&settings, data.path()), Some(waiting_path));
+        // Custom settings.straydog overrides waiting_exe.
+        let mut custom = settings.clone();
+        custom.straydog = Some(running.clone());
+        assert_eq!(waiting_exe(&custom, data.path()), None);
+        assert!(!root(data.path()).join(FAILED).exists());
+        // Promoting the waiting engine writes PENDING; clear_pending clears it without rolling back.
+        assert_eq!(take_waiting(data.path()), Some("0.1.37".into()));
+        let active = selected(data.path()).unwrap();
+        assert!(root(data.path()).join(PENDING).is_file());
+        clear_pending(data.path(), &active);
+        assert!(!root(data.path()).join(PENDING).exists());
+        assert_eq!(selected(data.path()), Some(active));
+    }
+
+    #[test]
+    fn transient_resource_start_errors_are_recognized_without_masking_engine_faults() {
+        for resource_err in [
+            "Straydog failed to start (the GPU budget cannot hold the model's dense weights: `auto` took 2.94 GiB, what the GPU had free less a margin for the desktop; close what holds its memory, or give --vram); see the server log and restart the server",
+            "the GPU budget cannot hold the attention state; raise --vram",
+            "too little free GPU memory for Straydog: 0.8 GiB",
+            "GPU 0 has 2.1 GiB free for a 6.0 GiB budget after 10 s: another process holds its memory",
+            "Windows startup reduced the given GPU budgets [6.00] GiB to [2.50] GiB after leaving its safety margin; the reduced startup budget is still too small for this placement; the GPU budget cannot hold the model's dense weights; raise --vram",
+            "GPU 0: the memory budget could not be reduced after the wait timeout; not enough GPU memory to serve this request",
+            "CUDA out of memory",
+            "Straydog's worker exited (exit code 0xC0000017 STATUS_NO_MEMORY: out of memory)",
+        ] {
+            assert!(
+                is_transient_resource_start_error(resource_err),
+                "expected resource error to skip rollback: {resource_err}"
+            );
+        }
+        for engine_err in [
+            "an illegal memory access was encountered",
+            "Straydog crashed: access violation (0xC0000005) reading 0x0 at straydog.exe+0x1234",
+            "invalid Straydog VRAM budget \"abc\"",
+            "one Straydog VRAM budget per GPU",
+            "Straydog asset size mismatch: Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            "unrecognized option --unknown",
+        ] {
+            assert!(
+                !is_transient_resource_start_error(engine_err),
+                "genuine engine error must still allow rollback: {engine_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn manual_update_check_retries_failed_release_and_clears_failed_marker() {
+        let data = crate::in_container::tempdir().unwrap();
+        let folder = root(data.path());
+        for version in ["0.1.34", "0.1.37"] {
+            let location = folder.join(format!("v{version}"));
+            fs::create_dir_all(&location).unwrap();
+            fs::write(location.join("straydog.exe"), b"MZ").unwrap();
+        }
+        select(data.path(), "0.1.34").unwrap();
+        let old = selected(data.path()).unwrap();
+        mark_ready(data.path(), &old);
+        select(data.path(), "0.1.37").unwrap();
+        let newer = selected(data.path()).unwrap();
+        assert!(rollback_if_pending(data.path(), &newer));
+        assert_eq!(fs::read_to_string(folder.join(FAILED)).unwrap(), "v0.1.37");
+
+        let release = Candidate {
+            version: "0.1.37".into(),
+            exe: Setup { url: EXE.into(), size: 2, sha256: "0".repeat(64), parts: None },
+            sums: Setup { url: SUMS.into(), size: 2, sha256: "0".repeat(64), parts: None },
+            zip: None,
+        };
+        assert!(should_skip_failed(false, data.path(), &release), "automatic checks still skip failed release");
+        assert!(!should_skip_failed(true, data.path(), &release), "manual check is allowed to retry failed release");
+
+        // Re-staging the retried version clears the matching FAILED marker.
+        staged(data.path(), "0.1.37", Some(&old)).unwrap();
+        assert_eq!(waiting(data.path()).as_deref(), Some("0.1.37"));
+        assert!(!folder.join(FAILED).exists());
+
+        // Different version in FAILED is preserved; matching version is cleared on mark_ready too.
+        fs::write(folder.join(FAILED), "v0.1.36").unwrap();
+        clear_failed_if_matches(data.path(), "0.1.37");
+        assert_eq!(fs::read_to_string(folder.join(FAILED)).unwrap(), "v0.1.36");
+
+        fs::write(folder.join(FAILED), "v0.1.37").unwrap();
+        assert_eq!(take_waiting(data.path()).as_deref(), Some("0.1.37"));
+        let active = selected(data.path()).unwrap();
+        mark_ready(data.path(), &active);
+        assert!(!folder.join(FAILED).exists());
     }
 
     /// A new engine whose model check runs out of time (Defender looking at it the first time it runs) is not selected, and nothing holds it against

@@ -728,6 +728,8 @@ const JA: &[(&str, &str)] = &[
     ("The new Straydog does not support model checks, so it was not selected.", "新しい Straydog はモデル確認に対応していないため、選択しませんでした。"),
     ("Model check failed.", "モデル確認に失敗しました。"),
     ("The new Straydog cannot use this model: {0}", "新しい Straydog はこのモデルを使用できません: {0}"),
+    ("The model was updated to a new version.", "モデルが新しいバージョンに更新されました。"),
+    ("The model was updated to a new version. Open Settings > Models on this PC and click Update.", "モデルが新しいバージョンに更新されました。「設定 > この PC のモデル」から「更新」を押してください。"),
     ("The Straydog update could not be prepared. See engine.log for details.", "Straydog の更新を準備できませんでした。詳細は engine.log を確認してください。"),
     ("The engine update folder cannot be a link.", "エンジンの更新先にリンクは使用できません。"),
     ("The engine update was cancelled.", "エンジンの更新を取り消しました。"),
@@ -1186,6 +1188,21 @@ const JA: &[(&str, &str)] = &[
     ("{0} kinds · {1} to {2}", "{0} 種類 · {1}〜{2}"),
     ("Search models", "モデルを検索"),
     ("Verify", "検証"),
+    ("Update", "更新"),
+    ("Update available", "更新あり"),
+    ("Quantization", "量子化"),
+    ("Short of graphics memory", "グラフィックメモリ不足"),
+    ("Improve Japanese (LoRA, {0})", "日本語を改善する (LoRA, {0})"),
+    ("Downloading Japanese LoRA...", "日本語改善 LoRA をダウンロード中..."),
+    ("The LoRA download address is not allowed.", "LoRA のダウンロード先アドレスは許可されていません。"),
+    ("Too many redirects while downloading the LoRA file.", "LoRA ファイルのダウンロード中にリダイレクトが多すぎました。"),
+    ("The LoRA download redirect had no destination.", "LoRA ダウンロードのリダイレクト先がありませんでした。"),
+    ("The LoRA download redirected to an address that is not allowed.", "LoRA のダウンロードが許可されていないアドレスへリダイレクトされました。"),
+    ("The downloaded LoRA file did not match the expected size.", "ダウンロードした LoRA ファイルのサイズが一致しませんでした。"),
+    ("The downloaded LoRA file exceeded the expected size.", "ダウンロードした LoRA ファイルが想定サイズを超えました。"),
+    ("The downloaded LoRA file ended early.", "LoRA ファイルのダウンロードが途中で終了しました。"),
+    ("The downloaded LoRA file failed its SHA-256 check.", "ダウンロードした LoRA ファイルの SHA-256 検証に失敗しました。"),
+    ("The model is set up, but the Japanese LoRA could not be downloaded ({0}). Turn it on in Settings > Models on this PC to try again.", "モデルのセットアップは完了しましたが、日本語改善 LoRA のダウンロードに失敗しました ({0})。「設定 > この PC のモデル」でオンにすると再試行できます。"),
     ("Download and use", "ダウンロードして使う"),
     ("Downloaded", "ダウンロード済み"),
     ("In use: this PC's Straydog runs it", "使用中: この PC の Straydog で動いています"),
@@ -1293,8 +1310,6 @@ const JA: &[(&str, &str)] = &[
     ("Session compacted: the earlier conversation is now a summary", "セッションを圧縮しました: これまでの会話を要約に置き換えました"),
     ("There is nothing to compact yet: the conversation is short.", "会話がまだ短いので、圧縮するものはありません。"),
     ("Session compacted: the oldest turns were dropped", "セッションを圧縮しました: いちばん古いターンを削除しました"),
-    ("Read-only: no files will be changed in this turn. Say so if that is not what you meant.", "読み取り専用: このターンではファイルを変更しません。意図と違う場合は、そう伝えてください。"),
-    ("Read as a suggestion: no files will be changed in this turn. Say \"go ahead\" to have it done.", "相談として受け取りました: このターンではファイルを変更しません。進めるときは「やって」と伝えてください。"),
     ("the engine stopped answering: /log shows why, and writing again tries once more", "エンジンの応答が止まりました。原因は /log で確認できます。もう一度入力すると再試行します。"),
     ("another Straydog is running on this PC (process {0}). Two on one GPU fight over its memory and the machine's, so this one was not started. Close it and restart the engine, or reach it as an OpenAI-compatible provider.", "この PC で別の Straydog が動いています (プロセス {0})。1 つの GPU で 2 つ動かすとメモリを奪い合うため、起動しませんでした。それを閉じてからエンジンを起動し直すか、OpenAI 互換の接続先として接続してください。"),
     ("port {0} on this PC is taken. Choose another port for the engine in settings.json, or close what holds it.", "この PC のポート {0} は使用中です。settings.json でエンジンの別のポートを選ぶか、使っているものを閉じてください。"),
@@ -1500,7 +1515,7 @@ const JA: &[(&str, &str)] = &[
     ("Asked the model to go on", "モデルに続けるよう伝えました"),
     ("Calls were cut off by a broken connection", "接続が切れて呼び出しが途切れました"),
     ("Told the model how much it has written", "ここまでの生成量をモデルに伝えました"),
-    ("Asked the model to check its work", "モデルに確認を促しました"),
+    ("Told the model its code had not been checked", "コードが未確認であることをモデルに伝えました"),
     ("Pointed out letters Japanese is not written with", "日本語で使わない文字を指摘しました"),
     ("Kept the turn from changing anything", "このターンでの変更を止めました"),
     ("Waited for the server to restart", "サーバーの再起動を待ちました"),
@@ -1642,7 +1657,7 @@ mod tests {
     fn everything_the_code_asks_for_has_its_japanese() {
         let table: HashMap<&str, &str> = JA.iter().copied().collect();
         let mut missing = Vec::new();
-        for source in [include_str!("ui.rs"), include_str!("engine.rs"), include_str!("drafter.rs"), include_str!("settings.rs"), include_str!("toolrun.rs"), include_str!("attach.rs"), include_str!("preview.rs"), include_str!("cards.rs"), include_str!("trajectory.rs"), include_str!("files.rs"), include_str!("ui/files_panel.rs"), include_str!("ui/tasks_panel.rs"), include_str!("ui/term_panel.rs"), include_str!("ui/timeline_view.rs"), include_str!("timeline_rows.rs")] {
+        for source in [include_str!("ui.rs"), include_str!("engine.rs"), include_str!("drafter.rs"), include_str!("lora.rs"), include_str!("settings.rs"), include_str!("toolrun.rs"), include_str!("attach.rs"), include_str!("preview.rs"), include_str!("cards.rs"), include_str!("trajectory.rs"), include_str!("files.rs"), include_str!("ui/files_panel.rs"), include_str!("ui/tasks_panel.rs"), include_str!("ui/term_panel.rs"), include_str!("ui/timeline_view.rs"), include_str!("timeline_rows.rs")] {
             for words in words_in(source) {
                 if !table.contains_key(words.as_str()) {
                     missing.push(words);
@@ -1740,15 +1755,6 @@ mod tests {
         assert_eq!(shown, "セッションを保存できませんでした: C:\\a.jsonl: アクセスが拒否されました。");
         assert_eq!(without_system_code("a (os error 1) b (os error 2)"), "a b");
         assert_eq!(without_system_code("no such thing (os error"), "no such thing (os error");
-    }
-
-    /// The line a read-only turn shows is the agent's English, and a window in Japanese shows its Japanese.
-    #[test]
-    fn the_line_of_a_read_only_turn_is_in_japanese_for_a_japanese_window() {
-        let words = dogmind_agent::prompt::READ_ONLY_NOTICE;
-        assert_eq!(notice_in(words, false), words);
-        let shown = notice_in(words, true);
-        assert!(shown.starts_with("読み取り専用") && shown.contains("ファイルを変更しません") && !shown.contains("Read-only"), "{shown}");
     }
 
     #[test]

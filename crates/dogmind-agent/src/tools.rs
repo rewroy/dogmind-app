@@ -436,8 +436,6 @@ pub struct Job {
     pub(crate) started_at: String,
     pub(crate) cancel: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<String, String>>>>,
-    /// It was started to run in the session's scratch folder, and not in the workspace.
-    in_scratch: bool,
     /// Its output has been in a report of all of them: the next such report says so in a line.
     told: AtomicBool,
     /// What it has printed while it runs, and how far a look at it has got.
@@ -457,7 +455,7 @@ pub struct Job {
 
 impl Job {
     pub(crate) fn new(id: &str, command: &str, started: Instant, cancel: Arc<AtomicBool>, result: CommandResult, live: Arc<Live>, wake_on: Option<String>) -> Job {
-        Job { id: id.to_string(), command: command.to_string(), started, started_at: chrono::Local::now().format("%H:%M").to_string(), cancel, result, in_scratch: false, told: AtomicBool::new(false), live, looked: AtomicU64::new(0), looked_at: AtomicBool::new(false), quiet_looks: AtomicU32::new(0), stopped: AtomicBool::new(false), announced: AtomicBool::new(false), wake_on }
+        Job { id: id.to_string(), command: command.to_string(), started, started_at: chrono::Local::now().format("%H:%M").to_string(), cancel, result, told: AtomicBool::new(false), live, looked: AtomicU64::new(0), looked_at: AtomicBool::new(false), quiet_looks: AtomicU32::new(0), stopped: AtomicBool::new(false), announced: AtomicBool::new(false), wake_on }
     }
 
     #[cfg(test)]
@@ -784,8 +782,6 @@ pub struct Workbench {
     covered: HashMap<PathBuf, usize>,
     /// What holds keys besides what reads as such: the app's own folder, and the files its settings name.
     pub secrets: Vec<PathBuf>,
-    /// While the person has asked for no changes to the files: the folder outside the workspace where a command may run, and where the write tools may write.
-    pub scratch: Option<PathBuf>,
     /// A `run_code` program is making the calls: what they read goes to the program, not into the conversation.
     pub in_program: bool,
     /// The diffs of the call that just ran as the model is told of them and as the person sees them, where those differ ([`diff_as_told`]).
@@ -1146,19 +1142,13 @@ impl Workbench {
                 self.create_file(arguments, workspace).map(|said| with_script_errors(said, &[path], workspace, true))
             }
             "execute_command" => {
-                // A command whose folder is the scratch folder runs there as it would in a workspace: that folder is the only one it may write in.
-                let place = self.scratch_for(arguments).unwrap_or_else(|| workspace.to_path_buf());
-                // (the person has asked for no changes: outside the sandbox nothing would keep a command to the scratch folder)
-                if self.scratch.is_some() && crate::safety::outside_sandbox(arguments) {
-                    return Err("not run: the user has asked for no changes to the files, and outside the sandbox a command could change anything. Nothing was started.".to_string());
-                }
                 if arguments.get("background").and_then(Value::as_bool) == Some(true) {
-                    self.start_job(arguments, &place)
+                    self.start_job(arguments, workspace)
                 } else if arguments.get("wake_on").and_then(Value::as_str).is_some_and(|pattern| !pattern.trim().is_empty()) {
                     // (waited for, it would be no one's to wake: the turn is at the command)
                     Err("wake_on is for a command started with background: true, which goes on while you do other things. The command was not started.".to_string())
                 } else {
-                    self.run_command(arguments, &place, cancel)
+                    self.run_command(arguments, workspace, cancel)
                 }
             }
             #[cfg(windows)]
@@ -1203,26 +1193,6 @@ impl Workbench {
         }
     }
 
-    /// The scratch folder when this command is to run in it, and not in the workspace.
-    pub fn scratch_for(&self, arguments: &Value) -> Option<PathBuf> {
-        let scratch = self.scratch.as_ref()?;
-        let cwd = resolve(Path::new(""), arguments.get("cwd").and_then(Value::as_str)?);
-        (cwd.is_absolute() && crate::safety::within(scratch, &cwd)).then(|| scratch.clone())
-    }
-
-    /// Whether this call's files are the scratch folder's: a command that ran in it, or a look at jobs that all did. What such a call changed is no change to the workspace.
-    pub fn in_scratch(&self, tool: &str, arguments: &Value) -> bool {
-        match tool {
-            "execute_command" => self.scratch_for(arguments).is_some(),
-            "command_status" => {
-                let wanted = arguments.get("id").and_then(Value::as_str);
-                let mut jobs = self.jobs.0.iter().filter(|job| wanted.is_none_or(|id| job.id == id)).peekable();
-                jobs.peek().is_some() && jobs.all(|job| job.in_scratch)
-            }
-            _ => false,
-        }
-    }
-
     fn read_skill(&mut self, arguments: &Value) -> Result<String, String> {
         let name = text_arg(arguments, "name")?;
         if name.eq_ignore_ascii_case("list") && !self.skills.iter().any(|skill| skill.name.eq_ignore_ascii_case("list")) {
@@ -1247,9 +1217,8 @@ impl Workbench {
     pub(crate) fn add_job(&mut self, arguments: &Value, started: Instant, cancel: Arc<AtomicBool>, result: CommandResult, live: Arc<Live>) -> Result<String, String> {
         let id = format!("job{}", self.jobs.0.len() + 1);
         let command = text_arg(arguments, "command")?.to_string();
-        let in_scratch = self.scratch_for(arguments).is_some();
         let wake_on = arguments.get("wake_on").and_then(Value::as_str).map(str::trim).filter(|pattern| !pattern.is_empty()).map(str::to_string);
-        let job = Arc::new(Job { in_scratch, ..Job::new(&id, &command, started, cancel, result, live, wake_on) });
+        let job = Arc::new(Job::new(&id, &command, started, cancel, result, live, wake_on));
         self.background.add_job(job.clone());
         self.jobs.0.push(job);
         Ok(id)

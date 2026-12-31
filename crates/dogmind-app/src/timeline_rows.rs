@@ -1255,7 +1255,7 @@ fn intervention_words(kind: &str) -> String {
         "continue_nudge" => t("Asked the model to go on").to_string(),
         "calls_broken_off" => t("Calls were cut off by a broken connection").to_string(),
         "cost_note" => t("Told the model how much it has written").to_string(),
-        "check_nudge" => t("Asked the model to check its work").to_string(),
+        "check_nudge" => t("Told the model its code had not been checked").to_string(),
         "slip_note" => t("Pointed out letters Japanese is not written with").to_string(),
         "no_change_guard" => t("Kept the turn from changing anything").to_string(),
         "server_restart_wait" => t("Waited for the server to restart").to_string(),

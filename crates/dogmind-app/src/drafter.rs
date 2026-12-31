@@ -448,6 +448,33 @@ pub fn keep(config_file: &Path, before: &Installed) -> Result<bool, String> {
     }
 }
 
+/// Reconciles `engine.toml` after a full `straydog setup` run:
+/// - `None`: ensures `draft_max = 0` for built-in/sidecar drafter models.
+/// - `Some(DrafterKind::Dflash2)`: clears any stale `draft_max = 0` and, for models whose DFlash2 lives in
+///   `<model>/dflash2` (such as Qwen4-35B-A3B, whose Straydog 0.1.37 `setup` writes its built-in MTP bundle folder
+///   into `model_draft` even when `--dflash` was passed), restores `model_draft` to the `dflash2` folder when present.
+/// - `Some(Mtp | Dspark)`: clears any stale `draft_max = 0` left from an earlier model.
+pub fn reconcile_after_setup(config_file: &Path, wanted: Option<DrafterKind>) -> Result<bool, String> {
+    match wanted {
+        None => turn_off(config_file),
+        Some(DrafterKind::Dflash2) => {
+            let mut changed = turn_on_dspark(config_file)?;
+            let config = std::fs::read_to_string(config_file).map_err(|error| format!("{}: {error}", config_file.display()))?;
+            if let Some(installed) = crate::vision::installed(&config) {
+                let model = installed.bundle.model.as_deref();
+                if !model_has_bundled_dflash(model) {
+                    let dir = directory(&installed, DrafterKind::Dflash2);
+                    if has_drafter_for(&dir, DrafterKind::Dflash2, model) {
+                        changed |= turn_on(config_file, &dir, DrafterKind::Dflash2)?;
+                    }
+                }
+            }
+            Ok(changed)
+        }
+        Some(DrafterKind::Mtp | DrafterKind::Dspark) => turn_on_dspark(config_file),
+    }
+}
+
 /// Where DFlash2 goes for the model whose settings a setup has just written, when it is a model whose DFlash2 is fetched via `fetch-dflash` (Qwen3.8 / Qwen4);
 /// none for bundled-sidecar models like Muse-Glimmer (whose `setup` fetches DFlash2 directly), another model, or where there are no settings.
 pub fn dflash2_after_setup(config_file: &Path) -> Option<PathBuf> {
@@ -790,6 +817,37 @@ mod tests {
         std::fs::write(folder.join(DrafterKind::Dflash2.file_name_for(Some("Qwen4-35B-A3B")).as_ref()), b"x").unwrap();
         assert!(has_drafter_for(&folder, DrafterKind::Dflash2, Some("Qwen4-35B-A3B")));
         assert!(has_drafter(&folder, DrafterKind::Dflash2));
+    }
+
+    #[test]
+    fn qwen4_reconcile_after_setup_restores_dflash2_when_setup_overwrote_model_draft_with_mtp() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let bundle = dir.path().join("Qwen4-35B-A3B").join("Unsloth-UD-Q4_K_XL");
+        let dflash = dir.path().join("Qwen4-35B-A3B").join("dflash2");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::create_dir_all(&dflash).unwrap();
+        std::fs::write(dflash.join(DrafterKind::Dflash2.file_name_for(Some("Qwen4-35B-A3B")).as_ref()), b"x").unwrap();
+        let config = dir.path().join("engine.toml");
+        // Straydog 0.1.37 `setup --dflash` on Qwen4 writes `model_draft` to the bundle directory (built-in MTP).
+        std::fs::write(
+            &config,
+            format!(
+                "model = '{}'\nmodel_name = \"Qwen4-35B-A3B\"\nprovider = \"Unsloth\"\nquant = \"UD-Q4_K_XL\"\nmodel_draft = '{}'\n",
+                bundle.display(),
+                bundle.display()
+            ),
+        )
+        .unwrap();
+        let read = || crate::vision::installed(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(read().drafter_kind(), Some(DrafterKind::Mtp));
+
+        assert_eq!(reconcile_after_setup(&config, Some(DrafterKind::Dflash2)), Ok(true));
+        let updated = read();
+        assert_eq!(updated.drafter_kind(), Some(DrafterKind::Dflash2));
+        assert_eq!(updated.drafter.as_deref(), Some(dflash.as_path()));
+        // Reconciling with None still turns drafting off via draft_max = 0.
+        assert_eq!(reconcile_after_setup(&config, None), Ok(true));
+        assert_eq!(read().drafter_kind(), None);
     }
 
     #[test]
