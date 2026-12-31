@@ -2738,8 +2738,8 @@ struct App {
     drafter_restart_waits: bool,
     /// The model set up as it was before a setup of its vision file, which rewrites the settings: a DFlash2 drafter they named is put back when it ends (`drafter::keep`).
     drafter_kept: Option<crate::vision::Installed>,
-    /// Whether a full model setup asked for a drafter (`Some(true)` clears any stale `draft_max = 0` from an earlier model; `Some(false)` ensures `draft_max = 0` for sidecar/built-in drafter models).
-    setup_drafter_wanted: Option<bool>,
+    /// Drafter choice requested by a full model setup (`Some(Some(kind))` restores/enables that drafter and clears any stale `draft_max = 0`; `Some(None)` ensures `draft_max = 0`).
+    setup_drafter_wanted: Option<Option<drafter::DrafterKind>>,
     // State.
     pending: Option<Approval>,
     tools_running: HashMap<String, (String, String)>,
@@ -17107,14 +17107,8 @@ impl App {
                             }
                         }
                     }
-                    match setup_drafter_wanted {
-                        Some(true) => {
-                            let _ = drafter::turn_on_dspark(&cfg);
-                        }
-                        Some(false) => {
-                            let _ = drafter::turn_off(&cfg);
-                        }
-                        None => {}
+                    if let Some(wanted) = setup_drafter_wanted {
+                        let _ = drafter::reconcile_after_setup(&cfg, wanted);
                     }
                     // Switching or setting up a local model from Models on this PC makes this PC's embedded engine active.
                     if !self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) {
@@ -17304,7 +17298,7 @@ impl App {
         let chosen_have = self.chosen_model().and_then(|at| self.catalog_have.get(at));
         self.setup_updates_model = (self.model_update_needed && chosen_have == Some(&Have::InUse))
             || (promoted_waiting && matches!(chosen_have, Some(Have::InUse | Have::Here)));
-        self.setup_drafter_wanted = Some(drafter.is_some());
+        self.setup_drafter_wanted = Some(drafter);
         self.setup_lora_wanted = crate::lora::supports_ja_lora(entry.bundle.as_ref().and_then(|b| b.model.as_deref()))
             && if self.lora_for_installed().is_some() { self.settings.qwen4_ja_lora } else { self.lora_wanted || self.settings.qwen4_ja_lora };
         self.run_setup(straydog, args, tf("Setting up {0}...", &[&entry.name]));
