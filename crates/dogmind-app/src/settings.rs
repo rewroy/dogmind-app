@@ -308,6 +308,9 @@ pub struct Settings {
     /// Speed first, for a PC short of memory: the engine leaves a partially resident model's low-weight routes on the CPU out
     /// (`--expert-floor`). Off by default; it changes answers a little.
     pub speed_first: bool,
+    /// Enable the pinned Japanese-fix output-head LoRA (`--lora`) when running Qwen4-35B-A3B.
+    #[serde(default)]
+    pub qwen4_ja_lora: bool,
     /// Optional per-model routed-expert pruning count (`--expert-keep`), keyed by model name
     /// (e.g. `"Qwen3.8-Flash-Next": 480`, `"DeepSeek-V4.1-Flash-1214": 320`).
     /// Missing entry keeps all experts. Ignored automatically for unsupported models or older `straydog.exe` builds.
@@ -449,6 +452,7 @@ impl Default for Settings {
             no_prefix_cache: false,
             context: None,
             speed_first: false,
+            qwen4_ja_lora: false,
             expert_keep: BTreeMap::new(),
             parallel: None,
             keep_conversation: false,

@@ -1190,6 +1190,19 @@ const JA: &[(&str, &str)] = &[
     ("Verify", "検証"),
     ("Update", "更新"),
     ("Update available", "更新あり"),
+    ("Quantization", "量子化"),
+    ("Short of graphics memory", "グラフィックメモリ不足"),
+    ("Improve Japanese (LoRA, {0})", "日本語を改善する (LoRA, {0})"),
+    ("Downloading Japanese LoRA...", "日本語改善 LoRA をダウンロード中..."),
+    ("The LoRA download address is not allowed.", "LoRA のダウンロード先アドレスは許可されていません。"),
+    ("Too many redirects while downloading the LoRA file.", "LoRA ファイルのダウンロード中にリダイレクトが多すぎました。"),
+    ("The LoRA download redirect had no destination.", "LoRA ダウンロードのリダイレクト先がありませんでした。"),
+    ("The LoRA download redirected to an address that is not allowed.", "LoRA のダウンロードが許可されていないアドレスへリダイレクトされました。"),
+    ("The downloaded LoRA file did not match the expected size.", "ダウンロードした LoRA ファイルのサイズが一致しませんでした。"),
+    ("The downloaded LoRA file exceeded the expected size.", "ダウンロードした LoRA ファイルが想定サイズを超えました。"),
+    ("The downloaded LoRA file ended early.", "LoRA ファイルのダウンロードが途中で終了しました。"),
+    ("The downloaded LoRA file failed its SHA-256 check.", "ダウンロードした LoRA ファイルの SHA-256 検証に失敗しました。"),
+    ("The model is set up, but the Japanese LoRA could not be downloaded ({0}). Turn it on in Settings > Models on this PC to try again.", "モデルのセットアップは完了しましたが、日本語改善 LoRA のダウンロードに失敗しました ({0})。「設定 > この PC のモデル」でオンにすると再試行できます。"),
     ("Download and use", "ダウンロードして使う"),
     ("Downloaded", "ダウンロード済み"),
     ("In use: this PC's Straydog runs it", "使用中: この PC の Straydog で動いています"),
@@ -1644,7 +1657,7 @@ mod tests {
     fn everything_the_code_asks_for_has_its_japanese() {
         let table: HashMap<&str, &str> = JA.iter().copied().collect();
         let mut missing = Vec::new();
-        for source in [include_str!("ui.rs"), include_str!("engine.rs"), include_str!("drafter.rs"), include_str!("settings.rs"), include_str!("toolrun.rs"), include_str!("attach.rs"), include_str!("preview.rs"), include_str!("cards.rs"), include_str!("trajectory.rs"), include_str!("files.rs"), include_str!("ui/files_panel.rs"), include_str!("ui/tasks_panel.rs"), include_str!("ui/term_panel.rs"), include_str!("ui/timeline_view.rs"), include_str!("timeline_rows.rs")] {
+        for source in [include_str!("ui.rs"), include_str!("engine.rs"), include_str!("drafter.rs"), include_str!("lora.rs"), include_str!("settings.rs"), include_str!("toolrun.rs"), include_str!("attach.rs"), include_str!("preview.rs"), include_str!("cards.rs"), include_str!("trajectory.rs"), include_str!("files.rs"), include_str!("ui/files_panel.rs"), include_str!("ui/tasks_panel.rs"), include_str!("ui/term_panel.rs"), include_str!("ui/timeline_view.rs"), include_str!("timeline_rows.rs")] {
             for words in words_in(source) {
                 if !table.contains_key(words.as_str()) {
                     missing.push(words);

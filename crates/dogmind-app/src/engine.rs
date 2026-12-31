@@ -763,6 +763,9 @@ pub fn resolved_settings_for(straydog: &Path, settings: &Settings, folder: &Path
     Settings {
         keep_conversation: settings.keep_conversation && server_takes(straydog, "--keep-conversation"),
         speed_first: settings.speed_first && server_takes(straydog, "--expert-floor"),
+        qwen4_ja_lora: settings.qwen4_ja_lora
+            && crate::lora::supports_ja_lora(installed_model.as_deref())
+            && server_takes(straydog, "--lora"),
         expert_keep,
         parallel: valid_parallel(settings.parallel.as_deref())
             .filter(|_| server_takes(straydog, "--parallel")),
@@ -792,6 +795,13 @@ pub fn engine_arguments(settings: &Settings, folder: &Path) -> Vec<String> {
     }
     if settings.speed_first {
         args.extend(["--expert-floor".to_string(), SPEED_FIRST_FLOOR.to_string()]);
+    }
+    if settings.qwen4_ja_lora {
+        if let Some(installed) = std::fs::read_to_string(config_path(folder)).ok().and_then(|c| crate::vision::installed(&c)) {
+            if let Some(lora_path) = crate::lora::find_ja(&installed) {
+                args.extend(["--lora".to_string(), lora_path.display().to_string()]);
+            }
+        }
     }
     let installed_model = installed_model_name(folder);
     if let Some(keep) = effective_expert_keep(settings.expert_keep_for(installed_model.as_deref()), installed_model.as_deref()) {
@@ -2833,5 +2843,42 @@ mod tests {
         assert_eq!(nemo.download(true, None), Some(60_252_853_984 - 3_530_492_736));
         let nemo_off = setup_arguments(nemo.bundle.as_ref(), Path::new("N"), Path::new("C"), None, true);
         assert!(nemo_off.iter().any(|a| a == "--no-mtp") && !nemo_off.iter().any(|a| a == "--no-dflash"), "{nemo_off:?}");
+    }
+
+    #[test]
+    fn qwen4_ja_lora_argument_is_passed_only_when_enabled_for_qwen4_and_file_exists() {
+        let dir = crate::in_container::tempdir().unwrap();
+        let model_dir = dir.path().join("Qwen4-35B-A3B").join("Unsloth-UD-Q4_K_XL");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(
+            config_path(dir.path()),
+            format!("model = '{}'\nmodel_name = \"Qwen4-35B-A3B\"\nprovider = \"Unsloth\"\nquant = \"UD-Q4_K_XL\"\n", model_dir.display()),
+        ).unwrap();
+
+        let enabled = Settings { qwen4_ja_lora: true, ..Settings::default() };
+        // Missing LoRA file on disk must not pass `--lora`.
+        let without_file = engine_arguments(&enabled, dir.path());
+        assert!(!without_file.iter().any(|arg| arg == "--lora"), "{without_file:?}");
+
+        // Present LoRA file beside the model passes `--lora <path>` when enabled, and omits it when disabled.
+        let lora_file = crate::lora::target_path(&model_dir);
+        std::fs::create_dir_all(lora_file.parent().unwrap()).unwrap();
+        std::fs::write(&lora_file, b"gguf").unwrap();
+        let with_file = engine_arguments(&enabled, dir.path());
+        assert!(
+            with_file.windows(2).any(|pair| pair[0] == "--lora" && pair[1] == lora_file.display().to_string()),
+            "{with_file:?}"
+        );
+        let disabled = Settings { qwen4_ja_lora: false, ..Settings::default() };
+        let when_off = engine_arguments(&disabled, dir.path());
+        assert!(!when_off.iter().any(|arg| arg == "--lora"), "{when_off:?}");
+
+        // Non-Qwen4 models never receive the Qwen4 Japanese-fix LoRA.
+        std::fs::write(
+            config_path(dir.path()),
+            format!("model = '{}'\nmodel_name = \"Qwen3.8-Flash-Next\"\nprovider = \"Unsloth\"\nquant = \"UD-IQ1_S\"\n", model_dir.display()),
+        ).unwrap();
+        let other_model = engine_arguments(&enabled, dir.path());
+        assert!(!other_model.iter().any(|arg| arg == "--lora"), "{other_model:?}");
     }
 }

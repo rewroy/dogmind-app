@@ -282,6 +282,8 @@ const M_ANSWERS: usize = 9330; // ..+ 3
 const M_WEB_CHOICE: usize = 9350; // ..+ 2
 const M_TASK_REPEAT: usize = 9360; // ..+ 6
 const M_TASK_WEEKDAY: usize = 9370; // ..+ 7
+const M_QUANT_CHOICE: usize = 9400; // ..+ MAX_QUANT_CHOICES
+const MAX_QUANT_CHOICES: usize = 64;
 const DISPLAY_LANGUAGES: [(&str, &str); 3] = [("system", "As Windows is set"), ("en", "English"), ("ja", "日本語")];
 const THEMES: [(&str, &str); 3] = [("system", "As Windows is set"), ("dark", "Dark"), ("light", "Light")];
 const ANSWER_LANGUAGES: [(&str, &str); 3] = [("auto", "As you write: Japanese on this system"), ("ja", "Japanese, always"), ("en", "English, always")];
@@ -334,6 +336,9 @@ const ID_ABOUT_REPORT: isize = 9919;
 const ID_DRAFTER_SEGMENT: isize = 9916; // ..+ 3
 const ID_EXPERT_KEEP_SEGMENT: isize = 9920; // ..+ 4
 const ID_PARALLEL_SEGMENT: isize = 9924; // ..+ 4
+const ID_QUANT_SELECT: isize = 9928;
+const ID_LORA: isize = 9929;
+const ID_LORA_DELETE: isize = 9930;
 const ID_VISION_OFFER: isize = 9905;
 const ID_UPDATE_OFFER: isize = 9906;
 const ID_RELEASE_OFFER: isize = 9907;
@@ -903,6 +908,10 @@ enum Note {
     VisionSize(Option<u64>),
     /// A vision file set aside or brought back, or why not.
     VisionSwitched(Result<bool, String>),
+    /// The optional Japanese-fix LoRA download finished (saved path, or error).
+    LoraFetched(Result<PathBuf, String>),
+    /// The model setup succeeded, but the optional Japanese-fix LoRA could not be fetched.
+    LoraMissed(String),
     /// A key an older version left in the file, which Credential Manager would not keep: said once, at the start.
     KeyNotKept(String),
     /// What `straydog --version` said, if it said anything.
@@ -2691,6 +2700,17 @@ struct App {
     parallel_segments: [HWND; 4],
     /// Speed first for a PC short of memory: the engine's next start leaves the CPU's low-weight routes out.
     speed_chip: HWND,
+    /// Quantization selector for the chosen model family when it has multiple bundles.
+    quant_select: HWND,
+    /// Optional Qwen4 Japanese-fix LoRA toggle and delete button for its downloaded file when off.
+    lora_chip: HWND,
+    lora_delete: HWND,
+    /// For a Qwen4 model not yet set up: whether to download and enable the Japanese-fix LoRA with it.
+    lora_wanted: bool,
+    /// Whether a standalone Japanese-fix LoRA download is currently running.
+    lora_fetching: bool,
+    /// Whether the in-flight model setup should also fetch and enable the Japanese-fix LoRA.
+    setup_lora_wanted: bool,
     /// Whether the model reads pictures: a switch in a dialog, a choice on the first screens.
     vision_chip: HWND,
     vision_delete: HWND,
@@ -2914,11 +2934,11 @@ struct App {
     catalog_have: Vec<Have>,
     /// The rows of the models list ([`model_rows`]), the list's own rows in their order.
     model_rows: Vec<ModelRow>,
-    /// The models whose bundles the person unfolded in the list.
-    models_open: HashSet<String>,
+    /// Last chosen catalog bundle index per model family name.
+    model_quant_memory: HashMap<String, usize>,
     /// What the models list is searched for: empty for all of it.
     model_query: String,
-    /// The bundle of the catalog chosen in the models list last: a press on a model's row or on words keeps it.
+    /// The bundle of the catalog chosen in the models list last: a press on a heading keeps it.
     model_chosen: Option<usize>,
     /// This PC, as Straydog sees it, for who is choosing a model.
     machine_line: String,
@@ -7723,9 +7743,12 @@ impl App {
         }
         show(self.vram_slider, self.panel == Panel::Models && !refused);
         show(self.context_slider, self.panel == Panel::Models && !refused);
+        show(self.quant_select, self.panel == Panel::Models && !refused && self.quant_select_shown());
         show(self.speed_chip, self.panel == Panel::Models && !refused);
         show(self.vision_chip, self.panel == Panel::Models && !refused && self.vision_row().is_some());
         show(self.vision_delete, false);
+        show(self.lora_chip, self.panel == Panel::Models && !refused && self.lora_row().is_some());
+        show(self.lora_delete, false);
         show(self.about_report, false);
         show(self.licence_link, self.panel == Panel::Models && !refused && !get_text(self.licence_link).is_empty());
         show(self.toggle_display, matches!(self.panel, Panel::Setup | Panel::Welcome));
@@ -7853,6 +7876,12 @@ impl App {
                 top += row + s(ds::space::M);
             }
             if self.panel == Panel::Models && !refused {
+                if self.quant_select_shown() {
+                    shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: t("Quantization").into(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
+                    top += label_row;
+                    place(self.quant_select, field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
+                    top += row + s(ds::space::XS);
+                }
                 for (label, slider) in [(t("Graphics memory limit (GB)"), self.vram_slider), (t("Longest conversation (tokens)"), self.context_slider)] {
                     shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: label.into(), font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
                     top += label_row;
@@ -7889,6 +7918,12 @@ impl App {
                     shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: words, font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
                     top += label_row;
                     place(self.vision_chip, field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
+                    top += row + s(ds::space::XS);
+                }
+                if let Some(words) = self.lora_row() {
+                    shapes.push(Shape::Text { area: rect(left, top, label_width, if stacked { label_row } else { row }), text: words, font: FontKind::Body, color: theme::muted(), flags: ONE_LINE });
+                    top += label_row;
+                    place(self.lora_chip, field_left, top + s(ds::space::XS), s(380).min(field_width), s(30));
                     top += row + s(ds::space::XS);
                 }
                 if let Some(total) = self.download_total() {
@@ -7950,7 +7985,7 @@ impl App {
 
     /// The controls that move between the window and a dialog as they are needed, and those that only a dialog has.
     fn shared_controls(&self) -> Vec<HWND> {
-        let mut all = vec![self.list, self.doc, self.kind_chip, self.speed_chip, self.vision_chip, self.licence_link, self.toggle_display, self.provider_up, self.provider_down, self.vram_slider, self.context_slider];
+        let mut all = vec![self.list, self.doc, self.kind_chip, self.quant_select, self.speed_chip, self.vision_chip, self.lora_chip, self.licence_link, self.toggle_display, self.provider_up, self.provider_down, self.vram_slider, self.context_slider];
         all.extend(self.drafter_segments);
         all.extend(self.expert_keep_segments);
         all.extend(self.parallel_segments);
@@ -7970,6 +8005,7 @@ impl App {
         all.extend(self.memory_remove.iter().copied());
         all.extend(self.tasks.controls());
         all.push(self.vision_delete);
+        all.push(self.lora_delete);
         all.push(self.about_report);
         all.extend(self.read_folder_remove.iter().copied());
         all.extend([self.read_folder_add, self.read_folder_stop]);
@@ -8377,6 +8413,9 @@ impl App {
                         chosen.used.push(self.licence_link);
                         chosen.y += s(ds::size::LINK);
                     }
+                    if self.quant_select_shown() {
+                        chosen.select(t("Quantization"), self.quant_select);
+                    }
                     let state = match have {
                         Have::InUse if self.model_update_needed => t("The model was updated to a new version."),
                         Have::InUse => t("In use: this PC's Straydog runs it"),
@@ -8404,6 +8443,12 @@ impl App {
                 // Set aside, it can go, when asked.
                 if let Some(bytes) = self.vision_set_aside() {
                     chosen.button_row(&tf("Its file: {0}", &[&engine::gb_file(bytes)]), self.vision_delete, "");
+                }
+                if let Some(words) = self.lora_row() {
+                    chosen.toggle(&words, self.lora_chip);
+                }
+                if let Some((_, bytes)) = self.lora_off_file_bytes() {
+                    chosen.button_row(&tf("Its file: {0}", &[&crate::lora::mb_file(bytes)]), self.lora_delete, "");
                 }
                 if let Some(total) = self.download_total() {
                     chosen.note(&total, theme::muted());
@@ -8944,6 +8989,7 @@ impl App {
         ranked.sort_by_key(|(have, _)| *have);
         self.catalog_have = ranked.iter().map(|(have, _)| *have).collect();
         self.catalog = ranked.into_iter().map(|(_, entry)| entry).collect();
+        self.model_quant_memory.clear();
         self.machine_line = catalog.machine;
         self.refusal = catalog.refusal;
         self.show_setup_button();
@@ -8954,7 +9000,9 @@ impl App {
         self.list_to_choice = true;
         self.offer_context(Some(at));
         self.update_licence_link();
+        self.update_quant_select();
         self.update_vision_chip();
+        self.update_lora_chip();
         self.update_drafter_segments();
         self.update_expert_keep_segments();
         self.update_parallel_segments();
@@ -8963,43 +9011,113 @@ impl App {
         }
     }
 
-    /// The models list from the catalog, as [`model_rows`] lays it out, and the bundle `chosen` chosen in it.
+    /// The models list from the catalog, grouped one row per model family, with `chosen` as the active bundle in the right pane.
     unsafe fn fill_models(&mut self, chosen: Option<usize>) {
-        self.model_rows = model_rows(&self.catalog, &self.catalog_have, &self.models_open, &self.model_query, chosen);
+        self.model_rows = model_rows(&self.catalog, &self.catalog_have, &self.model_query);
         self.list_rows = self.model_rows.iter().map(|row| match row {
             ModelRow::Heading(words) => ListRow { title: t(words).to_string(), detail: String::new(), active: false },
-            ModelRow::Family { model, bundles, least, most, .. } => ListRow {
-                title: model.clone(),
-                detail: if least == most { tf("{0} kinds · {1}", &[&bundles.to_string(), &engine::gb(*least)]) } else { tf("{0} kinds · {1} to {2}", &[&bundles.to_string(), &engine::gb(*least), &engine::gb(*most)]) },
-                active: false,
-            },
-            // (a bundle is its model, and under it its quantization and who quantized it; under its model's row, the quantization stands for both)
-            ModelRow::Bundle { at, under } => {
-                let entry = &self.catalog[*at];
-                let parts = entry.bundle.as_ref().and_then(|bundle| Some((bundle.model.as_deref()?, bundle.provider.as_deref()?, bundle.quant.as_str())));
-                let with = |head: String| if entry.detail.is_empty() { head } else { format!("{head} · {}", entry.detail) };
-                let (title, detail) = match parts {
-                    Some((_, provider, quant)) if *under => (quant.to_string(), with(provider.to_string())),
-                    Some((model, provider, quant)) => (model.to_string(), with(format!("{quant} · {provider}"))),
-                    None => (entry.name.clone(), entry.detail.clone()),
+            ModelRow::Model { model, bundles, have, least, most, .. } => {
+                let detail = if bundles.len() == 1 {
+                    let entry = &self.catalog[bundles[0]];
+                    match entry.bundle.as_ref().and_then(|bundle| Some((bundle.provider.as_deref()?, bundle.quant.as_str()))) {
+                        Some((provider, quant)) => {
+                            let head = format!("{quant} · {provider}");
+                            if entry.detail.is_empty() { head } else { format!("{head} · {}", entry.detail) }
+                        }
+                        None => entry.detail.clone(),
+                    }
+                } else {
+                    let summary = if least == most {
+                        tf("{0} kinds · {1}", &[&bundles.len().to_string(), &engine::gb(*least)])
+                    } else {
+                        tf("{0} kinds · {1} to {2}", &[&bundles.len().to_string(), &engine::gb(*least), &engine::gb(*most)])
+                    };
+                    let active_quant = bundles.iter().copied()
+                        .find(|&at| self.catalog_have.get(at) == Some(&Have::InUse))
+                        .and_then(|at| self.catalog.get(at))
+                        .and_then(|entry| entry.bundle.as_ref())
+                        .map(|bundle| bundle.quant.as_str());
+                    match active_quant {
+                        Some(quant) => format!("{quant} · {summary}"),
+                        None => summary,
+                    }
                 };
-                ListRow { title, detail, active: self.catalog_have.get(*at) == Some(&Have::InUse) }
+                ListRow { title: model.clone(), detail, active: *have == Have::InUse }
             }
         }).collect();
         self.fill_list();
-        self.model_chosen = chosen;
-        if let Some(row) = chosen.and_then(|chosen| self.model_rows.iter().position(|row| matches!(row, ModelRow::Bundle { at, .. } if *at == chosen))) {
-            SendMessageW(self.list, LB_SETCURSEL, row, 0);
+        self.model_chosen = chosen.filter(|&at| at < self.catalog.len());
+        if let Some(at) = self.model_chosen {
+            if let Some(model) = self.catalog[at].bundle.as_ref().and_then(|b| b.model.clone()) {
+                self.model_quant_memory.insert(model, at);
+            }
+            if let Some(row) = self.model_rows.iter().position(|row| matches!(row, ModelRow::Model { bundles, .. } if bundles.contains(&at))) {
+                SendMessageW(self.list, LB_SETCURSEL, row, 0);
+            }
         }
     }
 
-    /// The bundle of the catalog chosen in the models list, or the one chosen last while the list shows no bundle chosen (a search that left it out,
-    /// a model's row pressed): the pane beside the list stays on it.
+    /// The bundle of the catalog currently shown in the right pane of the models page.
     unsafe fn chosen_model(&self) -> Option<usize> {
-        match self.list_selection().and_then(|row| self.model_rows.get(row)) {
-            Some(ModelRow::Bundle { at, .. }) => Some(*at),
-            _ => self.model_chosen,
+        self.model_chosen.filter(|&at| at < self.catalog.len())
+    }
+
+    /// All catalog bundle indices belonging to the currently selected model family.
+    fn chosen_model_bundles(&self) -> Vec<usize> {
+        let Some(chosen) = self.model_chosen.filter(|&at| at < self.catalog.len()) else {
+            return Vec::new();
+        };
+        if let Some(ModelRow::Model { bundles, .. }) = self.model_rows.iter().find(|row| matches!(row, ModelRow::Model { bundles, .. } if bundles.contains(&chosen))) {
+            return bundles.clone();
         }
+        let Some(model) = self.catalog[chosen].bundle.as_ref().and_then(|b| b.model.as_deref()) else {
+            return vec![chosen];
+        };
+        let mut bundles: Vec<usize> = self.catalog.iter().enumerate()
+            .filter(|(_, entry)| entry.bundle.as_ref().and_then(|b| b.model.as_deref()) == Some(model))
+            .map(|(at, _)| at)
+            .collect();
+        bundles.sort_by_key(|&at| self.catalog_have.get(at).copied().unwrap_or(Have::None));
+        bundles
+    }
+
+    fn quant_select_shown(&self) -> bool {
+        self.chosen_model_bundles().len() > 1
+    }
+
+    unsafe fn update_quant_select(&self) {
+        let bundles = self.chosen_model_bundles();
+        let Some(chosen) = self.chosen_model() else {
+            set_text(self.quant_select, "");
+            return;
+        };
+        if bundles.len() <= 1 {
+            set_text(self.quant_select, "");
+            return;
+        }
+        let entry = &self.catalog[chosen];
+        let have = self.catalog_have.get(chosen).copied().unwrap_or(Have::None);
+        set_text(self.quant_select, &quant_option_label(entry, have, self.model_update_needed));
+    }
+
+    unsafe fn select_quant_bundle(&mut self, bundle_at: usize) {
+        if bundle_at >= self.catalog.len() {
+            return;
+        }
+        self.model_chosen = Some(bundle_at);
+        if let Some(model) = self.catalog[bundle_at].bundle.as_ref().and_then(|b| b.model.clone()) {
+            self.model_quant_memory.insert(model, bundle_at);
+        }
+        self.update_quant_select();
+        self.show_setup_button();
+        self.offer_context(Some(bundle_at));
+        self.update_licence_link();
+        self.update_vision_chip();
+        self.update_lora_chip();
+        self.update_drafter_segments();
+        self.update_expert_keep_segments();
+        self.update_parallel_segments();
+        self.layout();
     }
 
     /// Keeps what a Straydog said, for the models page to show at once the next time it opens; a failure keeps nothing. Whether it said what was kept already.
@@ -10467,8 +10585,11 @@ impl App {
                 self.update_expert_keep_segments();
                 self.update_parallel_segments();
                 self.update_speed_chip();
+                self.update_quant_select();
                 self.update_vision_chip();
                 set_text(self.vision_delete, t("Delete"));
+                self.update_lora_chip();
+                set_text(self.lora_delete, t("Delete"));
                 set_text(self.buttons[1], t("Browse..."));
                 set_text(self.buttons[2], if !self.onboarding { t("Connect again") } else if self.setting_up { t("Continue while it downloads") } else { t("Back") });
                 set_text(self.buttons[3], t("Engine's log"));
@@ -12686,6 +12807,105 @@ impl App {
         }
     }
 
+    /// Label for the optional Japanese-fix LoRA toggle when the chosen model is Qwen4-35B-A3B.
+    fn lora_row(&self) -> Option<String> {
+        let model = self.chosen_entry()?.bundle.as_ref()?.model.as_deref();
+        crate::lora::supports_ja_lora(model)
+            .then(|| tf("Improve Japanese (LoRA, {0})", &[&crate::lora::mb_file(crate::lora::JA_BYTES)]))
+    }
+
+    /// The installed Qwen4 model when the Models page is currently focused on it.
+    fn lora_for_installed(&self) -> Option<crate::vision::Installed> {
+        let installed = self.vision_for_installed()?;
+        crate::lora::supports_ja_lora(installed.bundle.model.as_deref()).then_some(installed)
+    }
+
+    /// Whether the Qwen4 Japanese-fix LoRA toggle is currently on.
+    fn lora_is_on(&self) -> bool {
+        if self.lora_fetching {
+            return true;
+        }
+        match self.lora_for_installed() {
+            Some(installed) => self.settings.qwen4_ja_lora && crate::lora::find_ja(&installed).is_some(),
+            None => self.lora_wanted,
+        }
+    }
+
+    /// Path and size of a downloaded Japanese-fix LoRA file while the toggle is off, so the user can delete it.
+    fn lora_off_file_bytes(&self) -> Option<(PathBuf, u64)> {
+        let installed = self.lora_for_installed()?;
+        if self.settings.qwen4_ja_lora || self.lora_fetching {
+            return None;
+        }
+        let path = crate::lora::find_ja(&installed)?;
+        let bytes = std::fs::metadata(&path).ok()?.len();
+        Some((path, bytes))
+    }
+
+    unsafe fn update_lora_chip(&self) {
+        let on = self.lora_is_on();
+        if self.modal_open {
+            set_button_style(self.lora_chip, if on { ButtonKind::ToggleOn } else { ButtonKind::Toggle }, theme::background());
+        } else {
+            set_button_style(self.lora_chip, ButtonKind::Select, theme::background());
+            set_text(self.lora_chip, if on { t("Get it too") } else { t("Leave it out") });
+        }
+    }
+
+    unsafe fn lora_clicked(&mut self) {
+        if self.setting_up || self.lora_fetching {
+            return;
+        }
+        let Some(installed) = self.lora_for_installed() else {
+            self.lora_wanted = !self.lora_wanted;
+            self.update_lora_chip();
+            self.layout();
+            return;
+        };
+        if self.engine_is_busy() {
+            let words = t("That can be done once the work under way has ended.");
+            if self.panel == Panel::Chat { self.say(words) } else { self.problem_in_panel(words) }
+            return;
+        }
+        let has_file = crate::lora::find_ja(&installed).is_some();
+        if self.settings.qwen4_ja_lora && has_file {
+            self.settings.qwen4_ja_lora = false;
+            self.save();
+            self.update_lora_chip();
+            self.layout();
+            if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) && !self.engine_waits && !self.connect_failed {
+                self.engine = None;
+                self.connect();
+            }
+        } else if has_file {
+            self.settings.qwen4_ja_lora = true;
+            self.save();
+            self.update_lora_chip();
+            self.layout();
+            if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) && !self.engine_waits && !self.connect_failed {
+                self.engine = None;
+                self.connect();
+            }
+        } else {
+            self.start_lora_fetch(&installed);
+        }
+    }
+
+    unsafe fn start_lora_fetch(&mut self, installed: &crate::vision::Installed) {
+        self.lora_fetching = true;
+        self.setup_cancel.store(false, Ordering::Relaxed);
+        self.progress = Some(0.0);
+        self.show_setup_status(t("Downloading Japanese LoRA...").to_string());
+        self.update_lora_chip();
+        self.layout();
+        let destination = crate::lora::target_path(&installed.model);
+        let (poster, cancel) = (self.poster.clone(), self.setup_cancel.clone());
+        std::thread::spawn(move || {
+            let result = crate::lora::fetch_ja(&destination, &cancel, &mut |_, _| {});
+            poster.send(Note::LoraFetched(result));
+        });
+    }
+
     /// A file alone is being fetched for the model that is there: its progress has a bar of its own, not one nearly full with the model.
     fn fetching_alone(&self) -> bool {
         self.vision_fetch || self.drafter_fetch.is_some()
@@ -14151,7 +14371,7 @@ impl App {
             draw_text(device, name, RECT { left: area.left + s(ds::space::M), right, ..area }, self.fonts.body, if selected { theme::text() } else { theme::soft() }, ONE_LINE);
             return;
         }
-        // The models list's own rows: words over a part of it, low in their row, and a model whose bundles fold under it.
+        // The models list's own rows: section headings and one grouped row per model family.
         let model_row = if self.panel == Panel::Models { self.model_rows.get(item.itemID as usize) } else { None };
         if let Some(ModelRow::Heading(_)) = model_row {
             draw_text(device, &row.title, RECT { left: area.left + s(ds::space::M), right: area.right - s(ds::space::M), top: area.top + s(ds::space::M), bottom: area.bottom - s(ds::space::XS) }, self.fonts.small, theme::faint(), ONE_LINE | DT_BOTTOM);
@@ -14161,22 +14381,6 @@ impl App {
             rounded(device, RECT { left: area.left + s(ds::space::HAIR), right: area.right - s(ds::space::HAIR), top: area.top + s(ds::space::PIXEL), bottom: area.bottom - s(ds::space::PIXEL) }, s(ds::radius::CONTROL), Some(theme::raised()), None);
         }
         let mut left = area.left + s(ds::space::M);
-        let bundle_at = match model_row {
-            Some(ModelRow::Bundle { at, under }) => {
-                if *under {
-                    left += s(ds::space::XL);
-                }
-                Some(*at)
-            }
-            Some(ModelRow::Family { open, .. }) => {
-                let mark = if *open { "\u{25be}" } else { "\u{25b8}" };
-                let across = s(ds::space::L);
-                draw_text(device, mark, RECT { left, right: left + across, ..area }, self.fonts.body, theme::muted(), ONE_LINE);
-                left += across;
-                None
-            }
-            _ => Some(item.itemID as usize),
-        };
         if row.active {
             let dot = s(ds::space::S);
             rounded(device, rect(left, (area.top + area.bottom - dot) / 2, dot, dot), dot / 2, Some(theme::accent()), None);
@@ -14186,7 +14390,11 @@ impl App {
         // (a model on this PC says so at the row's end: the one in use, and those whose files are here)
         let mut right = area.right - s(ds::space::M);
         if self.panel == Panel::Models {
-            let chip = match bundle_at.and_then(|at| self.catalog_have.get(at)) {
+            let have = match model_row {
+                Some(ModelRow::Model { have, .. }) => Some(*have),
+                _ => None,
+            };
+            let chip = match have {
                 Some(Have::InUse) if self.model_update_needed => Some((t("Update available"), Some(theme::surface()), Some(theme::warn()), theme::warn())),
                 Some(Have::InUse) => Some((t("In use"), Some(theme::accent()), None, theme::on_accent())),
                 Some(Have::Here) => Some((t("Downloaded"), Some(theme::surface()), Some(theme::good()), theme::good())),
@@ -14202,7 +14410,7 @@ impl App {
             }
         }
         // (a model short of graphics memory here: greyed, and there to choose)
-        let short = self.panel == Panel::Models && bundle_at.and_then(|at| self.catalog.get(at)).is_some_and(|entry| !entry.runs);
+        let short = self.panel == Panel::Models && matches!(model_row, Some(ModelRow::Model { any_runs: false, .. }));
         let (title_color, detail_color) = if short { (theme::faint(), theme::faint()) } else { (theme::text(), theme::muted()) };
         if row.detail.is_empty() {
             draw_text(device, &row.title, RECT { left, right, ..area }, self.fonts.body, title_color, ONE_LINE);
@@ -16509,7 +16717,9 @@ impl App {
                             self.fill_models(Some(at));
                             self.offer_context(Some(at));
                             self.update_licence_link();
+                            self.update_quant_select();
                             self.update_vision_chip();
+                            self.update_lora_chip();
                             self.update_drafter_segments();
                         }
                     }
@@ -16737,6 +16947,47 @@ impl App {
                     self.connect();
                 }
             }
+            Note::LoraFetched(result) => {
+                self.lora_fetching = false;
+                self.progress = None;
+                self.setup_status.clear();
+                match result {
+                    Ok(_) => {
+                        self.settings.qwen4_ja_lora = true;
+                        self.save();
+                        if self.panel == Panel::Models {
+                            self.panel_log.clear();
+                            self.panel_problem = false;
+                            self.update_lora_chip();
+                            self.layout();
+                        }
+                        if self.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded) && !self.engine_waits && !self.connect_failed {
+                            self.engine = None;
+                            self.connect();
+                        }
+                    }
+                    Err(error) => {
+                        if self.panel == Panel::Models {
+                            self.update_lora_chip();
+                            self.problem_in_panel(&error);
+                        } else {
+                            self.say(&error);
+                        }
+                    }
+                }
+            }
+            Note::LoraMissed(words) => {
+                if self.settings.qwen4_ja_lora {
+                    self.settings.qwen4_ja_lora = false;
+                    self.save();
+                }
+                if self.panel == Panel::Models {
+                    self.update_lora_chip();
+                    self.problem_in_panel(&words);
+                } else {
+                    self.say(&words);
+                }
+            }
             Note::DrafterMissed(words) => {
                 if self.panel == Panel::Chat { self.say(&words) } else { self.problem_in_panel(&words) }
                 if self.panel == Panel::Models {
@@ -16752,6 +17003,7 @@ impl App {
                 let was_drafter = drafter_fetched.is_some();
                 let kept = self.drafter_kept.take();
                 let setup_drafter_wanted = self.setup_drafter_wanted.take();
+                let setup_lora_wanted = std::mem::take(&mut self.setup_lora_wanted);
                 let updates_model = std::mem::take(&mut self.setup_updates_model);
                 if was_vision && result.is_ok() {
                     self.vision_offer = None;
@@ -16775,6 +17027,14 @@ impl App {
                         }
                     }
                     let cfg = engine::config_path(&self.folder);
+                    if setup_lora_wanted {
+                        if let Some(installed) = std::fs::read_to_string(&cfg).ok().and_then(|c| crate::vision::installed(&c)) {
+                            if crate::lora::find_ja(&installed).is_some() {
+                                self.settings.qwen4_ja_lora = true;
+                                self.save();
+                            }
+                        }
+                    }
                     match setup_drafter_wanted {
                         Some(true) => {
                             let _ = drafter::turn_on_dspark(&cfg);
@@ -16793,7 +17053,9 @@ impl App {
                     }
                 }
                 if self.panel == Panel::Models {
+                    self.update_quant_select();
                     self.update_vision_chip();
+                    self.update_lora_chip();
                     self.update_drafter_segments();
                     self.update_expert_keep_segments();
                     self.update_parallel_segments();
@@ -16962,6 +17224,8 @@ impl App {
         self.setup_updates_model = (self.model_update_needed && chosen_have == Some(&Have::InUse))
             || (promoted_waiting && matches!(chosen_have, Some(Have::InUse | Have::Here)));
         self.setup_drafter_wanted = Some(drafter.is_some());
+        self.setup_lora_wanted = crate::lora::supports_ja_lora(entry.bundle.as_ref().and_then(|b| b.model.as_deref()))
+            && if self.lora_for_installed().is_some() { self.settings.qwen4_ja_lora } else { self.lora_wanted };
         self.run_setup(straydog, args, tf("Setting up {0}...", &[&entry.name]));
     }
 
@@ -16977,7 +17241,7 @@ impl App {
             self.engine = None;
         }
         self.show_setup_status(first_words);
-        let (poster, cancel, config) = (self.poster.clone(), self.setup_cancel.clone(), engine::config_path(&self.folder));
+        let (poster, cancel, config, lora_after) = (self.poster.clone(), self.setup_cancel.clone(), engine::config_path(&self.folder), self.setup_lora_wanted);
         std::thread::spawn(move || {
             engine::wait_for_endings();
             let (lines, seen) = channel();
@@ -17037,11 +17301,27 @@ impl App {
                     };
                 }
             }
+            let mut lora_missed = None;
+            if let (Ok(()), true) = (&result, lora_after) {
+                if let Some(installed) = std::fs::read_to_string(&config).ok().and_then(|c| crate::vision::installed(&c)) {
+                    if crate::lora::supports_ja_lora(installed.bundle.model.as_deref()) && crate::lora::find_ja(&installed).is_none() {
+                        let _ = lines.send(SetupLine::Text(t("Downloading Japanese LoRA...").to_string()));
+                        poster.wake();
+                        let dest = crate::lora::target_path(&installed.model);
+                        if let Err(error) = crate::lora::fetch_ja(&dest, &cancel, &mut |_, _| {}) {
+                            lora_missed = Some(tf("The model is set up, but the Japanese LoRA could not be downloaded ({0}). Turn it on in Settings > Models on this PC to try again.", &[&error]));
+                        }
+                    }
+                }
+            }
             drop(lines);
             let _ = relay.join();
             poster.send(Note::SetupDone(result));
             if let Some(words) = missed {
                 poster.send(Note::DrafterMissed(words));
+            }
+            if let Some(words) = lora_missed {
+                poster.send(Note::LoraMissed(words));
             }
         });
     }
@@ -17579,6 +17859,12 @@ impl App {
                 set_text(self.kind_chip, t(self.kind.label()));
                 let shown = ProviderConfig { name: get_text(self.fields[0]), kind: self.kind, base_url: String::new(), model: String::new(), api_key: String::new() };
                 self.show_provider_fields(&shown);
+            }
+            _ if id >= M_QUANT_CHOICE && id < M_QUANT_CHOICE + MAX_QUANT_CHOICES => {
+                let bundles = self.chosen_model_bundles();
+                if let Some(&bundle_at) = bundles.get(id - M_QUANT_CHOICE) {
+                    self.select_quant_bundle(bundle_at);
+                }
             }
             _ if id >= M_PROVIDER && id - M_PROVIDER < self.settings.providers.len() => {
                 self.settings.active = self.settings.providers[id - M_PROVIDER].name.clone();
@@ -18661,59 +18947,141 @@ fn have_of(entry: &CatalogEntry, set_up: Option<&engine::Bundle>, root: Option<&
     if here { Have::Here } else { Have::None }
 }
 
-/// A row of the models list: words over a part of it, a model whose bundles are folded under it (or open), or a bundle of the catalog (`under` its model's row).
+/// A row of the models list: a section heading, or one model family grouping all of its quantizations.
 #[derive(Clone, Debug, PartialEq)]
 enum ModelRow {
     Heading(&'static str),
-    Family { model: String, open: bool, bundles: usize, least: u64, most: u64 },
-    Bundle { at: usize, under: bool },
+    Model {
+        model: String,
+        bundles: Vec<usize>,
+        have: Have,
+        any_runs: bool,
+        least: u64,
+        most: u64,
+    },
 }
 
-/// The models list: what is on this PC first, under its words, the model in use at the top; then the rest by model, each folded unless it is `open` or holds the
-/// bundle `chosen`, and a model of one bundle as that bundle. A search shows every bundle whose words have it, as they come.
-fn model_rows(catalog: &[CatalogEntry], have: &[Have], open: &HashSet<String>, query: &str, chosen: Option<usize>) -> Vec<ModelRow> {
+/// Groups catalog entries so each model family appears once in the models list, with all of its quantizations
+/// selectable in the right-hand pane.
+fn model_rows(catalog: &[CatalogEntry], have: &[Have], query: &str) -> Vec<ModelRow> {
     let query = query.trim().to_lowercase();
-    if !query.is_empty() {
-        return catalog.iter().enumerate().filter(|(_, entry)| [&entry.name, &entry.origin, &entry.detail].iter().any(|words| words.to_lowercase().contains(&query))).map(|(at, _)| ModelRow::Bundle { at, under: false }).collect();
-    }
     let have_at = |at: usize| have.get(at).copied().unwrap_or(Have::None);
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (at, entry) in catalog.iter().enumerate() {
+        let model = entry.bundle.as_ref().and_then(|bundle| bundle.model.clone());
+        match model {
+            Some(model) => match groups.iter_mut().find(|(known, _)| *known == model) {
+                Some((_, bundles)) => bundles.push(at),
+                None => groups.push((model, vec![at])),
+            },
+            None => groups.push((entry.name.clone(), vec![at])),
+        }
+    }
+    let build = |(model, mut bundles): (String, Vec<usize>)| -> ModelRow {
+        bundles.sort_by_key(|&at| have_at(at));
+        let best_have = bundles.iter().map(|&at| have_at(at)).min().unwrap_or(Have::None);
+        let any_runs = bundles.iter().any(|&at| catalog[at].runs);
+        let sizes: Vec<u64> = bundles.iter().filter_map(|&at| catalog[at].download_bytes).collect();
+        ModelRow::Model {
+            model,
+            bundles,
+            have: best_have,
+            any_runs,
+            least: sizes.iter().copied().min().unwrap_or(0),
+            most: sizes.iter().copied().max().unwrap_or(0),
+        }
+    };
+    if !query.is_empty() {
+        return groups.into_iter()
+            .filter(|(_, bundles)| {
+                bundles.iter().any(|&at| {
+                    let entry = &catalog[at];
+                    [&entry.name, &entry.origin, &entry.detail].iter().any(|words| words.to_lowercase().contains(&query))
+                })
+            })
+            .map(build)
+            .collect();
+    }
+    let built: Vec<ModelRow> = groups.into_iter().map(build).collect();
+    let mut here: Vec<ModelRow> = Vec::new();
+    let mut rest: Vec<ModelRow> = Vec::new();
+    for row in built {
+        match &row {
+            ModelRow::Model { have, .. } if *have != Have::None => here.push(row),
+            _ => rest.push(row),
+        }
+    }
+    here.sort_by_key(|row| match row {
+        ModelRow::Model { have, .. } => *have,
+        ModelRow::Heading(_) => Have::None,
+    });
     let mut rows = Vec::new();
-    let mut here: Vec<usize> = (0..catalog.len()).filter(|at| have_at(*at) != Have::None).collect();
-    here.sort_by_key(|at| have_at(*at));
     if !here.is_empty() {
         rows.push(ModelRow::Heading("On this PC"));
-        rows.extend(here.iter().map(|at| ModelRow::Bundle { at: *at, under: false }));
+        rows.extend(here);
     }
-    let rest: Vec<usize> = (0..catalog.len()).filter(|at| have_at(*at) == Have::None).collect();
-    if rest.is_empty() {
-        return rows;
-    }
-    rows.push(ModelRow::Heading("To download"));
-    // (by model, in the order their first bundles come)
-    let mut families: Vec<(String, Vec<usize>)> = Vec::new();
-    for at in rest {
-        let Some(model) = catalog[at].bundle.as_ref().and_then(|bundle| bundle.model.clone()) else {
-            rows.push(ModelRow::Bundle { at, under: false });
-            continue;
-        };
-        match families.iter_mut().find(|(known, _)| *known == model) {
-            Some((_, bundles)) => bundles.push(at),
-            None => families.push((model, vec![at])),
-        }
-    }
-    for (model, bundles) in families {
-        if let [only] = bundles[..] {
-            rows.push(ModelRow::Bundle { at: only, under: false });
-            continue;
-        }
-        let sizes: Vec<u64> = bundles.iter().filter_map(|at| catalog[*at].download_bytes).collect();
-        let is_open = open.contains(&model) || chosen.is_some_and(|chosen| bundles.contains(&chosen));
-        rows.push(ModelRow::Family { model, open: is_open, bundles: bundles.len(), least: sizes.iter().copied().min().unwrap_or(0), most: sizes.iter().copied().max().unwrap_or(0) });
-        if is_open {
-            rows.extend(bundles.iter().map(|at| ModelRow::Bundle { at: *at, under: true }));
-        }
+    if !rest.is_empty() {
+        rows.push(ModelRow::Heading("To download"));
+        rows.extend(rest);
     }
     rows
+}
+
+/// Chooses the default quantization bundle when selecting a grouped model row:
+/// matching search hit (when searching), then previously remembered choice for that model,
+/// then in-use, then downloaded, then first runnable bundle.
+fn pick_bundle_for_group(
+    bundles: &[usize],
+    catalog: &[CatalogEntry],
+    have: &[Have],
+    query: &str,
+    remembered: Option<usize>,
+) -> Option<usize> {
+    if bundles.is_empty() {
+        return None;
+    }
+    let query = query.trim().to_lowercase();
+    if !query.is_empty() {
+        if let Some(&matched) = bundles.iter().find(|&&at| {
+            let entry = &catalog[at];
+            [&entry.name, &entry.origin, &entry.detail].iter().any(|words| words.to_lowercase().contains(&query))
+        }) {
+            return Some(matched);
+        }
+    }
+    if let Some(prev) = remembered.filter(|at| bundles.contains(at)) {
+        return Some(prev);
+    }
+    let have_at = |at: usize| have.get(at).copied().unwrap_or(Have::None);
+    bundles.iter().copied().find(|&at| have_at(at) == Have::InUse)
+        .or_else(|| bundles.iter().copied().find(|&at| have_at(at) == Have::Here))
+        .or_else(|| bundles.iter().copied().find(|&at| catalog.get(at).is_some_and(|e| e.runs)))
+        .or_else(|| bundles.first().copied())
+}
+
+/// Label for a quantization option in the right-hand selector and popup menu.
+fn quant_option_label(entry: &CatalogEntry, have: Have, model_update_needed: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match entry.bundle.as_ref() {
+        Some(bundle) => {
+            parts.push(bundle.quant.clone());
+            if let Some(provider) = &bundle.provider {
+                parts.push(provider.clone());
+            }
+        }
+        None => parts.push(entry.name.clone()),
+    }
+    if let Some(bytes) = entry.download_bytes {
+        parts.push(engine::gb(bytes));
+    }
+    match have {
+        Have::InUse if model_update_needed => parts.push(t("Update available").to_string()),
+        Have::InUse => parts.push(t("In use").to_string()),
+        Have::Here => parts.push(t("Downloaded").to_string()),
+        Have::None if !entry.runs => parts.push(t("Short of graphics memory").to_string()),
+        Have::None => {}
+    }
+    parts.join(" · ")
 }
 
 fn opening_row(catalog: &[CatalogEntry], set_up: Option<&engine::Bundle>) -> usize {
@@ -19506,9 +19874,28 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     let typed = get_text(app.fields[1]);
                     if typed != app.model_query {
                         app.model_query = typed;
-                        let chosen = app.model_chosen;
+                        let rows = model_rows(&app.catalog, &app.catalog_have, &app.model_query);
+                        let chosen = if !app.model_query.trim().is_empty() {
+                            rows.iter().find_map(|row| match row {
+                                ModelRow::Model { model, bundles, .. } => {
+                                    let remembered = app.model_quant_memory.get(model).copied();
+                                    pick_bundle_for_group(bundles, &app.catalog, &app.catalog_have, &app.model_query, remembered)
+                                }
+                                ModelRow::Heading(_) => None,
+                            }).or(app.model_chosen)
+                        } else {
+                            app.model_chosen
+                        };
                         app.fill_models(chosen);
+                        app.update_quant_select();
                         app.show_setup_button();
+                        app.offer_context(chosen);
+                        app.update_licence_link();
+                        app.update_vision_chip();
+                        app.update_lora_chip();
+                        app.update_drafter_segments();
+                        app.update_expert_keep_segments();
+                        app.update_parallel_segments();
                         app.layout();
                     }
                 }
@@ -19607,11 +19994,36 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     app.tip(app.speed_chip, t("Takes effect when the engine starts again"));
                     app.layout();
                 }
+                ID_QUANT_SELECT => {
+                    let bundles = app.chosen_model_bundles();
+                    if bundles.len() > 1 {
+                        let chosen = app.chosen_model();
+                        let items: Vec<(usize, String, bool)> = bundles.iter().take(MAX_QUANT_CHOICES).enumerate().map(|(i, &at)| {
+                            let have = app.catalog_have.get(at).copied().unwrap_or(Have::None);
+                            (M_QUANT_CHOICE + i, quant_option_label(&app.catalog[at], have, app.model_update_needed), chosen == Some(at))
+                        }).collect();
+                        let mut area: RECT = std::mem::zeroed();
+                        GetWindowRect(app.quant_select, &mut area);
+                        app.popup_at(area.left, area.bottom + 2, TPM_TOPALIGN, &items);
+                    }
+                }
                 ID_VISION => app.vision_clicked(),
                 ID_VISION_DELETE => {
                     if let Some(crate::vision::State::Off(path)) = app.vision_for_installed().map(|installed| crate::vision::state(&installed)) {
                         match std::fs::remove_file(&path) {
                             Ok(()) => app.layout(),
+                            Err(error) => app.problem_in_panel(&format!("{}: {error}", path.display())),
+                        }
+                    }
+                }
+                ID_LORA => app.lora_clicked(),
+                ID_LORA_DELETE => {
+                    if let Some((path, _)) = app.lora_off_file_bytes() {
+                        match std::fs::remove_file(&path) {
+                            Ok(()) => {
+                                app.update_lora_chip();
+                                app.layout();
+                            }
                             Err(error) => app.problem_in_panel(&format!("{}: {error}", path.display())),
                         }
                     }
@@ -19820,28 +20232,27 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     }
                 }
                 ID_LIST if code == LBN_SELCHANGE as usize && app.panel == Panel::Models => {
-                    // (a model's row opens or folds its bundles, and words choose nothing: the bundle chosen before stays chosen)
                     match app.list_selection().and_then(|row| app.model_rows.get(row).cloned()) {
-                        Some(ModelRow::Family { model, open, .. }) => {
-                            if open { app.models_open.remove(&model); } else { app.models_open.insert(model); }
-                            let chosen = app.model_chosen;
-                            app.fill_models(chosen);
-                            if chosen.is_none() {
-                                SendMessageW(app.list, LB_SETCURSEL, usize::MAX, 0);
+                        Some(ModelRow::Model { model, bundles, .. }) => {
+                            let remembered = app.model_quant_memory.get(&model).copied();
+                            if let Some(picked) = pick_bundle_for_group(&bundles, &app.catalog, &app.catalog_have, &app.model_query, remembered) {
+                                app.model_chosen = Some(picked);
+                                app.model_quant_memory.insert(model, picked);
                             }
                         }
                         Some(ModelRow::Heading(_)) => {
                             let chosen = app.model_chosen;
                             app.fill_models(chosen);
                         }
-                        Some(ModelRow::Bundle { at, .. }) => app.model_chosen = Some(at),
                         None => {}
                     }
                     let selected = app.chosen_model();
+                    app.update_quant_select();
                     app.show_setup_button();
                     app.offer_context(selected);
                     app.update_licence_link();
                     app.update_vision_chip();
+                    app.update_lora_chip();
                     app.update_drafter_segments();
                     app.update_expert_keep_segments();
                     app.update_parallel_segments();
@@ -21407,6 +21818,12 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             expert_keep_segments: std::array::from_fn(|at| make_button(window, ID_EXPERT_KEEP_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
             parallel_segments: std::array::from_fn(|at| make_button(window, ID_PARALLEL_SEGMENT + at as isize, "", ButtonKind::Segment, theme::surface())),
             speed_chip: make_button(window, ID_SPEED_FIRST, "", ButtonKind::Chip, theme::background()),
+            quant_select: make_button(window, ID_QUANT_SELECT, "", ButtonKind::Select, theme::background()),
+            lora_chip: make_button(window, ID_LORA, "", ButtonKind::Chip, theme::background()),
+            lora_delete: make_button(pane, ID_LORA_DELETE, "", ButtonKind::Secondary, theme::background()),
+            lora_wanted: false,
+            lora_fetching: false,
+            setup_lora_wanted: false,
             vision_chip: make_button(window, ID_VISION, "", ButtonKind::Chip, theme::background()),
             vision_delete: make_button(pane, ID_VISION_DELETE, "", ButtonKind::Secondary, theme::background()),
             about_report: make_button(pane, ID_ABOUT_REPORT, "", ButtonKind::Link, theme::background()),
@@ -21547,7 +21964,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
             catalog: Vec::new(),
             catalog_have: Vec::new(),
             model_rows: Vec::new(),
-            models_open: HashSet::new(),
+            model_quant_memory: HashMap::new(),
             model_query: String::new(),
             model_chosen: None,
             machine_line: String::new(),
@@ -22239,37 +22656,77 @@ mod tests {
         assert_eq!(sidebar_chosen_at(2000, 96), SIDEBAR_MOST);
     }
 
-    /// The models list: what is on this PC first under its words, then the rest by model, a model of several bundles folded unless it is open or holds the
-    /// bundle chosen, one of one bundle as that bundle; a search lists what has the words, with nothing folded and no words over it. And a bundle's files are
-    /// found where setup puts them.
+    /// The models list: each model family appears once (grouped across all of its quantizations), with installed models first
+    /// under "On this PC" and the rest under "To download"; a search returns matching model families once and picks the matching
+    /// quantization bundle for the right pane.
     #[test]
-    fn the_models_list_has_what_is_here_first_and_the_rest_folded_by_model() {
+    fn the_models_list_groups_by_model_and_picks_quantizations_in_the_right_pane() {
         let list = r#"{"machine":{"gpus":[{"name":"A","total_bytes":17179869184}]},"bundles":[
             {"model":"Qwen3.8-Flash-Next","provider":"Unsloth","quant":"UD-IQ1_S","runs":true,"recommended":true,"download_bytes":72000000000},
             {"model":"DeepSeek-V4.1-Flash-1214","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"download_bytes":275000000000},
             {"model":"Qwen3.8-Flash-Next","provider":"ISTA-DASLab","quant":"IQ2_XS","runs":true,"download_bytes":74000000000},
             {"model":"Qwen3.8-Flash-Next","provider":"ISTA-DASLab","quant":"IQ3_S","runs":true,"download_bytes":90000000000},
-            {"model":"Qwen4-35B-A3B","provider":"Unsloth","quant":"UD-Q4_K_XL","runs":true,"download_bytes":37000000000}]}"#;
+            {"model":"Qwen4-35B-A3B","provider":"Unsloth","quant":"UD-Q4_K_XL","runs":true,"download_bytes":37000000000},
+            {"model":"Qwen4-35B-A3B","provider":"Unsloth","quant":"UD-IQ2_XS","runs":true,"download_bytes":25000000000}]}"#;
         let catalog = engine::parse_list(list, true).unwrap().entries;
-        // (by model and quantization: IQ2_XS is DeepSeek's as well as Qwen3.8's)
         let at = |quant: &str| catalog.iter().position(|entry| entry.bundle.as_ref().is_some_and(|bundle| bundle.quant == quant && bundle.model.as_deref() != Some("DeepSeek-V4.1-Flash-1214"))).unwrap();
         let mut have = vec![Have::None; catalog.len()];
         have[at("IQ2_XS")] = Have::InUse;
         have[at("UD-Q4_K_XL")] = Have::Here;
-        let rows = model_rows(&catalog, &have, &HashSet::new(), "", None);
-        assert_eq!(rows[..3], [ModelRow::Heading("On this PC"), ModelRow::Bundle { at: at("IQ2_XS"), under: false }, ModelRow::Bundle { at: at("UD-Q4_K_XL"), under: false }][..]);
+        let rows = model_rows(&catalog, &have, "");
+        assert_eq!(rows[0], ModelRow::Heading("On this PC"));
+        // Qwen3.8 appears once (combining its InUse IQ2_XS and not-yet-downloaded UD-IQ1_S / IQ3_S) at the top.
+        assert_eq!(
+            rows[1],
+            ModelRow::Model {
+                model: "Qwen3.8-Flash-Next".into(),
+                bundles: vec![at("IQ2_XS"), at("UD-IQ1_S"), at("IQ3_S")],
+                have: Have::InUse,
+                any_runs: true,
+                least: 72_000_000_000,
+                most: 90_000_000_000,
+            }
+        );
+        // Qwen4 appears once (combining its downloaded UD-Q4_K_XL and not-yet-downloaded UD-IQ2_XS).
+        assert_eq!(
+            rows[2],
+            ModelRow::Model {
+                model: "Qwen4-35B-A3B".into(),
+                bundles: vec![at("UD-Q4_K_XL"), at("UD-IQ2_XS")],
+                have: Have::Here,
+                any_runs: true,
+                least: 25_000_000_000,
+                most: 37_000_000_000,
+            }
+        );
         assert_eq!(rows[3], ModelRow::Heading("To download"));
-        // (Qwen3.8's other two folded under it, DeepSeek's one as itself)
-        assert!(rows[4..].contains(&ModelRow::Family { model: "Qwen3.8-Flash-Next".into(), open: false, bundles: 2, least: 72_000_000_000, most: 90_000_000_000 }), "{rows:?}");
-        assert!(rows.contains(&ModelRow::Bundle { at: catalog.iter().position(|entry| entry.name.starts_with("DeepSeek")).unwrap(), under: false }));
-        assert!(!rows.contains(&ModelRow::Bundle { at: at("IQ3_S"), under: true }), "folded");
-        // (unfolded by the person, or holding the bundle chosen)
-        let open: HashSet<String> = ["Qwen3.8-Flash-Next".to_string()].into();
-        assert!(model_rows(&catalog, &have, &open, "", None).contains(&ModelRow::Bundle { at: at("IQ3_S"), under: true }));
-        assert!(model_rows(&catalog, &have, &HashSet::new(), "", Some(at("IQ3_S"))).contains(&ModelRow::Bundle { at: at("IQ3_S"), under: true }));
-        // (a search: the bundles with the words, nothing over them)
-        assert_eq!(model_rows(&catalog, &have, &HashSet::new(), " iq3 ", None), [ModelRow::Bundle { at: at("IQ3_S"), under: false }]);
-        assert!(model_rows(&catalog, &have, &HashSet::new(), "nothing like it", None).is_empty());
+        assert_eq!(
+            rows[4],
+            ModelRow::Model {
+                model: "DeepSeek-V4.1-Flash-1214".into(),
+                bundles: vec![catalog.iter().position(|entry| entry.name.starts_with("DeepSeek")).unwrap()],
+                have: Have::None,
+                any_runs: true,
+                least: 275_000_000_000,
+                most: 275_000_000_000,
+            }
+        );
+        assert_eq!(rows.len(), 5, "each model family appears once");
+
+        // Search returns the matching model family once and pick_bundle_for_group selects the matched quantization.
+        let found = model_rows(&catalog, &have, " iq3 ");
+        assert_eq!(found.len(), 1);
+        let ModelRow::Model { bundles, .. } = &found[0] else { panic!("expected model row") };
+        assert_eq!(pick_bundle_for_group(bundles, &catalog, &have, " iq3 ", None), Some(at("IQ3_S")));
+        // Without search, remembered choice takes precedence, otherwise InUse, then Here, then first runnable.
+        assert_eq!(pick_bundle_for_group(bundles, &catalog, &have, "", Some(at("UD-IQ1_S"))), Some(at("UD-IQ1_S")));
+        assert_eq!(pick_bundle_for_group(bundles, &catalog, &have, "", None), Some(at("IQ2_XS")));
+        assert!(model_rows(&catalog, &have, "nothing like it").is_empty());
+
+        // Quantization label shows quant, provider, size, and status.
+        let label = quant_option_label(&catalog[at("UD-Q4_K_XL")], Have::Here, false);
+        assert!(label.contains("UD-Q4_K_XL") && label.contains("Unsloth") && label.contains("37 GB"), "{label}");
+
         // Where setup puts a bundle: DIR/<model>/<provider>-<quant>, a .gguf in it.
         let dir = crate::in_container::tempdir().unwrap();
         let qwen4 = &catalog[at("UD-Q4_K_XL")];

@@ -17,6 +17,7 @@ mod icon;
 mod in_container;
 mod keys;
 mod lang;
+mod lora;
 mod machine;
 mod markdown;
 mod mask;
