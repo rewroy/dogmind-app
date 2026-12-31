@@ -904,6 +904,8 @@ fn fetch_words(failed: &updates::Failed) -> (String, bool) {
 }
 
 enum Note {
+    /// IME composition started in the composer; trigger lazy engine start / read-ahead after the IME message completes.
+    MessageBegun,
     /// What fetching a vision file for this model would take; `None`: there is no such file for it.
     VisionSize(Option<u64>),
     /// A vision file set aside or brought back, or why not.
@@ -16459,6 +16461,7 @@ impl App {
     unsafe fn on_note(&mut self, note: Note) {
         let current = self.generation.load(Ordering::SeqCst);
         match note {
+            Note::MessageBegun => self.message_begun(),
             Note::Status(generation, text) if generation == current => {
                 self.connect_waiting_since.get_or_insert_with(std::time::Instant::now);
                 self.connection = text;
@@ -18003,22 +18006,32 @@ unsafe fn app<'a>() -> Option<&'a mut App> {
 /// The transcript: when it moves, the copy buttons on it move too.
 /// The hint lies over the composer's first line, and what an IME is composing is not yet its text: the hint goes when composing begins.
 unsafe extern "system" fn composer_subclass(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    const GCS_COMPSTR: u32 = 0x0008;
+    const GCS_RESULTSTR: u32 = 0x0800;
     let Some(app) = app() else { return DefWindowProcW(window, message, wparam, lparam) };
     let base = std::mem::transmute::<isize, WNDPROC>(app.composer_procedure);
-    if message == WM_IME_STARTCOMPOSITION_ || message == WM_IME_COMPOSITION_ {
+    let mut clear_composing_after = false;
+    if message == WM_IME_STARTCOMPOSITION_ {
         app.composing = true;
         app.update_composer_cue();
-    }
-    // (what is being composed changes nothing in the box's eyes until it is settled, and a first sentence in Japanese can take a while)
-    if message == WM_IME_STARTCOMPOSITION_ {
-        app.message_begun();
+        // (what is being composed changes nothing in the box's eyes until it is settled, and a first sentence in Japanese can take a while;
+        // defer engine startup until after the IME finishes handling this message so driver/engine probes never stall IME input on a slow PC)
+        app.poster.send(Note::MessageBegun);
+    } else if message == WM_IME_COMPOSITION_ {
+        let bits = lparam as u32;
+        if bits == 0 || (bits & GCS_COMPSTR) != 0 {
+            app.composing = true;
+            app.update_composer_cue();
+        } else if (bits & GCS_RESULTSTR) != 0 {
+            clear_composing_after = true;
+        }
     }
     if message == WM_RBUTTONUP {
         app.edit_menu(window, lparam, true);
         return 0;
     }
     let result = with_thin_bar(app, window, base, message, wparam, lparam);
-    if message == WM_IME_ENDCOMPOSITION_ {
+    if message == WM_IME_ENDCOMPOSITION_ || message == WM_KILLFOCUS || clear_composing_after {
         app.composing = false;
         app.update_composer_cue();
     }
@@ -20458,15 +20471,46 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
     }
 }
 
-/// The thread's next message, input before what has been posted; false at WM_QUIT. GetMessage alone hands out every posted message before any
-/// input, and an answer coming in on a large window posts a frame, and a wake for each piece of text, faster than they are handled: a click on
-/// Stop waited behind them for as long as the answer went on (a loop of 15,203 tokens, 112 s, on a maximized 3840x2160 window). A character a
-/// key has made (TranslateMessage posts it) goes first, so that the key after it does not overtake it: Enter would send the line without it.
-unsafe fn next_message(message: &mut MSG) -> bool {
-    let typed_waits = PeekMessageW(message, std::ptr::null_mut(), WM_CHAR, WM_UNICHAR, PM_NOREMOVE | PM_QS_POSTMESSAGE) != 0
-        || PeekMessageW(message, std::ptr::null_mut(), WM_IME_CHAR, WM_IME_CHAR, PM_NOREMOVE | PM_QS_POSTMESSAGE) != 0;
-    if !typed_waits && PeekMessageW(message, std::ptr::null_mut(), 0, 0, PM_REMOVE | PM_QS_INPUT) != 0 {
-        return message.message != WM_QUIT;
+/// Whether a posted message at the head of the thread queue is one of this app's own streaming/wake messages on `main_window`
+/// that user input (`PM_QS_INPUT`) is allowed to preempt. Any other posted message — including `WM_CHAR`, `WM_IME_*`,
+/// TSF (`CicMarshalWnd` / `MSCTFIME UI`), and COM STA marshaling messages — must keep strict FIFO order.
+fn input_may_preempt_posted(main_window: HWND, head: &MSG) -> bool {
+    !main_window.is_null() && head.hwnd == main_window && matches!(head.message, WM_WAKE | WM_FRAME | WM_TERM)
+}
+
+/// Whether an IME currently has an active (uncommitted) composition string on `hwnd`.
+unsafe fn ime_composing(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    use windows_sys::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR};
+    let context = ImmGetContext(hwnd);
+    if context.is_null() {
+        return false;
+    }
+    let bytes = ImmGetCompositionStringW(context, GCS_COMPSTR, std::ptr::null_mut(), 0);
+    ImmReleaseContext(hwnd, context);
+    bytes > 0
+}
+
+/// The thread's next message, letting user input preempt this app's own streaming flood (`WM_FRAME` / `WM_WAKE` / `WM_TERM`) on `main_window`;
+/// false at WM_QUIT. GetMessage alone hands out every posted message before any input, and an answer coming in on a large window posts a frame,
+/// and a wake for each piece of text, faster than they are handled: a click on Stop waited behind them for as long as the answer went on.
+/// All other posted messages (characters, `WM_IME_*`, TSF/COM hidden-window posts) and any active IME composition keep strict GetMessage order
+/// so keystrokes or mouse moves on a slow PC never overtake IME conversion commits.
+unsafe fn next_message(main_window: HWND, composing: bool, message: &mut MSG) -> bool {
+    const WM_IME_SETCONTEXT: u32 = 0x0281;
+    const WM_IME_KEYUP: u32 = 0x0291;
+    if !composing {
+        let mut head: MSG = std::mem::zeroed();
+        let posted = PeekMessageW(&mut head, std::ptr::null_mut(), 0, 0, PM_NOREMOVE | PM_QS_POSTMESSAGE) != 0;
+        if posted && input_may_preempt_posted(main_window, &head) && !ime_composing(GetFocus()) {
+            let typed_or_ime_waits = PeekMessageW(&mut head, std::ptr::null_mut(), WM_CHAR, WM_IME_COMPOSITION_, PM_NOREMOVE | PM_QS_POSTMESSAGE) != 0
+                || PeekMessageW(&mut head, std::ptr::null_mut(), WM_IME_SETCONTEXT, WM_IME_KEYUP, PM_NOREMOVE | PM_QS_POSTMESSAGE) != 0;
+            if !typed_or_ime_waits && PeekMessageW(message, std::ptr::null_mut(), 0, 0, PM_REMOVE | PM_QS_INPUT) != 0 {
+                return message.message != WM_QUIT;
+            }
+        }
     }
     GetMessageW(message, std::ptr::null_mut(), 0, 0) > 0
 }
@@ -20479,6 +20523,21 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
             term_panel::TermKey::Taken => return true,
             term_panel::TermKey::Dispatch => return false,
             term_panel::TermKey::Pass => {}
+        }
+    }
+    // While an IME is handling or composing a key on any control, never intercept Enter/Esc/Tab/Ctrl shortcuts before TranslateMessage.
+    if message.message == WM_KEYDOWN {
+        let key = message.wParam as u16;
+        if message.hwnd == app.composer {
+            app.composer_typed_at = Some(std::time::Instant::now());
+            if key == VK_PROCESSKEY {
+                // A key an IME took: composing is about to begin, whichever way this IME says so.
+                show(app.composer_cue, false);
+                return false;
+            }
+        }
+        if (message.hwnd == app.composer && app.composing) || ime_composing(message.hwnd) {
+            return false;
         }
     }
     // The workspace picker: the arrows go through its rows, Enter takes the one they are on, Esc puts it away.
@@ -20582,15 +20641,8 @@ unsafe fn take_key(app: &mut App, message: &MSG) -> bool {
         }
         return true;
     }
-    if message.hwnd == app.composer {
-        app.composer_typed_at = Some(std::time::Instant::now());
-    }
     if message.hwnd == app.composer && ((control && key == 0x56) || (shift && key == VK_INSERT)) && app.paste_pictures() {
         return true;
-    }
-    if message.hwnd == app.composer && key == VK_PROCESSKEY {
-        // A key an IME took: composing is about to begin, whichever way this IME says so.
-        show(app.composer_cue, false);
     }
     // In the card's field: Enter sends what is written there as the answer to the question.
     if message.hwnd == app.card_field && key == VK_RETURN && !shift {
@@ -22193,7 +22245,7 @@ pub fn run(folder_argument: Option<PathBuf>, remove_first: bool, restart: Restar
         // A window that answers is little work, and the engine loses none of its speed to it: it should not have to wait for a core behind threads that would take them all.
         windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL);
         let mut message: MSG = std::mem::zeroed();
-        while next_message(&mut message) {
+        while next_message(window, (&*APP.load(Ordering::Relaxed)).composing, &mut message) {
             if take_key(&mut *APP.load(Ordering::Relaxed), &message) {
                 continue;
             }
@@ -22564,11 +22616,60 @@ mod tests {
             }
             PostQuitMessage(0);
             let mut seen = Vec::new();
-            while next_message(&mut message) {
+            while next_message(std::ptr::null_mut(), false, &mut message) {
                 seen.push((message.message, message.wParam));
             }
             assert_eq!(message.message, WM_QUIT);
             assert_eq!(seen, [(WM_APP + 40, 1), (WM_CHAR, 'a' as usize), (WM_APP + 40, 2)]);
+        }
+    }
+
+    /// Input may preempt only this app's own streaming/wake messages posted to the main window — never IME composition,
+    /// characters, or TSF/COM messages posted to hidden system windows.
+    #[test]
+    fn input_only_preempts_app_streaming_posts_never_ime_or_foreign_windows() {
+        let main = 0x1000usize as HWND;
+        let other = 0x2000usize as HWND;
+        let msg = |hwnd: HWND, message: u32| MSG { hwnd, message, wParam: 0, lParam: 0, time: 0, pt: POINT { x: 0, y: 0 } };
+        assert!(input_may_preempt_posted(main, &msg(main, WM_WAKE)));
+        assert!(input_may_preempt_posted(main, &msg(main, WM_FRAME)));
+        assert!(input_may_preempt_posted(main, &msg(main, WM_TERM)));
+        assert!(!input_may_preempt_posted(main, &msg(main, WM_CHAR)));
+        assert!(!input_may_preempt_posted(main, &msg(main, WM_IME_STARTCOMPOSITION_)));
+        assert!(!input_may_preempt_posted(main, &msg(main, WM_IME_COMPOSITION_)));
+        assert!(!input_may_preempt_posted(main, &msg(main, WM_IME_ENDCOMPOSITION_)));
+        assert!(!input_may_preempt_posted(main, &msg(main, WM_IME_CHAR)));
+        assert!(!input_may_preempt_posted(main, &msg(other, WM_FRAME)), "TSF/COM/other windows must not be preempted");
+        assert!(!input_may_preempt_posted(main, &msg(other, WM_USER + 1)));
+        assert!(!input_may_preempt_posted(std::ptr::null_mut(), &msg(std::ptr::null_mut(), WM_FRAME)));
+
+        unsafe {
+            let mut message: MSG = std::mem::zeroed();
+            PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+            let thread = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+            for (kind, value) in [
+                (WM_IME_STARTCOMPOSITION_, 1),
+                (WM_IME_COMPOSITION_, 2),
+                (WM_IME_ENDCOMPOSITION_, 3),
+                (WM_IME_CHAR, 'あ' as usize),
+            ] {
+                assert_ne!(PostThreadMessageW(thread, kind, value, 0), 0);
+            }
+            PostQuitMessage(0);
+            let mut seen = Vec::new();
+            while next_message(main, true, &mut message) {
+                seen.push((message.message, message.wParam));
+            }
+            assert_eq!(message.message, WM_QUIT);
+            assert_eq!(
+                seen,
+                [
+                    (WM_IME_STARTCOMPOSITION_, 1),
+                    (WM_IME_COMPOSITION_, 2),
+                    (WM_IME_ENDCOMPOSITION_, 3),
+                    (WM_IME_CHAR, 'あ' as usize),
+                ]
+            );
         }
     }
 
