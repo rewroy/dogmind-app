@@ -443,6 +443,24 @@ fn leading_replaceable_gguf(rest: &str) -> bool {
     is_replaceable_gguf_name(token)
 }
 
+/// Whether a Straydog startup error is caused by transient host/GPU resource exhaustion
+/// (such as another process holding VRAM or the GPU budget being too small for the model)
+/// rather than a broken engine build. Such failures must not roll back a newly selected
+/// Straydog release or permanently block it in `failed.txt`.
+pub fn is_transient_resource_start_error(text: &str) -> bool {
+    text.lines().any(|line| {
+        if line.contains("the GPU budget cannot hold ")
+            || line.contains("too little free GPU memory for Straydog")
+            || line.contains("another process holds its memory")
+            || line.contains("the reduced startup budget is still too small for this placement")
+            || line.contains("not enough GPU memory to serve this request")
+        {
+            return true;
+        }
+        line.to_ascii_lowercase().contains("out of memory")
+    })
+}
+
 /// Whether a Straydog `--check-model` or startup error indicates that an existing model's
 /// replaceable GGUF shard on disk no longer matches the new Straydog release's pinned asset
 /// size/verity (e.g. the model was updated to a new quantization/version). Excludes OS I/O
@@ -605,6 +623,9 @@ pub fn mark_ready(data: &Path, started: &Path) {
         selected(data).and_then(|exe| exe.parent()?.file_name()?.to_str().map(str::to_string));
     if pending.is_some() && pending.as_deref().map(str::trim) == active.as_deref() {
         let _ = fs::remove_file(root(data).join(PENDING));
+    }
+    if let Some(version) = active.as_deref().and_then(|name| name.strip_prefix('v')) {
+        clear_failed_if_matches(data, version);
     }
 }
 
@@ -823,7 +844,7 @@ pub fn look_and_stage_with_metered(settings: &Settings, data: &Path, stop: &Atom
             None => not(t("No Straydog release for this PC was found on GitHub.").into(), true),
         };
     };
-    if failed_before(data, &release) {
+    if should_skip_failed(asked, data, &release) {
         return not(tf("Straydog {0} failed to start on this PC before, so it was not fetched again.", &[&release.version]), true);
     }
     if !asked && metered {
@@ -890,11 +911,28 @@ fn running_engine(data: &Path) -> Option<PathBuf> {
     selected(data).or_else(|| bundled.is_file().then_some(bundled))
 }
 
-/// Whether this release's engine was selected before and failed to start (its version in [`FAILED`]): it is not fetched again.
+/// Whether this release's engine was selected before and failed to start (its version in [`FAILED`]): it is not fetched again automatically.
 fn failed_before(data: &Path, release: &Candidate) -> bool {
     fs::read_to_string(root(data).join(FAILED))
         .ok()
         .is_some_and(|failed| failed.trim() == format!("v{}", release.version))
+}
+
+/// Automatic background checks skip a release recorded in [`FAILED`]; an explicit manual check (`asked == true`)
+/// is allowed to retry so the user can recover after fixing an external condition (such as VRAM pressure or model updates).
+fn should_skip_failed(asked: bool, data: &Path, release: &Candidate) -> bool {
+    !asked && failed_before(data, release)
+}
+
+/// Removes [`FAILED`] when it matches `version`, once that version has been staged again or started cleanly.
+fn clear_failed_if_matches(data: &Path, version: &str) {
+    let path = root(data).join(FAILED);
+    if fs::read_to_string(&path)
+        .ok()
+        .is_some_and(|failed| failed.trim() == format!("v{version}"))
+    {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// The engine for a first start, asked for by the person (the setup's "Straydog on this PC") where this app has none: the newest release's,
@@ -950,11 +988,15 @@ pub fn fetch_first(settings: &Settings, data: &Path, stop: &AtomicBool, told: &m
 /// the person's one restart brings with the app's own update, so that the engine never changes under a conversation.
 fn staged(data: &Path, version: &str, running: Option<&Path>) -> std::io::Result<()> {
     if running.is_none() {
-        return select(data, version);
+        select(data, version)?;
+        clear_failed_if_matches(data, version);
+        return Ok(());
     }
     let folder = root(data);
     flushed_partial(&folder.join("waiting.partial"), version)?;
-    fs::rename(folder.join("waiting.partial"), folder.join(WAITING))
+    fs::rename(folder.join("waiting.partial"), folder.join(WAITING))?;
+    clear_failed_if_matches(data, version);
+    Ok(())
 }
 
 /// The engine that waits for the app's next start ([`staged`]): its version, where its folder holds it and it is not the one selected.
@@ -2349,6 +2391,81 @@ mod tests {
         clear_pending(data.path(), &active);
         assert!(!root(data.path()).join(PENDING).exists());
         assert_eq!(selected(data.path()), Some(active));
+    }
+
+    #[test]
+    fn transient_resource_start_errors_are_recognized_without_masking_engine_faults() {
+        for resource_err in [
+            "Straydog failed to start (the GPU budget cannot hold the model's dense weights: `auto` took 2.94 GiB, what the GPU had free less a margin for the desktop; close what holds its memory, or give --vram); see the server log and restart the server",
+            "the GPU budget cannot hold the attention state; raise --vram",
+            "too little free GPU memory for Straydog: 0.8 GiB",
+            "GPU 0 has 2.1 GiB free for a 6.0 GiB budget after 10 s: another process holds its memory",
+            "Windows startup reduced the given GPU budgets [6.00] GiB to [2.50] GiB after leaving its safety margin; the reduced startup budget is still too small for this placement; the GPU budget cannot hold the model's dense weights; raise --vram",
+            "GPU 0: the memory budget could not be reduced after the wait timeout; not enough GPU memory to serve this request",
+            "CUDA out of memory",
+            "Straydog's worker exited (exit code 0xC0000017 STATUS_NO_MEMORY: out of memory)",
+        ] {
+            assert!(
+                is_transient_resource_start_error(resource_err),
+                "expected resource error to skip rollback: {resource_err}"
+            );
+        }
+        for engine_err in [
+            "an illegal memory access was encountered",
+            "Straydog crashed: access violation (0xC0000005) reading 0x0 at straydog.exe+0x1234",
+            "invalid Straydog VRAM budget \"abc\"",
+            "one Straydog VRAM budget per GPU",
+            "Straydog asset size mismatch: Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            "unrecognized option --unknown",
+        ] {
+            assert!(
+                !is_transient_resource_start_error(engine_err),
+                "genuine engine error must still allow rollback: {engine_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn manual_update_check_retries_failed_release_and_clears_failed_marker() {
+        let data = crate::in_container::tempdir().unwrap();
+        let folder = root(data.path());
+        for version in ["0.1.34", "0.1.37"] {
+            let location = folder.join(format!("v{version}"));
+            fs::create_dir_all(&location).unwrap();
+            fs::write(location.join("straydog.exe"), b"MZ").unwrap();
+        }
+        select(data.path(), "0.1.34").unwrap();
+        let old = selected(data.path()).unwrap();
+        mark_ready(data.path(), &old);
+        select(data.path(), "0.1.37").unwrap();
+        let newer = selected(data.path()).unwrap();
+        assert!(rollback_if_pending(data.path(), &newer));
+        assert_eq!(fs::read_to_string(folder.join(FAILED)).unwrap(), "v0.1.37");
+
+        let release = Candidate {
+            version: "0.1.37".into(),
+            exe: Setup { url: EXE.into(), size: 2, sha256: "0".repeat(64), parts: None },
+            sums: Setup { url: SUMS.into(), size: 2, sha256: "0".repeat(64), parts: None },
+            zip: None,
+        };
+        assert!(should_skip_failed(false, data.path(), &release), "automatic checks still skip failed release");
+        assert!(!should_skip_failed(true, data.path(), &release), "manual check is allowed to retry failed release");
+
+        // Re-staging the retried version clears the matching FAILED marker.
+        staged(data.path(), "0.1.37", Some(&old)).unwrap();
+        assert_eq!(waiting(data.path()).as_deref(), Some("0.1.37"));
+        assert!(!folder.join(FAILED).exists());
+
+        // Different version in FAILED is preserved; matching version is cleared on mark_ready too.
+        fs::write(folder.join(FAILED), "v0.1.36").unwrap();
+        clear_failed_if_matches(data.path(), "0.1.37");
+        assert_eq!(fs::read_to_string(folder.join(FAILED)).unwrap(), "v0.1.36");
+
+        fs::write(folder.join(FAILED), "v0.1.37").unwrap();
+        assert_eq!(take_waiting(data.path()).as_deref(), Some("0.1.37"));
+        let active = selected(data.path()).unwrap();
+        mark_ready(data.path(), &active);
+        assert!(!folder.join(FAILED).exists());
     }
 
     /// A new engine whose model check runs out of time (Defender looking at it the first time it runs) is not selected, and nothing holds it against

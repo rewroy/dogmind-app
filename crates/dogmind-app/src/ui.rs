@@ -16269,7 +16269,9 @@ impl App {
                     self.handle_model_update_start_failure(&error, false);
                     return;
                 }
-                if engine_updates::roll_back_after_failed_start(&self.folder, embedded, true, self.connecting_engine.as_deref()) {
+                if !engine_updates::is_transient_resource_start_error(&error)
+                    && engine_updates::roll_back_after_failed_start(&self.folder, embedded, true, self.connecting_engine.as_deref())
+                {
                     self.say(t("The newer Straydog could not start. The previous engine is being restored."));
                     self.connect();
                     return;
@@ -16764,8 +16766,9 @@ impl App {
                 // (DeepSeek, Muse-Glimmer, NemoChonk). Reconcile `draft_max = 0` after a full setup so an earlier model's disabled drafter never carries over.
                 if result.is_ok() && !was_vision && !was_drafter {
                     self.model_update_needed = false;
-                    // Only clear PENDING when this setup actually updated the outdated in-use model
-                    // (so unrelated Verify or switching to another model keeps rollback protection).
+                    // Clear PENDING when this setup updated an outdated model or promoted a waiting
+                    // engine to set up an existing model (so rolling back would leave an older
+                    // engine unable to open the newly updated shards).
                     if updates_model {
                         if let Some(active) = engine::find(&self.settings) {
                             engine_updates::clear_pending(&self.folder, &active);
@@ -16943,7 +16946,8 @@ impl App {
         }
         // All validations succeeded: if a staged Straydog release is waiting, promote it now so
         // setup uses the new engine's pins.
-        let straydog = if waiting_before.is_some() {
+        let promoted_waiting = waiting_before.is_some();
+        let straydog = if promoted_waiting {
             self.engine = None;
             if let Some(version) = engine_updates::take_waiting(&self.folder) {
                 engine_updates::log_failure(&self.folder, &format!("Straydog {version} selected for model setup"));
@@ -16954,8 +16958,9 @@ impl App {
         } else {
             candidate_engine
         };
-        self.setup_updates_model = self.model_update_needed
-            && self.chosen_model().and_then(|at| self.catalog_have.get(at)) == Some(&Have::InUse);
+        let chosen_have = self.chosen_model().and_then(|at| self.catalog_have.get(at));
+        self.setup_updates_model = (self.model_update_needed && chosen_have == Some(&Have::InUse))
+            || (promoted_waiting && matches!(chosen_have, Some(Have::InUse | Have::Here)));
         self.setup_drafter_wanted = Some(drafter.is_some());
         self.run_setup(straydog, args, tf("Setting up {0}...", &[&entry.name]));
     }
@@ -19128,7 +19133,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                 let embedded = app.settings.active_provider().is_some_and(|provider| provider.kind == Kind::Embedded);
                 if embedded && never_ready && engine_updates::is_model_update_error(&app.folder, &reason) {
                     app.handle_model_update_start_failure(&reason, true);
-                } else if engine_updates::roll_back_after_failed_start(&app.folder, embedded, never_ready, app.connecting_engine.as_deref()) {
+                } else if !engine_updates::is_transient_resource_start_error(&reason)
+                    && engine_updates::roll_back_after_failed_start(&app.folder, embedded, never_ready, app.connecting_engine.as_deref())
+                {
                     keep_server_line(&app.folder, &app.leaving, &llm::gone_with_line(&reason));
                     app.say(t("The newer Straydog could not start. The previous engine is being restored."));
                     app.connect();
